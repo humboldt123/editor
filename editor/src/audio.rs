@@ -301,13 +301,8 @@ fn mix_key(s: &cutout_core::Scene) -> String {
         .layers
         .iter()
         .filter(|l| l.audio.is_some())
-        .map(|l| {
-            let src = match &l.kind {
-                cutout_core::LayerKind::Baked(b) => (b.path.as_str(), b.start),
-                _ => ("", 0.0),
-            };
-            (src, l.t_in, l.t_out, l.hidden, &l.audio)
-        })
+        // the whole video spec: path, start, speed, clips and loop all move the audio
+        .map(|l| (&l.kind, l.t_in, l.t_out, l.hidden, &l.audio))
         .collect();
     serde_json::to_string(&(s.duration, &s.audio, &s.sounds, &s.music, &s.vo, &s.master, &s.bed, clips)).unwrap_or_default()
 }

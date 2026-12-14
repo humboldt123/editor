@@ -450,6 +450,36 @@ fn place(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: i64, at: i64, len:
     }
 }
 
+/// As `place`, but reading the source at `rate` source samples per output
+/// sample from fractional source sample `src_from` (tape speed: pitch follows,
+/// like the picture), linearly interpolated.
+#[allow(clippy::too_many_arguments)]
+fn place_rate(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: f64, rate: f64, at: i64, len: usize, fade: usize, gain: f64) {
+    let frames = src.len() as i64 / 2;
+    let n = l.len() as i64;
+    let k = fade.min(len / 2);
+    for j in 0..len {
+        let o = at + j as i64;
+        let pos = src_from + j as f64 * rate;
+        let s = pos.floor() as i64;
+        if o < 0 || o >= n || s < 0 || s >= frames {
+            continue;
+        }
+        let f = pos - s as f64;
+        let s1 = (s + 1).min(frames - 1);
+        let mut g = gain;
+        if k > 0 && j < k {
+            g *= lin(0.0, 1.0, k, j);
+        }
+        if k > 0 && j >= len - k {
+            g *= lin(1.0, 0.0, k, j - (len - k));
+        }
+        let (a, b) = (s as usize * 2, s1 as usize * 2);
+        l[o as usize] += (src[a] as f64 * (1.0 - f) + src[b] as f64 * f) * g;
+        r[o as usize] += (src[a + 1] as f64 * (1.0 - f) + src[b + 1] as f64 * f) * g;
+    }
+}
+
 /// Mix the scene's soundtrack. `root` resolves relative paths.
 pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
     let resolve = |p: &str| -> PathBuf {
@@ -482,6 +512,10 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
             continue;
         }
         let LayerKind::Baked(b) = &layer.kind else {
+            // TODO(comp audio): a comp's own soundtrack (its scene audio and
+            // clip audio, mixed by `mix` on the sub-scene) could be placed here
+            // through `layer.source_spans` like video audio below; until then
+            // comps are silent.
             warnings.push(format!("{}: only video (baked) layers have audio", layer.id));
             continue;
         };
@@ -490,14 +524,26 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
             warnings.push(format!("{}: {} is a frame folder, it has no audio", layer.id, b.path));
             continue;
         }
-        // TODO(speed): when video layers get a playback `speed`, scale the source span (and resample) here
         match decode_file(cache, &p) {
             Ok(src) => {
-                let t_out = layer.end(scene.duration);
-                let len = ((t_out - layer.t_in).max(0.0) as f64 * SRF).round() as usize;
-                let from = (b.start as f64 * SRF).round() as i64;
-                let at = (layer.t_in as f64 * SRF).round() as i64;
-                place(&mut vl, &mut vr, &src, from, at, len, (la.fade as f64 * SRF) as usize, undb(la.gain_db as f64));
+                // the clip list, speed and in/out, as the picture plays them:
+                // one linear piece of source per span, each with its own edge fades
+                // (a cut between clips is a short fade out and in, not a click)
+                let fade = (la.fade as f64 * SRF) as usize;
+                let g = undb(la.gain_db as f64);
+                for sp in layer.source_spans(layer.t_in, layer.end(scene.duration)) {
+                    if sp.rate <= 0.0 {
+                        warnings.push(format!("{}: audio can't play at speed {}", layer.id, sp.rate));
+                        break;
+                    }
+                    let at = (sp.t0 as f64 * SRF).round() as i64;
+                    let len = (((sp.t1 - sp.t0).max(0.0)) as f64 * SRF).round() as usize;
+                    if (sp.rate - 1.0).abs() < 1e-6 {
+                        place(&mut vl, &mut vr, &src, (sp.src as f64 * SRF).round() as i64, at, len, fade, g);
+                    } else {
+                        place_rate(&mut vl, &mut vr, &src, sp.src as f64 * SRF, sp.rate as f64, at, len, fade, g);
+                    }
+                }
                 stats.voice = true;
             }
             Err(e) => warnings.push(format!("{}: {e:#}", layer.id)),
@@ -1031,5 +1077,28 @@ mod tests {
         let plain: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [], "audio": {"path": "a.mp3"}}"#).unwrap();
         assert!(!uses_mix(&plain));
         assert!(!serde_json::to_string(&plain).unwrap().contains("sounds"));
+    }
+    /// Clip audio follows the picture: clip list, speed and in/out.
+    #[test]
+    fn clip_audio_follows_clips_and_speed() {
+        // a source whose sample value is 0.001 * its own time in seconds
+        let secs = 10.0;
+        let src: Vec<f32> = (0..(secs * SRF) as usize).flat_map(|i| [(i as f64 / SRF * 0.001) as f32; 2]).collect();
+        let cache = Cache::new();
+        cache.map.lock().unwrap().insert("file:/nonexistent/ramp.wav".into(), Arc::new(src));
+        let s: Scene = serde_json::from_str(
+            r#"{"duration": 4, "layers": [{"id": "v", "type": "baked", "path": "/nonexistent/ramp.wav", "fps": 30,
+                "in": 1, "out": 2.2, "speed": 2, "clips": [[2, 3], [5, 6]], "audio": {"fade": 0}}]}"#,
+        )
+        .unwrap();
+        let m = mix(&s, Path::new("/"), &cache).unwrap();
+        let at = |t: f64| m.samples[(t * SRF) as usize * 2] as f64 / 0.001;
+        // before in, and after the clip list runs out (local 2.0 s at t = 2.0)
+        assert!(at(0.5).abs() < 1e-6 && at(2.1).abs() < 1e-6, "{} {}", at(0.5), at(2.1));
+        // t = 1.25: local 0.5 -> clip 1 at 2.5 s; t = 1.75: local 1.5 -> clip 2 at 5.5 s
+        assert!((at(1.25) - 2.5).abs() < 1e-3, "{}", at(1.25));
+        assert!((at(1.75) - 5.5).abs() < 1e-3, "{}", at(1.75));
+        // speed 2: 0.1 s of scene is 0.2 s of source
+        assert!((at(1.35) - at(1.25) - 0.2).abs() < 1e-3);
     }
 }

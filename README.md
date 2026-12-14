@@ -135,7 +135,8 @@ fields too.
   music's base level that far under the speech (with no voice yet, a nominal
   `draft_vo_db` fills the spans). `swell` brings the outro up to `target_db`.
 - Voice bus = scene `audio` + every video layer with `"audio": {"gain_db": 0, "fade": 0.012}`
-  (the clip's own sound from in to out, from `start`); `vo` high-passes and
+  (the clip's own sound from in to out, following `start`, `speed` and
+  `clips` like the picture, with `fade` at every cut; comps are silent for now); `vo` high-passes and
   levels it (`rms_db` of the non-silent samples, or `lufs` as a static gain).
 - `bed`: room tone looped at `rms_db`. `master`: true-peak limiter ceiling.
 `cutout check` flags missing files, duplicate ids, keys outside the scene,
