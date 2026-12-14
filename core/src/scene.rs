@@ -169,9 +169,19 @@ pub struct Layer {
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Timeline track (higher draws on top). Clips that don't overlap in time
+    /// can share a track. Missing: the layer's index in `layers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<u32>,
+    /// Name of the folder this clip's track sits in on the timeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 impl Layer {
+    pub fn end(&self, duration: f32) -> f32 {
+        self.t_out.unwrap_or(duration)
+    }
     pub fn visible_at(&self, t: f32) -> bool {
         !self.hidden && t >= self.t_in && self.t_out.map_or(true, |o| t < o)
     }
@@ -457,6 +467,34 @@ impl Scene {
         std::fs::write(&tmp, s + "\n")?;
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+    /// Track of layer i (its index when it has none).
+    pub fn track_of(&self, i: usize) -> u32 {
+        self.layers[i].track.unwrap_or(i as u32)
+    }
+    /// Give every layer an explicit track, numbered 0.. with no gaps, keeping
+    /// the current stacking.
+    pub fn normalize_tracks(&mut self) {
+        let mut used: Vec<u32> = (0..self.layers.len()).map(|i| self.track_of(i)).collect();
+        let mut distinct = used.clone();
+        distinct.sort();
+        distinct.dedup();
+        for (i, u) in used.iter_mut().enumerate() {
+            let n = distinct.binary_search(u).unwrap() as u32;
+            self.layers[i].track = Some(n);
+        }
+    }
+    pub fn track_count(&self) -> u32 {
+        (0..self.layers.len()).map(|i| self.track_of(i) + 1).max().unwrap_or(0)
+    }
+    /// Does [t0, t1) overlap any clip on `track` other than `skip`?
+    pub fn track_busy(&self, track: u32, t0: f32, t1: f32, skip: &[usize]) -> bool {
+        (0..self.layers.len()).any(|i| {
+            !skip.contains(&i) && self.track_of(i) == track && {
+                let l = &self.layers[i];
+                t0 < l.end(self.duration) - 1e-4 && l.t_in < t1 - 1e-4
+            }
+        })
     }
     pub fn frame_count(&self) -> usize {
         (self.duration * self.fps).round().max(1.0) as usize

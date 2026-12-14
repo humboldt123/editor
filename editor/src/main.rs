@@ -68,6 +68,15 @@ pub struct App {
     words_key: Option<(String, u32)>,
     pub beats: Vec<f32>,
     pub audio: Option<audio::Audio>,
+    pub export: Option<Export>,
+}
+
+pub struct Export {
+    child: std::process::Child,
+    out: PathBuf,
+    tmp: PathBuf,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+    pub progress: String,
 }
 
 pub fn empty_scene() -> Scene {
@@ -86,7 +95,7 @@ impl App {
         let mut app = App {
             path: None,
             scene: empty_scene(),
-            assets: Assets::new(root),
+            assets: { let mut a = Assets::new(root); a.background = true; a },
             gpu,
             render_state: rs,
             tex_id: None,
@@ -119,6 +128,7 @@ impl App {
             words_key: None,
             beats: vec![],
             audio: None,
+            export: None,
         };
         if let Some(p) = arg {
             app.open(&p);
@@ -134,6 +144,7 @@ impl App {
                 let root = scene::find_root(p);
                 if root != self.assets.root {
                     self.assets = Assets::new(root);
+                    self.assets.background = true;
                 }
                 self.scene = s;
                 self.path = Some(p.to_path_buf());
@@ -353,35 +364,58 @@ fn style(ctx: &egui::Context) {
         add("symbols", load("/System/Library/Fonts/Apple Symbols.ttf", 0), fam.clone(), false);
         add("unicode", load("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0), fam, false);
     }
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
 
+    // values after rerun's re_ui: few grey levels, flat buttons, accent only on selection
+    use egui::Color32 as C;
     let mut v = egui::Visuals::dark();
-    v.panel_fill = egui::Color32::from_rgb(30, 30, 33);
-    v.window_fill = egui::Color32::from_rgb(36, 36, 40);
-    v.extreme_bg_color = egui::Color32::from_rgb(20, 20, 22);
-    v.faint_bg_color = egui::Color32::from_rgb(34, 34, 38);
-    v.selection.bg_fill = egui::Color32::from_rgb(170, 92, 36);
-    v.selection.stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(255, 200, 150));
-    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(48, 48, 52));
-    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(46, 46, 51);
-    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(46, 46, 51);
-    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 66);
-    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 66);
-    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(80, 72, 66);
-    v.window_corner_radius = egui::CornerRadius::same(6);
+    v.panel_fill = C::from_rgb(20, 24, 25);
+    v.window_fill = C::from_rgb(28, 33, 35);
+    v.window_stroke = egui::Stroke::new(1.0f32, C::from_rgb(45, 51, 54));
+    v.window_corner_radius = egui::CornerRadius::same(8);
+    v.menu_corner_radius = egui::CornerRadius::same(6);
+    v.popup_shadow = egui::epaint::Shadow { offset: [0, 10], blur: 30, spread: 0, color: C::from_black_alpha(140) };
+    v.window_shadow = v.popup_shadow;
+    v.extreme_bg_color = C::from_rgb(10, 12, 13);
+    v.faint_bg_color = C::from_rgb(26, 30, 32);
+    v.selection.bg_fill = C::from_rgb(150, 84, 34);
+    v.selection.stroke = egui::Stroke::new(1.0f32, C::from_rgb(255, 205, 160));
+    v.hyperlink_color = C::from_rgb(232, 140, 64);
+    let subdued = C::from_rgb(125, 140, 146);
+    let default = C::from_rgb(202, 216, 222);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, C::from_rgb(38, 43, 46));
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0f32, subdued);
+    w.noninteractive.bg_fill = C::from_rgb(20, 24, 25);
+    for (st, bg, fg) in [(&mut w.inactive, C::from_rgb(38, 43, 46), default), (&mut w.hovered, C::from_rgb(55, 63, 66), C::WHITE), (&mut w.active, C::from_rgb(70, 80, 84), C::WHITE), (&mut w.open, C::from_rgb(45, 51, 54), C::WHITE)] {
+        st.bg_fill = bg;
+        st.weak_bg_fill = bg;
+        st.bg_stroke = egui::Stroke::NONE;
+        st.fg_stroke = egui::Stroke::new(1.0f32, fg);
+        st.corner_radius = egui::CornerRadius::same(4);
+        st.expansion = 0.0;
+    }
+    // idle buttons sit flat on the panel until hovered
+    w.inactive.weak_bg_fill = C::TRANSPARENT;
     ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
     ctx.set_visuals_of(egui::Theme::Dark, v);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
-        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.button_padding = egui::vec2(7.0, 3.0);
         s.spacing.interact_size.y = 20.0;
+        s.spacing.menu_margin = egui::Margin::same(6);
+        s.spacing.indent = 14.0;
+        s.spacing.scroll.bar_width = 6.0;
+        s.interaction.tooltip_delay = 0.25;
+        s.interaction.show_tooltips_only_when_still = false;
         use egui::{FontFamily::*, FontId, TextStyle};
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(17.0, Proportional)),
-            (TextStyle::Body, FontId::new(13.0, Proportional)),
-            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Heading, FontId::new(15.0, Proportional)),
+            (TextStyle::Body, FontId::new(12.5, Proportional)),
+            (TextStyle::Button, FontId::new(12.5, Proportional)),
             (TextStyle::Small, FontId::new(10.5, Proportional)),
-            (TextStyle::Monospace, FontId::new(12.0, Monospace)),
+            (TextStyle::Monospace, FontId::new(11.5, Monospace)),
         ]
         .into();
     });
@@ -398,6 +432,12 @@ impl eframe::App for App {
         self.autosave();
         self.keyboard(ctx);
 
+        if self.assets.collect() {
+            self.drawn = None;
+        }
+        if self.assets.busy() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
         audio::sync(self);
         let off = self.scene.audio.as_ref().map_or(0.0, |a| a.offset);
         self.beats = self.audio.as_ref().map_or(vec![], |a| a.beats().iter().map(|b| b - off).collect());
@@ -423,6 +463,14 @@ impl eframe::App for App {
         panels::bottom_bar(self, ctx);
         timeline::timeline(self, ctx);
         panels::inspector(self, ctx);
+        panels::transport(self, ctx);
+        if let Some(t) = panels::take_jump(ctx) {
+            if self.playing.is_some() {
+                self.toggle_play();
+            }
+            self.t = t;
+        }
+        self.poll_export(ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 20, 22))).show(ctx, |ui| {
             stage::stage(self, ui);
         });
@@ -503,11 +551,20 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
             self.redo();
         }
-        let (undo, save, save_as, open, play, home, end, back, fwd, back10, fwd10) = ctx.input_mut(|i| {
+        let save_as = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S));
+        let (prev_key, next_key) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::OpenBracket), i.consume_key(Modifiers::NONE, Key::CloseBracket)));
+        if !ctx.wants_keyboard_input() {
+            if prev_key {
+                timeline::jump_any(self, -1);
+            }
+            if next_key {
+                timeline::jump_any(self, 1);
+            }
+        }
+        let (undo, save, open, play, home, end, back, fwd, back10, fwd10) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND, Key::Z),
                 i.consume_key(Modifiers::COMMAND, Key::S),
-                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
                 i.consume_key(Modifiers::COMMAND, Key::O),
                 i.consume_key(Modifiers::NONE, Key::Space),
                 i.consume_key(Modifiers::NONE, Key::Home),
@@ -555,6 +612,74 @@ impl App {
         }
         if fwd10 {
             step(self, 10.0 * fd);
+        }
+    }
+
+    /// Render the scene as it is in the editor (saved or not) with `cutout render`.
+    pub fn start_export(&mut self) {
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or("untitled".into(), |s| s.to_string_lossy().to_string());
+        let dir = self.assets.root.join("renders/cutout");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp = dir.join(format!(".export_{stem}.json"));
+        let out = dir.join(format!("{stem}.mp4"));
+        if let Err(e) = self.scene.save(&tmp) {
+            self.status = format!("export: {e}");
+            return;
+        }
+        let bin = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("cutout"))).filter(|p| p.exists());
+        let Some(bin) = bin else {
+            self.status = "export: build the CLI first (cargo build --release -p cutout)".into();
+            return;
+        };
+        match std::process::Command::new(bin).arg("render").arg(&tmp).arg(&out).current_dir(&self.assets.root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                if let Some(mut err) = child.stderr.take() {
+                    let log = log.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = [0u8; 512];
+                        while let Ok(n) = err.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            log.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n]));
+                        }
+                    });
+                }
+                self.status = format!("exporting to {}", out.strip_prefix(&self.assets.root).unwrap_or(&out).display());
+                self.export = Some(Export { child, out, tmp, log, progress: "0%".into() });
+            }
+            Err(e) => self.status = format!("export: {e}"),
+        }
+    }
+
+    fn poll_export(&mut self, ctx: &egui::Context) {
+        let Some(e) = &mut self.export else { return };
+        {
+            let log = e.log.lock().unwrap();
+            if let Some(last) = log.rsplit(|c| c == '\r' || c == '\n').find(|l| l.contains("frame ")) {
+                if let Some((a, b)) = last.trim().trim_start_matches("frame ").split_once('/') {
+                    if let (Ok(a), Ok(b)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                        e.progress = format!("{:.0}%", 100.0 * a / b.max(1.0));
+                    }
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+        if let Ok(Some(st)) = e.child.try_wait() {
+            let _ = std::fs::remove_file(&e.tmp);
+            let rel = e.out.strip_prefix(&self.assets.root).unwrap_or(&e.out).display().to_string();
+            self.status = if st.success() {
+                format!("exported {rel}")
+            } else {
+                let log = e.log.lock().unwrap();
+                format!("export failed: {}", log.lines().last().unwrap_or("").trim())
+            };
+            if st.success() {
+                let _ = std::process::Command::new("open").arg("-R").arg(&e.out).spawn();
+            }
+            self.export = None;
         }
     }
 

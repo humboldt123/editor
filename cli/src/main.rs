@@ -1,7 +1,7 @@
 //! cutout: headless stills and videos from scene JSON. No GPU, no display.
 //!
 //!   cutout still  <scene.json> <t> <out.png> [--scale 0.5]
-//!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t]
+//!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t] [--no-audio]
 //!   cutout check  <scene.json>
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,11 +12,14 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   cutout still  <scene.json> <t> <out.png> [--scale 0.5]
-  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t]
+  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t] [--no-audio]
   cutout check  <scene.json>
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
 
-  --fast   half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
+  --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
+  --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
+              0.6 s fade-out at the end, 0.05 s fade-in when --from > 0)
+  CUTOUT_VERBOSE=1 prints the ffmpeg command line.
   REEL_PRESET overrides the x264 preset (default veryfast).";
 
 fn main() {
@@ -111,12 +114,30 @@ fn render(a: &Args) -> Result<()> {
     let mut cmd = std::process::Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }]);
     cmd.args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"]);
+    let dur = n as f32 / fps; // exact length of the video we're about to write
+    let audio = if a.has("no-audio") { None } else { audio_input(&scene, &assets, from, dur) };
+    if let Some((input, filter)) = &audio {
+        cmd.args(input);
+        cmd.args(["-filter_complex", filter, "-map", "0:v", "-map", "[a]"]);
+    }
     if alpha {
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
     } else {
         cmd.args(["-c:v", "libx264", "-preset", &preset, "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
     }
+    if audio.is_some() {
+        // .mov is an intermediate for further editing, so keep it lossless
+        if alpha {
+            cmd.args(["-c:a", "pcm_s16le"]);
+        } else {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        cmd.args(["-t", &format!("{dur:.4}")]);
+    }
     cmd.arg(out).stdin(std::process::Stdio::piped());
+    if std::env::var_os("CUTOUT_VERBOSE").is_some() {
+        eprintln!("{cmd:?}");
+    }
     let mut child = cmd.spawn().context("starting ffmpeg (is it installed?)")?;
     let mut stdin = child.stdin.take().unwrap();
 
@@ -158,6 +179,41 @@ fn render(a: &Args) -> Result<()> {
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("\rwrote {out}: {n} frames {w}x{h} @ {fps} fps in {secs:.1} s ({:.1} ms/frame)", secs * 1000.0 / n as f64);
     Ok(())
+}
+
+/// ffmpeg input args and filter graph (output label [a]) for the scene's audio,
+/// lined up so scene time `from` is at 0 and cut to `dur` seconds.
+/// None (with a warning) if there's no audio or the file is missing.
+fn audio_input(scene: &Scene, assets: &Assets, from: f32, dur: f32) -> Option<(Vec<String>, String)> {
+    let ar = scene.audio.as_ref()?;
+    let path = assets.resolve(&ar.path);
+    if !path.is_file() {
+        eprintln!("warning: audio {} not found, rendering silent", path.display());
+        return None;
+    }
+    // file time that plays at the first rendered frame; negative means
+    // the audio starts after the clip does, so delay it instead of seeking
+    let start = ar.offset + from;
+    let (seek, delay) = if start >= 0.0 { (start, 0.0) } else { (0.0, -start) };
+    let mut input: Vec<String> = vec![];
+    if seek > 0.0 {
+        input.extend(["-ss".into(), format!("{seek:.4}")]);
+    }
+    input.extend(["-t".into(), format!("{:.4}", (dur - delay).max(0.01)), "-i".into(), path.to_string_lossy().into_owned()]);
+
+    let mut f = vec![];
+    if delay > 0.0 {
+        f.push(format!("adelay={:.0}:all=1", delay * 1000.0));
+    }
+    // pad with silence so the stream is exactly dur long even if the file runs out
+    f.push(format!("apad,atrim=end={dur:.4},asetpts=PTS-STARTPTS"));
+    if from > 0.0 && delay == 0.0 {
+        f.push("afade=t=in:d=0.05".into()); // cut mid-waveform: avoid a click
+    }
+    let fade = if dur >= 2.0 { 0.6 } else { dur * 0.3 };
+    f.push(format!("afade=t=out:st={:.4}:d={fade:.4}", dur - fade));
+    eprintln!("audio: {} from {start:.2} s, {dur:.2} s, fade-out {fade:.2} s", ar.path);
+    Some((input, format!("[1:a]{}[a]", f.join(","))))
 }
 
 fn check(a: &Args) -> Result<()> {

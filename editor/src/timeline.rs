@@ -1,28 +1,41 @@
-//! The timeline: a row per layer (and the camera) with its in/out bar and
-//! keyframes, expandable into one row per property. Keys drag with snapping
-//! to frames, the playhead, other keys, caption words and beats.
+//! The timeline. Rows are tracks (V1 at the bottom, drawn first); a track
+//! holds clips (layers) that don't overlap in time. Tracks can sit in a named
+//! group, which folds them under one row. A track opens into one row per
+//! property with ◀ ◆ ▶ keyframe navigation. Keys drag with snapping to frames,
+//! the playhead, other keys, clip edges, caption words and beats.
 
 use crate::keys::{self, KeyRef, PropId, CAMERA};
 use crate::{App, ACCENT};
 use cutout_core::anim::Ease;
 use cutout_core::{Layer, LayerKind};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Stroke};
+use egui_phosphor::regular as ph;
 use std::collections::HashSet;
 
-const LABEL_W: f32 = 230.0;
-const RULER_H: f32 = 24.0;
-const ROW_H: f32 = 24.0;
-const PROP_H: f32 = 21.0;
+pub const HEAD_W: f32 = 196.0;
+const RULER_H: f32 = 26.0;
+const TRACK_H: f32 = 30.0;
+const PROP_H: f32 = 22.0;
+const GROUP_H: f32 = 26.0;
 const SNAP_PX: f32 = 7.0;
+/// Key strip inside a collapsed track: this far below the row top.
+const KEY_DY: f32 = 22.0;
+
+pub const T_SUBDUED: Color32 = Color32::from_rgb(125, 140, 146);
+pub const T_DEFAULT: Color32 = Color32::from_rgb(202, 216, 222);
 
 #[derive(Default)]
 pub struct TlState {
     pub pps: f32,
     pub scroll_t: f32,
     pub scroll_y: f32,
-    pub expanded: HashSet<String>,
+    pub expanded: HashSet<u32>,
+    pub collapsed: HashSet<String>,
     pub camera_expanded: bool,
+    /// Selected keys.
     pub sel: Vec<KeyRef>,
+    /// Selected clips (app.selected is the one the inspector shows).
+    pub clips: Vec<usize>,
     drag: Option<TlDrag>,
     clip: Vec<(usize, PropId, f32, serde_json::Value)>,
     pub curve: Option<KeyRef>,
@@ -30,14 +43,16 @@ pub struct TlState {
     ctx_hit: Option<Hit>,
     snap_line: Option<f32>,
     pub scrubbing: bool,
+    rename: Option<(String, String)>,
+    drop_track: Option<(u32, bool)>,
 }
 
 enum TlDrag {
     Scrub,
     Keys { start_x: f32, anchor: f32, orig: Vec<f32>, moved: bool },
-    Layer { layer: usize, start_x: f32, orig: Box<Layer>, edge: Edge },
+    Clips { lead: usize, start: Pos2, orig: Vec<(usize, Layer)>, edge: Edge, moved: bool },
     Marquee { start: Pos2, add: bool },
-    Reorder { from: usize, start_y: f32, moved: bool },
+    Track { from: u32, start_y: f32, moved: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -47,23 +62,25 @@ enum Edge {
     Out,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum RowKind {
     Camera,
-    Layer(usize),
-    Prop(usize, PropId),
+    CameraProp(PropId),
+    Group(String),
+    Track(u32),
+    Prop(u32, PropId),
 }
 
 #[derive(Clone)]
 enum Hit {
     Ruler,
     Keys(Vec<KeyRef>),
-    Bar(usize, Edge),
-    Toggle(RowKind),
-    Eye(usize),
-    Lock(usize),
-    KeyButton(usize, PropId),
-    Label(RowKind),
+    Clip(usize, Edge),
+    Caret(RowKind),
+    Eye(RowKind),
+    Lock(RowKind),
+    KeyNav(RowKind, i8),
+    Head(RowKind),
     Empty,
 }
 
@@ -71,17 +88,26 @@ struct Row {
     kind: RowKind,
     y: f32,
     h: f32,
+    indent: bool,
 }
 
-fn type_color(l: &Layer) -> Color32 {
+pub fn type_color(l: &Layer) -> Color32 {
     match l.kind {
-        LayerKind::Image(_) => Color32::from_rgb(62, 112, 132),
-        LayerKind::Text(_) => Color32::from_rgb(150, 108, 64),
-        LayerKind::Solid(_) => Color32::from_rgb(96, 96, 102),
-        LayerKind::Baked(_) => Color32::from_rgb(116, 86, 148),
+        LayerKind::Image(_) => Color32::from_rgb(52, 110, 128),
+        LayerKind::Text(_) => Color32::from_rgb(150, 104, 58),
+        LayerKind::Solid(_) => Color32::from_rgb(92, 92, 100),
+        LayerKind::Baked(_) => Color32::from_rgb(112, 82, 150),
     }
 }
-const CAMERA_COL: Color32 = Color32::from_rgb(84, 112, 74);
+pub fn type_icon(l: &Layer) -> &'static str {
+    match l.kind {
+        LayerKind::Image(_) => ph::IMAGE,
+        LayerKind::Text(_) => ph::TEXT_T,
+        LayerKind::Solid(_) => ph::SQUARE,
+        LayerKind::Baked(_) => ph::FILM_STRIP,
+    }
+}
+const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
 
 impl TlState {
     fn x_of(&self, left: f32, t: f32) -> f32 {
@@ -90,6 +116,1262 @@ impl TlState {
     fn t_of(&self, left: f32, x: f32) -> f32 {
         self.scroll_t + (x - left) / self.pps
     }
+}
+
+fn clips_on(app: &App, track: u32) -> Vec<usize> {
+    (0..app.scene.layers.len()).filter(|&i| app.scene.track_of(i) == track).collect()
+}
+fn group_of(app: &App, track: u32) -> Option<String> {
+    clips_on(app, track).into_iter().find_map(|i| app.scene.layers[i].group.clone())
+}
+/// The clip a track row acts on: the selected one if it's on this track, else
+/// the one under the playhead, else the first.
+fn clip_for(app: &App, track: u32) -> Option<usize> {
+    let c = clips_on(app, track);
+    if let Some(s) = app.selected.filter(|s| c.contains(s)) {
+        return Some(s);
+    }
+    c.iter().copied().find(|&i| app.scene.layers[i].visible_at(app.t) || (app.t >= app.scene.layers[i].t_in && app.t < app.scene.layers[i].end(app.scene.duration))).or(c.first().copied())
+}
+fn props_on(app: &App, track: u32) -> Vec<PropId> {
+    let mut v = vec![PropId::Position, PropId::Scale, PropId::Rotation, PropId::Opacity, PropId::Anchor, PropId::Z];
+    if clips_on(app, track).iter().any(|&i| keys::props_of(&app.scene.layers[i]).contains(&PropId::Value)) {
+        v.push(PropId::Value);
+    }
+    v
+}
+fn group_tracks(app: &App, name: &str) -> Vec<u32> {
+    (0..app.scene.track_count()).filter(|&t| group_of(app, t).as_deref() == Some(name)).collect()
+}
+
+fn rows(app: &App, top: f32) -> Vec<Row> {
+    let tl = &app.tl;
+    let mut v = vec![];
+    let mut y = top - tl.scroll_y;
+    let push = |v: &mut Vec<Row>, kind: RowKind, h: f32, indent: bool, y: &mut f32| {
+        v.push(Row { kind, y: *y, h, indent });
+        *y += h;
+    };
+    push(&mut v, RowKind::Camera, TRACK_H, false, &mut y);
+    if tl.camera_expanded {
+        for p in keys::camera_props(&app.scene) {
+            push(&mut v, RowKind::CameraProp(p), PROP_H, false, &mut y);
+        }
+    }
+    let mut last_group: Option<String> = None;
+    for t in (0..app.scene.track_count()).rev() {
+        if clips_on(app, t).is_empty() {
+            continue;
+        }
+        let g = group_of(app, t);
+        if g.is_some() && g != last_group {
+            push(&mut v, RowKind::Group(g.clone().unwrap()), GROUP_H, false, &mut y);
+        }
+        last_group = g.clone();
+        if g.as_ref().map_or(false, |g| tl.collapsed.contains(g)) {
+            continue;
+        }
+        push(&mut v, RowKind::Track(t), TRACK_H, g.is_some(), &mut y);
+        if tl.expanded.contains(&t) {
+            for p in props_on(app, t) {
+                push(&mut v, RowKind::Prop(t, p), PROP_H, g.is_some(), &mut y);
+            }
+        }
+    }
+    v
+}
+
+/// Keys drawn on a row: (time, the keys at that time, ease of the first).
+fn row_keys(app: &App, kind: &RowKind) -> Vec<(f32, Vec<KeyRef>, Ease)> {
+    let mut out: Vec<(f32, Vec<KeyRef>, Ease)> = vec![];
+    let props: Vec<(usize, PropId)> = match kind {
+        RowKind::Camera => keys::camera_props(&app.scene).into_iter().map(|p| (CAMERA, p)).collect(),
+        RowKind::CameraProp(p) => vec![(CAMERA, *p)],
+        RowKind::Track(t) => clips_on(app, *t).into_iter().flat_map(|i| keys::props_of(&app.scene.layers[i]).into_iter().map(move |p| (i, p))).collect(),
+        RowKind::Prop(t, p) => clips_on(app, *t).into_iter().map(|i| (i, *p)).collect(),
+        RowKind::Group(_) => vec![],
+    };
+    for (layer, p) in props {
+        let Some(tr) = keys::track(&app.scene, layer, p) else { continue };
+        if tr.len() < 2 {
+            continue;
+        }
+        for i in 0..tr.len() {
+            let t = tr.time(i);
+            let kr = KeyRef { layer, prop: p, idx: i };
+            if let Some(e) = out.iter_mut().find(|e| (e.0 - t).abs() < 1e-4) {
+                e.1.push(kr);
+            } else {
+                out.push((t, vec![kr], tr.ease(i)));
+            }
+        }
+    }
+    out
+}
+
+fn key_y(row: &Row) -> f32 {
+    match row.kind {
+        RowKind::Track(_) => row.y + KEY_DY,
+        _ => row.y + row.h / 2.0,
+    }
+}
+
+/// AE-style key shapes: diamond linear, square hold, hourglass for eases.
+fn key_shape(p: &egui::Painter, c: Pos2, r: f32, ease: Ease, fill: Color32, stroke: Stroke) {
+    match ease {
+        Ease::Hold => {
+            p.rect(Rect::from_center_size(c, vec2(r * 1.5, r * 1.5)), 1.0, fill, stroke, egui::StrokeKind::Middle);
+        }
+        Ease::Linear => {
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, stroke));
+        }
+        _ => {
+            // hourglass: two triangles meeting at the centre
+            let w = r * 0.8;
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(-w, -r), c + vec2(w, -r), c], fill, stroke));
+            p.add(egui::Shape::convex_polygon(vec![c, c + vec2(w, r), c + vec2(-w, r)], fill, stroke));
+        }
+    }
+}
+
+pub fn timeline(app: &mut App, ctx: &egui::Context) {
+    // keep the clip selection in step with clicks on the stage
+    match app.selected {
+        Some(s) if !app.tl.clips.contains(&s) => app.tl.clips = vec![s],
+        None => app.tl.clips.clear(),
+        _ => {}
+    }
+    app.tl.clips.retain(|&i| i < app.scene.layers.len());
+    egui::TopBottomPanel::bottom("timeline")
+        .resizable(true)
+        .default_height(320.0)
+        .min_height(150.0)
+        .frame(egui::Frame::new().fill(Color32::from_rgb(20, 24, 25)).stroke(Stroke::new(1.0f32, Color32::from_rgb(38, 43, 46))))
+        .show(ctx, |ui| {
+            toolbar(app, ui);
+            let area = ui.available_rect_before_wrap();
+            let resp = ui.allocate_rect(area, Sense::click_and_drag());
+            body(app, ui, area, &resp);
+        });
+    curve_window(app, ctx);
+}
+
+pub fn icon_button(ui: &mut egui::Ui, icon: &str, tip: &str, enabled: bool) -> bool {
+    // the tooltip shows on greyed-out buttons too, so you can see what they'd do
+    ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(icon).size(16.0)).min_size(vec2(26.0, 24.0)))
+        .on_hover_text(tip)
+        .on_disabled_hover_text(format!("{tip}\n(nothing selected for this yet)"))
+        .clicked()
+}
+pub fn icon_toggle(ui: &mut egui::Ui, on: &mut bool, icon: &str, tip: &str) {
+    let col = if *on { ACCENT } else { T_SUBDUED };
+    if ui.add(egui::Button::new(egui::RichText::new(icon).size(16.0).color(col)).min_size(vec2(26.0, 24.0))).on_hover_text(tip).clicked() {
+        *on ^= true;
+    }
+}
+fn divider(ui: &mut egui::Ui) {
+    ui.add_space(4.0);
+    let (r, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, Color32::from_rgb(38, 43, 46));
+    ui.add_space(4.0);
+}
+
+fn toolbar(app: &mut App, ui: &mut egui::Ui) {
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 4)).fill(Color32::from_rgb(28, 33, 35)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.menu_button(egui::RichText::new(format!("{}  Add", ph::PLUS)).size(13.0), |ui| {
+                if ui.button(format!("{}  Image…", ph::IMAGE)).clicked() {
+                    ui.close_menu();
+                    crate::panels::add_image(app);
+                }
+                if ui.button(format!("{}  Video…", ph::FILM_STRIP)).clicked() {
+                    ui.close_menu();
+                    crate::panels::add_video(app);
+                }
+                if ui.button(format!("{}  Text", ph::TEXT_T)).clicked() {
+                    ui.close_menu();
+                    crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
+                }
+                if ui.button(format!("{}  Solid", ph::SQUARE)).clicked() {
+                    ui.close_menu();
+                    crate::panels::add_layer(app, "solid", r#"{"type":"solid","color":[214,52,40,255],"size":[400,400]}"#);
+                }
+            });
+            divider(ui);
+            let has = app.selected.is_some();
+            let many = app.tl.clips.len();
+            if icon_button(ui, ph::SCISSORS, "Split the clip at the playhead (⌘B, ⌘K or S)", has) {
+                crate::panels::layer_action(app, app.selected.unwrap(), "split");
+            }
+            if icon_button(ui, ph::COPY, "Duplicate clip (⌘D)", has) {
+                crate::panels::layer_action(app, app.selected.unwrap(), "dup");
+            }
+            if icon_button(ui, ph::TRASH, "Delete clip (⌫ when no keys are selected)", has) {
+                delete_clips(app);
+            }
+            divider(ui);
+            if icon_button(ui, ph::FOLDER_SIMPLE_PLUS, "Group the selected clips' tracks (⌘G); shift-click clips to pick several", many >= 1) {
+                group_selected(app);
+            }
+            let in_group = app.selected.map_or(false, |i| app.scene.layers[i].group.is_some());
+            if icon_button(ui, ph::FOLDER_SIMPLE_MINUS, "Ungroup (⌘⇧G)", in_group) {
+                ungroup_selected(app);
+            }
+            divider(ui);
+            if icon_button(ui, ph::DIAMOND, "Key position, scale, rotation and opacity at the playhead (K)", has) {
+                key_all(app);
+            }
+            if icon_button(ui, ph::BEZIER_CURVE, "Ease curve of the selected key", true) {
+                app.tl.show_curve ^= true;
+            }
+            divider(ui);
+            icon_toggle(ui, &mut app.snap, ph::MAGNET, "Snapping (hold ⌘ while dragging to skip)");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, ph::FRAME_CORNERS, "Fit the whole scene", true) {
+                    app.tl.pps = 0.0;
+                }
+                if icon_button(ui, ph::MAGNIFYING_GLASS_PLUS, "Zoom in (⌘ scroll or pinch)", true) {
+                    app.tl.pps = (app.tl.pps * 1.5).min(4000.0);
+                }
+                if icon_button(ui, ph::MAGNIFYING_GLASS_MINUS, "Zoom out", true) {
+                    app.tl.pps = (app.tl.pps / 1.5).max(8.0);
+                }
+                if !app.tl.sel.is_empty() {
+                    ui.label(egui::RichText::new(format!("{} keys", app.tl.sel.len())).color(T_SUBDUED).size(11.0));
+                }
+            });
+        });
+    });
+}
+
+fn delete_clips(app: &mut App) {
+    let mut v = app.tl.clips.clone();
+    if v.is_empty() {
+        v.extend(app.selected);
+    }
+    v.sort();
+    v.dedup();
+    app.tl.sel.clear();
+    app.tl.curve = None;
+    for i in v.into_iter().rev() {
+        if i < app.scene.layers.len() {
+            app.scene.layers.remove(i);
+        }
+    }
+    app.scene.normalize_tracks();
+    app.selected = None;
+    app.tl.clips.clear();
+    app.edited();
+}
+
+/// Reorder tracks: `order` lists old track numbers from bottom to top.
+fn apply_track_order(app: &mut App, order: &[u32]) {
+    let mut map = vec![0u32; app.scene.track_count() as usize];
+    for (new, &old) in order.iter().enumerate() {
+        if (old as usize) < map.len() {
+            map[old as usize] = new as u32;
+        }
+    }
+    for i in 0..app.scene.layers.len() {
+        let t = app.scene.track_of(i);
+        app.scene.layers[i].track = Some(map[t as usize]);
+    }
+    app.tl.expanded = app.tl.expanded.iter().filter_map(|&t| map.get(t as usize).copied()).collect();
+}
+
+fn group_selected(app: &mut App) {
+    app.scene.normalize_tracks();
+    let mut tracks: Vec<u32> = app.tl.clips.iter().map(|&i| app.scene.track_of(i)).collect();
+    tracks.sort();
+    tracks.dedup();
+    if tracks.is_empty() {
+        return;
+    }
+    let mut n = 1;
+    let name = loop {
+        let c = format!("group {n}");
+        if !app.scene.layers.iter().any(|l| l.group.as_deref() == Some(&c)) {
+            break c;
+        }
+        n += 1;
+    };
+    // pull member tracks together just under the topmost one
+    let top = *tracks.last().unwrap();
+    let mut order: Vec<u32> = vec![];
+    for t in 0..app.scene.track_count() {
+        if tracks.contains(&t) {
+            continue;
+        }
+        order.push(t);
+    }
+    let pos = order.iter().filter(|&&t| t < top).count();
+    for (k, t) in tracks.iter().enumerate() {
+        order.insert(pos + k, *t);
+    }
+    for i in 0..app.scene.layers.len() {
+        if tracks.contains(&app.scene.track_of(i)) {
+            app.scene.layers[i].group = Some(name.clone());
+        }
+    }
+    apply_track_order(app, &order);
+    app.status = format!("grouped {} tracks as “{name}” (right-click the folder to rename)", tracks.len());
+    app.edited();
+}
+
+fn ungroup_selected(app: &mut App) {
+    let Some(g) = app.selected.and_then(|i| app.scene.layers[i].group.clone()) else { return };
+    for l in &mut app.scene.layers {
+        if l.group.as_deref() == Some(&g) {
+            l.group = None;
+        }
+    }
+    app.tl.collapsed.remove(&g);
+    app.edited();
+}
+
+/// Keys of a prop row (or of the camera) in time order, for ◀ ▶ navigation.
+fn nav_times(app: &App, kind: &RowKind) -> Vec<f32> {
+    let mut v: Vec<f32> = row_keys(app, kind).into_iter().map(|k| k.0).collect();
+    v.sort_by(f32::total_cmp);
+    v
+}
+fn jump(app: &mut App, kind: &RowKind, dir: i8) {
+    let eps = app.frame_dt() * 0.5;
+    let ts = nav_times(app, kind);
+    let t = if dir < 0 { ts.iter().rev().find(|&&k| k < app.t - eps) } else { ts.iter().find(|&&k| k > app.t + eps) };
+    if let Some(&t) = t {
+        app.t = t;
+        app.playing = None;
+        if let Some(a) = &app.audio {
+            a.stop();
+        }
+    }
+}
+
+/// Previous/next key of the selected clip (or anything) from the playhead.
+pub fn jump_any(app: &mut App, dir: i8) {
+    let eps = app.frame_dt() * 0.5;
+    let mut ts: Vec<f32> = keys::all_keys(&app.scene).into_iter().filter(|(k, _)| app.selected.map_or(true, |s| k.layer == s)).map(|x| x.1).collect();
+    ts.sort_by(f32::total_cmp);
+    let t = if dir < 0 { ts.iter().rev().find(|&&k| k < app.t - eps) } else { ts.iter().find(|&&k| k > app.t + eps) };
+    if let Some(&t) = t {
+        app.t = t;
+        app.playing = None;
+    }
+}
+
+fn row_at(rows: &[Row], y: f32) -> Option<&Row> {
+    rows.iter().find(|r| y >= r.y && y < r.y + r.h)
+}
+
+/// Track a dragged clip would land on at pointer y; (track, new track on top).
+fn drop_target(app: &App, rows: &[Row], y: f32) -> Option<(u32, bool)> {
+    let first = rows.iter().find(|r| matches!(r.kind, RowKind::Track(_) | RowKind::Group(_)))?;
+    if y < first.y {
+        return Some((app.scene.track_count(), true));
+    }
+    match &row_at(rows, y)?.kind {
+        RowKind::Track(t) | RowKind::Prop(t, _) => Some((*t, false)),
+        RowKind::Group(g) => group_tracks(app, g).last().map(|&t| (t, false)),
+        _ => None,
+    }
+}
+
+fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
+    let p = ui.painter_at(area);
+    let left = area.min.x + HEAD_W;
+    let track_w = (area.max.x - left).max(50.0);
+    if app.tl.pps <= 0.0 {
+        app.tl.pps = track_w / (app.scene.duration * 1.03).max(0.5);
+        app.tl.scroll_t = -12.0 / app.tl.pps;
+    }
+    let extra_h = crate::audio::extra_rows_height(app);
+    let rows_top = area.min.y + RULER_H + extra_h;
+    let rows = rows(app, rows_top);
+    let content_h = rows.last().map_or(0.0, |r| r.y + r.h + app.tl.scroll_y - rows_top);
+
+    // ---------------- scroll / zoom
+    if resp.hovered() {
+        let (scroll, zoom, mods, hover) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.hover_pos()));
+        let mx = hover.map_or(left, |h| h.x.max(left));
+        if zoom != 1.0 || (mods.command && scroll.y != 0.0) {
+            let f = if zoom != 1.0 { zoom } else { (scroll.y * 0.01).exp() };
+            let tm = app.tl.t_of(left, mx);
+            app.tl.pps = (app.tl.pps * f).clamp(8.0, 4000.0);
+            app.tl.scroll_t = tm - (mx - left) / app.tl.pps;
+        } else {
+            let (dx, dy) = if mods.shift { (scroll.y, 0.0) } else { (scroll.x, scroll.y) };
+            app.tl.scroll_t -= dx / app.tl.pps;
+            app.tl.scroll_y -= dy;
+        }
+    }
+    app.tl.scroll_y = app.tl.scroll_y.clamp(0.0, (content_h - (area.max.y - rows_top) + 20.0).max(0.0));
+    let span = track_w / app.tl.pps;
+    let lo = -12.0 / app.tl.pps;
+    let hi = (app.scene.duration - span * 0.5).max(lo);
+    app.tl.scroll_t = app.tl.scroll_t.clamp(lo, hi);
+
+    // ---------------- hit testing
+    let hit_at = |app: &App, pos: Pos2| -> Hit {
+        if pos.y < rows_top {
+            return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
+        }
+        let Some(row) = row_at(&rows, pos.y) else { return Hit::Empty };
+        let k = row.kind.clone();
+        if pos.x < left {
+            let x = pos.x - area.min.x - if row.indent { 14.0 } else { 0.0 };
+            let xr = left - pos.x;
+            return match &k {
+                RowKind::Camera | RowKind::Group(_) | RowKind::Track(_) if x < 22.0 => Hit::Caret(k),
+                RowKind::Group(_) | RowKind::Track(_) if xr < 26.0 => Hit::Lock(k),
+                RowKind::Group(_) | RowKind::Track(_) if xr < 50.0 => Hit::Eye(k),
+                RowKind::Prop(..) | RowKind::CameraProp(_) if (14.0..32.0).contains(&x) => Hit::KeyNav(k, -1),
+                RowKind::Prop(..) | RowKind::CameraProp(_) if (32.0..50.0).contains(&x) => Hit::KeyNav(k, 0),
+                RowKind::Prop(..) | RowKind::CameraProp(_) if (50.0..68.0).contains(&x) => Hit::KeyNav(k, 1),
+                _ => Hit::Head(k),
+            };
+        }
+        let ky = key_y(row);
+        let mut best: Option<(f32, Vec<KeyRef>)> = None;
+        for (t, ks, _) in row_keys(app, &k) {
+            let d = (app.tl.x_of(left, t) - pos.x).abs();
+            if d < 7.0 && (pos.y - ky).abs() < 7.0 && best.as_ref().map_or(true, |b| d < b.0) {
+                best = Some((d, ks));
+            }
+        }
+        if let Some((_, ks)) = best {
+            return Hit::Keys(ks);
+        }
+        if let RowKind::Track(t) = k {
+            for i in clips_on(app, t) {
+                let l = &app.scene.layers[i];
+                let x0 = app.tl.x_of(left, l.t_in);
+                let x1 = app.tl.x_of(left, l.end(app.scene.duration));
+                if pos.x > x0 - 5.0 && pos.x < x1 + 5.0 {
+                    let w = (x1 - x0).max(0.0);
+                    let grab = (w * 0.25).clamp(2.0, 6.0);
+                    return if pos.x < x0 + grab { Hit::Clip(i, Edge::In) } else if pos.x > x1 - grab { Hit::Clip(i, Edge::Out) } else { Hit::Clip(i, Edge::Body) };
+                }
+            }
+        }
+        Hit::Empty
+    };
+
+    let (pressed, released, down, ptr, mods, dbl) =
+        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers, i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+
+    // hover cursor over clip edges
+    if let Some(h) = ui.input(|i| i.pointer.hover_pos()).filter(|h| area.contains(*h) && app.tl.drag.is_none()) {
+        match hit_at(app, h) {
+            Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+            Hit::Keys(_) | Hit::Caret(_) | Hit::Eye(_) | Hit::Lock(_) | Hit::KeyNav(..) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
+            _ => {}
+        }
+    }
+
+    if pressed {
+        if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
+            match hit_at(app, pos) {
+                Hit::Ruler => app.tl.drag = Some(TlDrag::Scrub),
+                Hit::Keys(ks) => {
+                    // clicking a key takes the playhead there, so the stage shows (and edits) that pose
+                    if let Some(t) = keys::track(&app.scene, ks[0].layer, ks[0].prop).map(|tr| tr.time(ks[0].idx)) {
+                        if !mods.shift {
+                            app.t = t;
+                            app.playing = None;
+                            if let Some(a) = &app.audio {
+                                a.stop();
+                            }
+                        }
+                    }
+                    if mods.shift {
+                        let all_in = ks.iter().all(|k| app.tl.sel.contains(k));
+                        if all_in {
+                            app.tl.sel.retain(|k| !ks.contains(k));
+                        } else {
+                            for k in &ks {
+                                if !app.tl.sel.contains(k) {
+                                    app.tl.sel.push(*k);
+                                }
+                            }
+                        }
+                    } else if !ks.iter().all(|k| app.tl.sel.contains(k)) {
+                        app.tl.sel = ks.clone();
+                    }
+                    app.tl.curve = Some(ks[0]);
+                    if ks[0].layer != CAMERA {
+                        app.selected = Some(ks[0].layer);
+                    }
+                    let anchor = keys::track(&app.scene, ks[0].layer, ks[0].prop).map_or(0.0, |tr| tr.time(ks[0].idx));
+                    let orig = app.tl.sel.iter().map(|k| keys::track(&app.scene, k.layer, k.prop).map_or(0.0, |tr| tr.time(k.idx))).collect();
+                    app.tl.drag = Some(TlDrag::Keys { start_x: pos.x, anchor, orig, moved: false });
+                }
+                Hit::Clip(i, edge) => {
+                    if mods.shift || mods.command {
+                        if let Some(k) = app.tl.clips.iter().position(|&c| c == i) {
+                            app.tl.clips.remove(k);
+                            app.selected = app.tl.clips.last().copied();
+                            return paint_all(app, &p, area, left, rows_top, &rows);
+                        }
+                        app.tl.clips.push(i);
+                    } else if !app.tl.clips.contains(&i) {
+                        app.tl.clips = vec![i];
+                    }
+                    app.selected = Some(i);
+                    if dbl {
+                        let t = app.scene.track_of(i);
+                        if !app.tl.expanded.remove(&t) {
+                            app.tl.expanded.insert(t);
+                        }
+                    } else {
+                        let movers: Vec<usize> = if edge == Edge::Body { app.tl.clips.clone() } else { vec![i] };
+                        let orig: Vec<(usize, Layer)> = movers.into_iter().filter(|&c| !app.scene.layers[c].locked).map(|c| (c, app.scene.layers[c].clone())).collect();
+                        if !orig.is_empty() {
+                            app.scene.normalize_tracks();
+                            app.tl.drag = Some(TlDrag::Clips { lead: i, start: pos, orig, edge, moved: false });
+                        }
+                    }
+                }
+                Hit::Caret(RowKind::Camera) => app.tl.camera_expanded ^= true,
+                Hit::Caret(RowKind::Track(t)) => {
+                    if !app.tl.expanded.remove(&t) {
+                        app.tl.expanded.insert(t);
+                    }
+                }
+                Hit::Caret(RowKind::Group(g)) => {
+                    if !app.tl.collapsed.remove(&g) {
+                        app.tl.collapsed.insert(g);
+                    }
+                }
+                Hit::Eye(k) | Hit::Lock(k) => {
+                    let eye = matches!(hit_at(app, pos), Hit::Eye(_));
+                    let members: Vec<usize> = match &k {
+                        RowKind::Track(t) => clips_on(app, *t),
+                        RowKind::Group(g) => group_tracks(app, g).into_iter().flat_map(|t| clips_on(app, t)).collect(),
+                        _ => vec![],
+                    };
+                    let all = members.iter().all(|&i| if eye { app.scene.layers[i].hidden } else { app.scene.layers[i].locked });
+                    for i in members {
+                        if eye {
+                            app.scene.layers[i].hidden = !all;
+                        } else {
+                            app.scene.layers[i].locked = !all;
+                        }
+                    }
+                    app.edited();
+                }
+                Hit::KeyNav(k, d) => {
+                    if d == 0 {
+                        let (layer, prop) = match &k {
+                            RowKind::Prop(t, p) => (clip_for(app, *t), *p),
+                            RowKind::CameraProp(p) => (Some(CAMERA), *p),
+                            _ => (None, PropId::Position),
+                        };
+                        if let Some(l) = layer {
+                            toggle_key(app, l, prop);
+                        }
+                    } else {
+                        jump(app, &k, d);
+                    }
+                }
+                Hit::Head(RowKind::Track(t)) => {
+                    if let Some(i) = clip_for(app, t) {
+                        app.selected = Some(i);
+                        app.tl.clips = vec![i];
+                    }
+                    if dbl {
+                        if !app.tl.expanded.remove(&t) {
+                            app.tl.expanded.insert(t);
+                        }
+                    } else {
+                        app.tl.drag = Some(TlDrag::Track { from: t, start_y: pos.y, moved: false });
+                    }
+                }
+                Hit::Head(RowKind::Group(g)) => {
+                    let members: Vec<usize> = group_tracks(app, &g).into_iter().flat_map(|t| clips_on(app, t)).collect();
+                    app.selected = members.first().copied();
+                    app.tl.clips = members;
+                    if dbl && !app.tl.collapsed.remove(&g) {
+                        app.tl.collapsed.insert(g);
+                    }
+                }
+                Hit::Head(RowKind::Prop(t, _)) => {
+                    if let Some(i) = clip_for(app, t) {
+                        app.selected = Some(i);
+                    }
+                }
+                Hit::Head(_) | Hit::Caret(_) => {}
+                Hit::Empty => {
+                    if pos.x >= left {
+                        app.tl.drag = Some(TlDrag::Marquee { start: pos, add: mods.shift });
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------- dragging
+    app.tl.snap_line = None;
+    app.tl.scrubbing = false;
+    app.tl.drop_track = None;
+    let snap_on = app.snap && !mods.command;
+    if let (Some(pos), true) = (ptr, down) {
+        let pps = app.tl.pps;
+        match app.tl.drag.take() {
+            Some(TlDrag::Scrub) => {
+                let t = app.tl.t_of(left, pos.x);
+                let (t, s) = snap(app, t, &[], pps, snap_on && mods.shift);
+                app.t = t;
+                app.playing = None;
+                app.tl.snap_line = s;
+                app.tl.scrubbing = true;
+                app.tl.drag = Some(TlDrag::Scrub);
+            }
+            Some(TlDrag::Keys { start_x, anchor, orig, mut moved }) => {
+                if (pos.x - start_x).abs() > 2.0 || moved {
+                    moved = true;
+                    let sel = app.tl.sel.clone();
+                    let (na, s) = snap(app, anchor + (pos.x - start_x) / pps, &sel, pps, snap_on);
+                    app.tl.snap_line = s;
+                    let delta = na - anchor;
+                    let dur = app.scene.duration;
+                    let fps = app.scene.fps;
+                    for (k, o) in sel.iter().zip(&orig) {
+                        if let Some(tr) = keys::track_mut(&mut app.scene, k.layer, k.prop) {
+                            if k.idx < tr.len() {
+                                let nt = (((o + delta) * fps).round() / fps).clamp(0.0, dur);
+                                tr.set_time(k.idx, if s.is_some() && (o - anchor).abs() < 1e-5 { na } else { nt });
+                            }
+                        }
+                    }
+                    let mut touched: Vec<(usize, PropId)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
+                    touched.sort_by_key(|x| (x.0, x.1 as u8));
+                    touched.dedup();
+                    for (layer, prop) in touched {
+                        if let Some(tr) = keys::track_mut(&mut app.scene, layer, prop) {
+                            let map = tr.sort_map();
+                            for k in app.tl.sel.iter_mut().filter(|k| k.layer == layer && k.prop == prop) {
+                                k.idx = map[k.idx];
+                            }
+                            if let Some(c) = app.tl.curve.as_mut().filter(|c| c.layer == layer && c.prop == prop) {
+                                if c.idx < map.len() {
+                                    c.idx = map[c.idx];
+                                }
+                            }
+                        }
+                    }
+                    // the playhead rides along with the key being dragged
+                    app.t = na;
+                    app.edited();
+                }
+                app.tl.drag = Some(TlDrag::Keys { start_x, anchor, orig, moved });
+            }
+            Some(TlDrag::Clips { lead, start, orig, edge, mut moved }) => {
+                moved |= (pos - start).length() > 3.0;
+                if moved {
+                    let d_raw = (pos.x - start.x) / pps;
+                    let dur = app.scene.duration;
+                    let fd = app.frame_dt();
+                    let lead_o = orig.iter().find(|o| o.0 == lead).map(|o| o.1.clone()).unwrap_or_else(|| orig[0].1.clone());
+                    let movers: Vec<usize> = orig.iter().map(|o| o.0).collect();
+                    match edge {
+                        Edge::Body => {
+                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
+                            let mut d = nt - lead_o.t_in;
+                            // keep every moved clip inside [0, end]
+                            for (_, o) in &orig {
+                                d = d.max(-o.t_in);
+                            }
+                            app.tl.snap_line = s;
+                            // vertical: move to another track when the lead clip fits there
+                            let target = if orig.len() == 1 { drop_target(app, &rows, pos.y) } else { None };
+                            for (c, o) in &orig {
+                                let mut l = o.clone();
+                                l.t_in = (o.t_in + d).max(0.0);
+                                l.t_out = o.t_out.map(|x| (x + d).min(dur));
+                                shift_layer(&mut l, d);
+                                app.scene.layers[*c] = l;
+                            }
+                            if let Some((t, new_top)) = target {
+                                let l = &app.scene.layers[lead];
+                                let (a, b) = (l.t_in, l.end(dur));
+                                if new_top {
+                                    app.tl.drop_track = Some((t, true));
+                                } else if t != lead_o.track.unwrap_or(0) && !app.scene.track_busy(t, a, b, &movers) {
+                                    app.scene.layers[lead].track = Some(t);
+                                    app.scene.layers[lead].group = group_of(app, t).filter(|_| clips_on(app, t).iter().any(|&c| c != lead));
+                                    app.tl.drop_track = Some((t, false));
+                                } else if t == lead_o.track.unwrap_or(0) {
+                                    app.scene.layers[lead].track = lead_o.track;
+                                    app.scene.layers[lead].group = lead_o.group.clone();
+                                }
+                            }
+                        }
+                        Edge::In => {
+                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
+                            app.tl.snap_line = s;
+                            let mut l = lead_o.clone();
+                            l.t_in = nt.clamp(0.0, lead_o.end(dur) - fd);
+                            // trimming the head of a video skips into it, like a real editor
+                            if let LayerKind::Baked(b) = &mut l.kind {
+                                if let LayerKind::Baked(ob) = &lead_o.kind {
+                                    b.start = (ob.start + (l.t_in - lead_o.t_in)).max(0.0);
+                                }
+                            }
+                            app.scene.layers[lead] = l;
+                        }
+                        Edge::Out => {
+                            let (nt, s) = snap(app, lead_o.end(dur) + d_raw, &[], pps, snap_on);
+                            app.tl.snap_line = s;
+                            let o = nt.clamp(lead_o.t_in + fd, dur);
+                            app.scene.layers[lead].t_out = if o >= dur - 1e-4 { None } else { Some(o) };
+                        }
+                    }
+                    app.edited();
+                }
+                app.tl.drag = Some(TlDrag::Clips { lead, start, orig, edge, moved });
+            }
+            Some(TlDrag::Marquee { start, add }) => {
+                let r = Rect::from_two_pos(start, pos);
+                p.rect(r, 2.0, Color32::from_rgba_unmultiplied(232, 140, 64, 20), Stroke::new(1.0f32, ACCENT), egui::StrokeKind::Middle);
+                app.tl.drag = Some(TlDrag::Marquee { start, add });
+            }
+            Some(TlDrag::Track { from, start_y, mut moved }) => {
+                moved |= (pos.y - start_y).abs() > 4.0;
+                if moved {
+                    if let Some((t, top)) = drop_target(app, &rows, pos.y) {
+                        app.tl.drop_track = Some((t, top));
+                    }
+                }
+                app.tl.drag = Some(TlDrag::Track { from, start_y, moved });
+            }
+            None => {}
+        }
+    }
+    if released || !down {
+        match app.tl.drag.take() {
+            Some(TlDrag::Clips { lead, moved: true, edge: Edge::Body, orig, .. }) if orig.len() == 1 => {
+                if let Some((t, true)) = ptr.and_then(|p| drop_target(app, &rows, p.y)) {
+                    app.scene.layers[lead].track = Some(t);
+                    app.scene.layers[lead].group = None;
+                }
+                app.scene.normalize_tracks();
+                app.edited();
+            }
+            Some(TlDrag::Track { from, moved: true, .. }) => {
+                if let Some((to, top)) = ptr.and_then(|p| drop_target(app, &rows, p.y)) {
+                    let to = if top { app.scene.track_count() - 1 } else { to };
+                    if to != from {
+                        let mut order: Vec<u32> = (0..app.scene.track_count()).filter(|&t| t != from).collect();
+                        let pos = order.iter().position(|&t| t == to).map_or(order.len(), |k| if to > from { k + 1 } else { k });
+                        order.insert(pos, from);
+                        // a track dropped among a group's tracks joins it; dropped outside, it leaves
+                        let g = group_of(app, to);
+                        for i in clips_on(app, from) {
+                            app.scene.layers[i].group = g.clone();
+                        }
+                        apply_track_order(app, &order);
+                        app.edited();
+                    }
+                }
+            }
+            Some(TlDrag::Marquee { start, add }) => {
+                if let Some(pos) = ptr {
+                    let r = Rect::from_two_pos(start, pos);
+                    if !add {
+                        app.tl.sel.clear();
+                    }
+                    if r.width() > 3.0 || r.height() > 3.0 {
+                        for row in &rows {
+                            let ky = key_y(row);
+                            if ky < r.min.y || ky > r.max.y {
+                                continue;
+                            }
+                            if let RowKind::Track(t) = row.kind {
+                                if app.tl.expanded.contains(&t) {
+                                    continue;
+                                }
+                            }
+                            for (t, ks, _) in row_keys(app, &row.kind) {
+                                let x = app.tl.x_of(left, t);
+                                if x >= r.min.x && x <= r.max.x {
+                                    for k in ks {
+                                        if !app.tl.sel.contains(&k) {
+                                            app.tl.sel.push(k);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        app.tl.curve = None;
+                        app.selected = None;
+                        app.tl.clips.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    app.interacting |= app.tl.scrubbing;
+
+    // context menu
+    if resp.secondary_clicked() {
+        app.tl.ctx_hit = ptr.map(|p| hit_at(app, p));
+        match &app.tl.ctx_hit {
+            Some(Hit::Keys(ks)) if !ks.iter().all(|k| app.tl.sel.contains(k)) => app.tl.sel = ks.clone(),
+            Some(Hit::Clip(i, _)) => {
+                if !app.tl.clips.contains(i) {
+                    app.tl.clips = vec![*i];
+                }
+                app.selected = Some(*i);
+            }
+            Some(Hit::Head(RowKind::Group(g))) => app.tl.rename = Some((g.clone(), g.clone())),
+            _ => {}
+        }
+    }
+    resp.context_menu(|ui| context_menu(app, ui));
+
+    // keyboard
+    if !ui.ctx().wants_keyboard_input() {
+        use egui::{Key, Modifiers};
+        let (del, copy, pastek, kall, esc, dup, split, grp, ungrp) = ui.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace),
+                i.consume_key(Modifiers::COMMAND, Key::C),
+                i.consume_key(Modifiers::COMMAND, Key::V),
+                i.consume_key(Modifiers::NONE, Key::K),
+                i.key_pressed(Key::Escape),
+                i.consume_key(Modifiers::COMMAND, Key::D),
+                i.consume_key(Modifiers::NONE, Key::S) || i.consume_key(Modifiers::COMMAND, Key::B) || i.consume_key(Modifiers::COMMAND, Key::K),
+                i.consume_key(Modifiers::COMMAND, Key::G),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G),
+            )
+        });
+        if del {
+            if !app.tl.sel.is_empty() {
+                delete_selected(app);
+            } else if app.selected.is_some() {
+                delete_clips(app);
+            }
+        }
+        if copy && !app.tl.sel.is_empty() {
+            copy_selected(app);
+        }
+        if pastek && !app.tl.clip.is_empty() {
+            paste(app);
+        }
+        if kall {
+            key_all(app);
+        }
+        if esc {
+            app.tl.sel.clear();
+        }
+        if let (true, Some(i)) = (dup, app.selected) {
+            crate::panels::layer_action(app, i, "dup");
+        }
+        if let (true, Some(i)) = (split, app.selected) {
+            crate::panels::layer_action(app, i, "split");
+        }
+        // CapCut-style: Q trims the clip's start to the playhead, W its end
+        let (q, w) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Q), i.consume_key(Modifiers::NONE, Key::W)));
+        if let Some(i) = app.selected {
+            let t = app.quantize(app.t);
+            let dur = app.scene.duration;
+            let l = &app.scene.layers[i];
+            if q && t > l.t_in && t < l.end(dur) {
+                let d = t - l.t_in;
+                let l = &mut app.scene.layers[i];
+                l.t_in = t;
+                if let LayerKind::Baked(b) = &mut l.kind {
+                    b.start += d;
+                }
+                app.edited();
+            } else if w && t > l.t_in && t < l.end(dur) {
+                app.scene.layers[i].t_out = Some(t);
+                app.edited();
+            }
+        }
+        if ungrp {
+            ungroup_selected(app);
+        } else if grp && !app.tl.clips.is_empty() {
+            group_selected(app);
+        }
+    }
+
+    paint_all(app, &p, area, left, rows_top, &rows);
+}
+
+fn paint_all(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, rows: &[Row]) {
+    paint(app, p, area, left, rows_top, rows);
+    crate::audio::paint_rows(app, p, area, left, area.min.y + RULER_H);
+    paint_ruler(app, p, area, left, rows_top);
+}
+
+fn context_menu(app: &mut App, ui: &mut egui::Ui) {
+    match app.tl.ctx_hit.clone() {
+        Some(Hit::Keys(_)) => {
+            ui.label(egui::RichText::new(format!("{} keys", app.tl.sel.len())).color(T_SUBDUED));
+            for e in Ease::NAMED {
+                if ui.button(e.label()).clicked() {
+                    set_ease_selected(app, e);
+                    ui.close_menu();
+                }
+            }
+            if ui.button(format!("{}  Edit curve…", ph::BEZIER_CURVE)).clicked() {
+                app.tl.show_curve = true;
+                app.tl.curve = app.tl.sel.first().copied();
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(format!("{}  Copy  ⌘C", ph::COPY)).clicked() {
+                copy_selected(app);
+                ui.close_menu();
+            }
+            if ui.button(format!("{}  Delete  ⌫", ph::TRASH)).clicked() {
+                delete_selected(app);
+                ui.close_menu();
+            }
+        }
+        Some(Hit::Head(RowKind::Group(_))) => {
+            if let Some((old, mut name)) = app.tl.rename.clone() {
+                ui.label(egui::RichText::new("Group name").color(T_SUBDUED));
+                let r = ui.text_edit_singleline(&mut name);
+                r.request_focus();
+                app.tl.rename = Some((old.clone(), name.clone()));
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.button("Rename").clicked() {
+                    let name = name.trim().to_string();
+                    if !name.is_empty() && name != old {
+                        for l in &mut app.scene.layers {
+                            if l.group.as_deref() == Some(&old) {
+                                l.group = Some(name.clone());
+                            }
+                        }
+                        if app.tl.collapsed.remove(&old) {
+                            app.tl.collapsed.insert(name);
+                        }
+                        app.edited();
+                    }
+                    app.tl.rename = None;
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  Ungroup", ph::FOLDER_SIMPLE_MINUS)).clicked() {
+                    for l in &mut app.scene.layers {
+                        if l.group.as_deref() == Some(&old) {
+                            l.group = None;
+                        }
+                    }
+                    app.edited();
+                    ui.close_menu();
+                }
+            }
+        }
+        _ => {}
+    }
+    // clip / track menu (separate so the match above stays readable)
+    let clip = match app.tl.ctx_hit.clone() {
+        Some(Hit::Clip(i, _)) => Some(i),
+        Some(Hit::Head(RowKind::Track(t))) => clip_for(app, t),
+        _ => None,
+    };
+    if let Some(i) = clip.filter(|&i| i < app.scene.layers.len()) {
+        if ui.button(format!("{}  Split at playhead  S", ph::SCISSORS)).clicked() {
+            crate::panels::layer_action(app, i, "split");
+            ui.close_menu();
+        }
+        if ui.button("Start clip at playhead").clicked() {
+            let t = app.quantize(app.t);
+            let d = t - app.scene.layers[i].t_in;
+            let l = &mut app.scene.layers[i];
+            l.t_in = t;
+            l.t_out = l.t_out.map(|o| o + d);
+            shift_layer(l, d);
+            app.edited();
+            ui.close_menu();
+        }
+        if ui.button("Trim end to playhead").clicked() {
+            let t = app.quantize(app.t);
+            if t > app.scene.layers[i].t_in {
+                app.scene.layers[i].t_out = Some(t);
+                app.edited();
+            }
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Key pose at playhead  K", ph::DIAMOND)).clicked() {
+            app.selected = Some(i);
+            key_all(app);
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button(format!("{}  Group  ⌘G", ph::FOLDER_SIMPLE_PLUS)).clicked() {
+            group_selected(app);
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Duplicate  ⌘D", ph::COPY)).clicked() {
+            crate::panels::layer_action(app, i, "dup");
+            ui.close_menu();
+        }
+        if ui.button(format!("{}  Delete  ⌫", ph::TRASH)).clicked() {
+            delete_clips(app);
+            ui.close_menu();
+        }
+    } else if !matches!(app.tl.ctx_hit, Some(Hit::Keys(_)) | Some(Hit::Head(RowKind::Group(_)))) {
+        if ui.add_enabled(!app.tl.clip.is_empty(), egui::Button::new("Paste keys at playhead  ⌘V")).clicked() {
+            paste(app);
+            ui.close_menu();
+        }
+        if ui.button("Fit timeline").clicked() {
+            app.tl.pps = 0.0;
+            ui.close_menu();
+        }
+    }
+}
+
+fn caret(p: &egui::Painter, c: Pos2, open: bool) {
+    p.text(c, egui::Align2::CENTER_CENTER, if open { ph::CARET_DOWN } else { ph::CARET_RIGHT }, egui::FontId::proportional(12.0), T_SUBDUED);
+}
+
+fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, rows: &[Row]) {
+    let tl = &app.tl;
+    p.rect_filled(area, 0.0, Color32::from_rgb(20, 24, 25));
+    let dur = app.scene.duration;
+    let x_end = tl.x_of(left, dur);
+    if x_end < area.max.x {
+        p.rect_filled(Rect::from_min_max(pos2(x_end.max(left), rows_top), area.max), 0.0, Color32::from_rgb(15, 18, 19));
+    }
+    let small = egui::FontId::proportional(11.0);
+    let label_f = egui::FontId::proportional(12.0);
+    let icon_f = egui::FontId::proportional(13.0);
+    let mono = egui::FontId::monospace(10.5);
+    let rows_clip = Rect::from_min_max(pos2(area.min.x, rows_top), area.max);
+    let pr = p.with_clip_rect(rows_clip);
+    let lane = pr.with_clip_rect(Rect::from_min_max(pos2(left, rows_top), area.max));
+    let head_bg = Color32::from_rgb(26, 30, 32);
+    let line = Color32::from_rgb(33, 38, 40);
+
+    // faint second grid
+    let steps = grid_steps(app);
+    let mut t = (tl.t_of(left, left).max(0.0) / steps.0).floor() * steps.0;
+    while t <= dur && tl.x_of(left, t) < area.max.x {
+        let x = tl.x_of(left, t);
+        lane.line_segment([pos2(x, rows_top), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_white_alpha(6)));
+        t += steps.0;
+    }
+
+    for row in rows {
+        if row.y + row.h < rows_top || row.y > area.max.y {
+            continue;
+        }
+        let cy = row.y + row.h / 2.0;
+        let ind = if row.indent { 14.0 } else { 0.0 };
+        let lx = area.min.x + ind;
+        let head = Rect::from_min_max(pos2(area.min.x, row.y), pos2(left, row.y + row.h));
+        let is_sel_track = match &row.kind {
+            RowKind::Track(t) | RowKind::Prop(t, _) => app.selected.map_or(false, |s| s < app.scene.layers.len() && app.scene.track_of(s) == *t),
+            _ => false,
+        };
+        let hb = match row.kind {
+            RowKind::Prop(..) | RowKind::CameraProp(_) => Color32::from_rgb(22, 26, 28),
+            RowKind::Group(_) => Color32::from_rgb(32, 37, 39),
+            _ if is_sel_track => Color32::from_rgb(40, 38, 36),
+            _ => head_bg,
+        };
+        pr.rect_filled(head, 0.0, hb);
+        if row.indent {
+            pr.rect_filled(Rect::from_min_size(pos2(area.min.x + 6.0, row.y), vec2(2.0, row.h)), 0.0, Color32::from_rgb(60, 66, 70));
+        }
+        pr.line_segment([pos2(area.min.x, row.y + row.h), pos2(area.max.x, row.y + row.h)], Stroke::new(1.0f32, line));
+        let eye_x = left - 38.0;
+        let lock_x = left - 14.0;
+        let toggles = |hidden: bool, locked: bool| {
+            pr.text(pos2(eye_x, cy), egui::Align2::CENTER_CENTER, if hidden { ph::EYE_SLASH } else { ph::EYE }, icon_f.clone(), if hidden { ACCENT } else { Color32::from_rgb(90, 100, 105) });
+            pr.text(pos2(lock_x, cy), egui::Align2::CENTER_CENTER, if locked { ph::LOCK_SIMPLE } else { ph::LOCK_SIMPLE_OPEN }, icon_f.clone(), if locked { ACCENT } else { Color32::from_rgb(70, 78, 82) });
+        };
+        match &row.kind {
+            RowKind::Camera => {
+                caret(&pr, pos2(lx + 11.0, cy), tl.camera_expanded);
+                pr.text(pos2(lx + 26.0, cy), egui::Align2::LEFT_CENTER, ph::VIDEO_CAMERA, icon_f.clone(), Color32::from_rgb(140, 180, 130));
+                pr.text(pos2(lx + 44.0, cy), egui::Align2::LEFT_CENTER, "Camera", label_f.clone(), T_DEFAULT);
+                let x0 = tl.x_of(left, 0.0).max(left);
+                lane.rect_filled(Rect::from_min_max(pos2(x0, row.y + 4.0), pos2(x_end.min(area.max.x), row.y + row.h - 4.0)), 4.0, CAMERA_COL.gamma_multiply(0.55));
+            }
+            RowKind::Group(g) => {
+                let open = !tl.collapsed.contains(g);
+                caret(&pr, pos2(lx + 11.0, cy), open);
+                pr.text(pos2(lx + 26.0, cy), egui::Align2::LEFT_CENTER, if open { ph::FOLDER_SIMPLE_DASHED } else { ph::FOLDER_SIMPLE }, icon_f.clone(), Color32::from_rgb(200, 170, 110));
+                pr.text(pos2(lx + 44.0, cy), egui::Align2::LEFT_CENTER, g, label_f.clone(), T_DEFAULT);
+                let members: Vec<usize> = group_tracks(app, g).into_iter().flat_map(|t| clips_on(app, t)).collect();
+                toggles(members.iter().all(|&i| app.scene.layers[i].hidden), members.iter().all(|&i| app.scene.layers[i].locked));
+                // summary bar over the group's span
+                if let (Some(a), Some(b)) = (
+                    members.iter().map(|&i| app.scene.layers[i].t_in).reduce(f32::min),
+                    members.iter().map(|&i| app.scene.layers[i].end(dur)).reduce(f32::max),
+                ) {
+                    let r = Rect::from_min_max(pos2(tl.x_of(left, a), row.y + 5.0), pos2(tl.x_of(left, b), row.y + row.h - 5.0));
+                    lane.rect_filled(r, 4.0, Color32::from_rgb(70, 64, 50));
+                    lane.text(pos2(r.min.x.max(left) + 8.0, cy), egui::Align2::LEFT_CENTER, format!("{} clips", members.len()), small.clone(), Color32::from_white_alpha(150));
+                }
+            }
+            RowKind::Track(t) => {
+                let open = tl.expanded.contains(t);
+                caret(&pr, pos2(lx + 11.0, cy), open);
+                let c = clips_on(app, *t);
+                pr.text(pos2(lx + 24.0, cy), egui::Align2::LEFT_CENTER, format!("V{}", t + 1), egui::FontId::monospace(11.0), if is_sel_track { Color32::WHITE } else { T_SUBDUED });
+                toggles(c.iter().all(|&i| app.scene.layers[i].hidden), c.iter().all(|&i| app.scene.layers[i].locked));
+                for i in c {
+                    paint_clip(app, &lane, i, row, left, area);
+                }
+            }
+            RowKind::Prop(_, prop) | RowKind::CameraProp(prop) => {
+                let layer = match &row.kind {
+                    RowKind::Prop(t2, _) => clip_for(app, *t2),
+                    _ => Some(CAMERA),
+                };
+                let tr = layer.and_then(|l| keys::track(&app.scene, l, *prop));
+                let animated = tr.map_or(false, |tr| tr.len() > 1);
+                let at_key = tr.map_or(false, |tr| animated && (0..tr.len()).any(|k| (tr.time(k) - app.t).abs() < 0.5 / app.scene.fps));
+                let nav = if animated { T_DEFAULT } else { Color32::from_rgb(70, 78, 82) };
+                pr.text(pos2(lx + 23.0, cy), egui::Align2::CENTER_CENTER, ph::CARET_LEFT, small.clone(), nav);
+                let kc = if animated { ACCENT } else { Color32::from_rgb(110, 118, 122) };
+                key_shape(&pr, pos2(lx + 41.0, cy), 4.5, Ease::Linear, if at_key { kc } else { hb }, Stroke::new(1.2f32, kc));
+                pr.text(pos2(lx + 59.0, cy), egui::Align2::CENTER_CENTER, ph::CARET_RIGHT, small.clone(), nav);
+                pr.text(pos2(lx + 74.0, cy), egui::Align2::LEFT_CENTER, prop.label(), small.clone(), T_SUBDUED);
+                if let Some(tr) = tr {
+                    pr.text(pos2(left - 8.0, cy), egui::Align2::RIGHT_CENTER, tr.value_text(app.t), mono.clone(), T_DEFAULT);
+                }
+            }
+        }
+        // keys
+        let rk = match row.kind {
+            RowKind::Track(_) | RowKind::Camera => 3.8,
+            _ => 5.0,
+        };
+        let ky = key_y(row);
+        let kl = pr.with_clip_rect(Rect::from_min_max(pos2(left - 6.0, rows_top), area.max));
+        let mut ks_all = row_keys(app, &row.kind);
+        ks_all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if matches!(row.kind, RowKind::Prop(..) | RowKind::CameraProp(_)) && ks_all.len() > 1 {
+            let xa = tl.x_of(left, ks_all[0].0).max(left);
+            let xb = tl.x_of(left, ks_all[ks_all.len() - 1].0).min(area.max.x);
+            if xb > xa {
+                kl.line_segment([pos2(xa, ky), pos2(xb, ky)], Stroke::new(1.0f32, Color32::from_rgb(70, 62, 52)));
+            }
+        }
+        for (t, ks, ease) in ks_all {
+            let x = tl.x_of(left, t);
+            if x < left - 6.0 || x > area.max.x + 6.0 {
+                continue;
+            }
+            let sel = ks.iter().any(|k| tl.sel.contains(k));
+            let fill = if sel { ACCENT } else if matches!(row.kind, RowKind::Prop(..) | RowKind::CameraProp(_)) { Color32::from_rgb(220, 226, 228) } else { Color32::from_rgb(235, 235, 235) };
+            let stroke = Stroke::new(1.0f32, if sel { Color32::WHITE } else { Color32::from_rgb(20, 24, 25) });
+            key_shape(&kl, pos2(x, ky), rk, ease, fill, stroke);
+        }
+    }
+    // drop indicator for a dragged clip or track
+    if let Some((t, top)) = tl.drop_track {
+        let y = if top {
+            rows.iter().find(|r| matches!(r.kind, RowKind::Track(_) | RowKind::Group(_))).map(|r| r.y)
+        } else {
+            rows.iter().find(|r| r.kind == RowKind::Track(t)).map(|r| r.y)
+        };
+        if let Some(y) = y {
+            if top {
+                pr.line_segment([pos2(area.min.x, y), pos2(area.max.x, y)], Stroke::new(2.0f32, ACCENT));
+            } else {
+                pr.rect_stroke(Rect::from_min_max(pos2(area.min.x + 1.0, y + 1.0), pos2(area.max.x - 1.0, y + TRACK_H - 1.0)), 3.0, Stroke::new(1.5f32, ACCENT), egui::StrokeKind::Inside);
+            }
+        }
+    }
+    p.line_segment([pos2(left, rows_top), pos2(left, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(38, 43, 46)));
+}
+
+fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, area: Rect) {
+    let tl = &app.tl;
+    let l = &app.scene.layers[i];
+    let dur = app.scene.duration;
+    let x0 = tl.x_of(left, l.t_in);
+    let x1 = tl.x_of(left, l.end(dur));
+    if x1 < left || x0 > area.max.x {
+        return;
+    }
+    let sel = app.tl.clips.contains(&i);
+    let primary = app.selected == Some(i);
+    let r = Rect::from_min_max(pos2(x0 + 1.0, row.y + 3.0), pos2(x1 - 1.0, row.y + row.h - 3.0));
+    let base = type_color(l);
+    let body = if l.hidden { base.gamma_multiply(0.3) } else if sel { base } else { base.gamma_multiply(0.72) };
+    lane.rect_filled(r, 4.0, body);
+    // lighter title strip
+    let strip = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 14.0));
+    lane.rect_filled(strip, egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, Color32::from_white_alpha(if sel { 26 } else { 14 }));
+    if sel {
+        lane.rect_stroke(r, 4.0, Stroke::new(if primary { 1.5f32 } else { 1.0f32 }, Color32::WHITE), egui::StrokeKind::Inside);
+    }
+    // handles
+    let hc = Color32::from_white_alpha(if sel { 120 } else { 50 });
+    lane.rect_filled(Rect::from_min_max(pos2(r.min.x + 2.0, r.min.y + 4.0), pos2(r.min.x + 4.0, r.max.y - 4.0)), 1.0, hc);
+    lane.rect_filled(Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 2.0, r.max.y - 4.0)), 1.0, hc);
+    let tc = lane.with_clip_rect(r.shrink2(vec2(6.0, 0.0)).intersect(lane.clip_rect()));
+    let tx = r.min.x.max(left) + 8.0;
+    let col = if l.hidden { Color32::from_white_alpha(90) } else { Color32::from_white_alpha(235) };
+    let label = if l.locked { format!("{}  {}  {}", type_icon(l), l.id, ph::LOCK_SIMPLE) } else { format!("{}  {}", type_icon(l), l.id) };
+    tc.text(pos2(tx, r.min.y + 7.5), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), col);
+}
+
+fn grid_steps(app: &App) -> (f32, f32) {
+    let fps = app.scene.fps;
+    let steps = [1.0 / fps, 2.0 / fps, 5.0 / fps, 10.0 / fps, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
+    let major = steps.iter().copied().find(|s| s * app.tl.pps >= 70.0).unwrap_or(60.0);
+    let minor = steps.iter().copied().rev().find(|s| *s < major && s * app.tl.pps >= 9.0).unwrap_or(major);
+    (major, minor)
+}
+
+fn paint_ruler(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32) {
+    let tl = &app.tl;
+    let ruler = Rect::from_min_max(area.min, pos2(area.max.x, area.min.y + RULER_H));
+    p.rect_filled(ruler, 0.0, Color32::from_rgb(28, 33, 35));
+    p.line_segment([pos2(area.min.x, ruler.max.y), pos2(area.max.x, ruler.max.y)], Stroke::new(1.0f32, Color32::from_rgb(38, 43, 46)));
+    let fps = app.scene.fps;
+    let dur = app.scene.duration;
+    let f = (app.t * fps).round() as i64;
+    let secs = app.t;
+    let tc = format!("{:02}:{:02}:{:02}", (secs / 60.0) as i32, secs as i32 % 60, ((secs.fract()) * fps).round() as i32 % fps.max(1.0) as i32);
+    p.text(pos2(area.min.x + 10.0, ruler.center().y), egui::Align2::LEFT_CENTER, tc, egui::FontId::monospace(13.0), ACCENT);
+    p.text(pos2(left - 10.0, ruler.center().y), egui::Align2::RIGHT_CENTER, format!("f {f}"), egui::FontId::monospace(10.5), T_SUBDUED);
+    let (major, minor) = grid_steps(app);
+    let small = egui::FontId::proportional(10.5);
+    let t0 = tl.t_of(left, left).max(0.0);
+    let t1 = tl.t_of(left, area.max.x).min(dur);
+    let rp = p.with_clip_rect(Rect::from_min_max(pos2(left, area.min.y), area.max));
+    let mut t = (t0 / minor).floor() * minor;
+    while t <= t1 + 1e-6 {
+        let x = tl.x_of(left, t);
+        let is_major = ((t / major).round() * major - t).abs() < 1e-4;
+        let h = if is_major { 9.0 } else { 4.0 };
+        rp.line_segment([pos2(x, ruler.max.y - h), pos2(x, ruler.max.y)], Stroke::new(1.0f32, if is_major { T_SUBDUED } else { Color32::from_rgb(70, 78, 82) }));
+        if is_major {
+            let tr = (t * 1000.0).round() / 1000.0;
+            let label = if major < 0.5 { format!("{}f", (t * fps).round() as i64) } else if (tr - tr.round()).abs() < 1e-3 { format!("{:.0}s", tr.round()) } else { format!("{tr:.1}s") };
+            rp.text(pos2(x + 3.0, ruler.min.y + 3.0), egui::Align2::LEFT_TOP, label, small.clone(), T_SUBDUED);
+        }
+        t += minor;
+    }
+    if let Some(s) = tl.snap_line {
+        let x = tl.x_of(left, s);
+        rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(255, 70, 200)));
+    }
+    let x = tl.x_of(left, app.t);
+    if x >= left {
+        rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5f32, ACCENT));
+        rp.add(egui::Shape::convex_polygon(
+            vec![pos2(x - 6.0, area.min.y), pos2(x + 6.0, area.min.y), pos2(x + 6.0, area.min.y + 10.0), pos2(x, area.min.y + 16.0), pos2(x - 6.0, area.min.y + 10.0)],
+            ACCENT,
+            Stroke::NONE,
+        ));
+    }
+    let _ = rows_top;
 }
 
 /// Every time a key or edge may snap to, except the keys being dragged.
@@ -131,136 +1413,6 @@ fn snap(app: &App, t: f32, exclude: &[KeyRef], pps: f32, enabled: bool) -> (f32,
     (app.quantize(t), None)
 }
 
-fn rows(app: &App, top: f32) -> Vec<Row> {
-    let tl = &app.tl;
-    let mut v = vec![];
-    let mut y = top - tl.scroll_y;
-    v.push(Row { kind: RowKind::Camera, y, h: ROW_H });
-    y += ROW_H;
-    if tl.camera_expanded {
-        for p in keys::camera_props(&app.scene) {
-            v.push(Row { kind: RowKind::Prop(CAMERA, p), y, h: PROP_H });
-            y += PROP_H;
-        }
-    }
-    for i in (0..app.scene.layers.len()).rev() {
-        let l = &app.scene.layers[i];
-        v.push(Row { kind: RowKind::Layer(i), y, h: ROW_H });
-        y += ROW_H;
-        if tl.expanded.contains(&l.id) {
-            for p in keys::props_of(l) {
-                v.push(Row { kind: RowKind::Prop(i, p), y, h: PROP_H });
-                y += PROP_H;
-            }
-        }
-    }
-    v
-}
-
-/// Keys drawn on a row: (time, the keys at that time, ease of the first).
-fn row_keys(app: &App, kind: RowKind) -> Vec<(f32, Vec<KeyRef>, Ease)> {
-    let mut out: Vec<(f32, Vec<KeyRef>, Ease)> = vec![];
-    let props: Vec<(usize, PropId)> = match kind {
-        RowKind::Camera => keys::camera_props(&app.scene).into_iter().map(|p| (CAMERA, p)).collect(),
-        RowKind::Layer(i) => keys::props_of(&app.scene.layers[i]).into_iter().map(|p| (i, p)).collect(),
-        RowKind::Prop(i, p) => vec![(i, p)],
-    };
-    for (layer, p) in props {
-        let Some(tr) = keys::track(&app.scene, layer, p) else { continue };
-        if tr.len() < 2 {
-            continue;
-        }
-        for i in 0..tr.len() {
-            let t = tr.time(i);
-            let kr = KeyRef { layer, prop: p, idx: i };
-            if let Some(e) = out.iter_mut().find(|e| (e.0 - t).abs() < 1e-4) {
-                e.1.push(kr);
-            } else {
-                out.push((t, vec![kr], tr.ease(i)));
-            }
-        }
-    }
-    out
-}
-
-fn diamond(p: &egui::Painter, c: Pos2, r: f32, ease: Ease, fill: Color32, stroke: Stroke) {
-    match ease {
-        Ease::Hold => {
-            p.rect(Rect::from_center_size(c, vec2(r * 1.6, r * 1.6)), 0.0, fill, stroke, egui::StrokeKind::Middle);
-        }
-        Ease::Linear => {
-            p.circle(c, r * 0.85, fill, stroke);
-        }
-        _ => {
-            p.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -r), c + vec2(r, 0.0), c + vec2(0.0, r), c + vec2(-r, 0.0)], fill, stroke));
-        }
-    }
-}
-
-pub fn timeline(app: &mut App, ctx: &egui::Context) {
-    egui::TopBottomPanel::bottom("timeline").resizable(true).default_height(300.0).min_height(150.0).show(ctx, |ui| {
-        toolbar(app, ui);
-        let area = ui.available_rect_before_wrap();
-        let resp = ui.allocate_rect(area, Sense::click_and_drag());
-        body(app, ui, area, &resp);
-    });
-    curve_window(app, ctx);
-}
-
-fn toolbar(app: &mut App, ui: &mut egui::Ui) {
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.menu_button("＋ Layer", |ui| {
-            if ui.button("🖼  Image…").clicked() {
-                ui.close_menu();
-                crate::panels::add_image(app);
-            }
-            if ui.button("🎞  Video…").clicked() {
-                ui.close_menu();
-                crate::panels::add_video(app);
-            }
-            if ui.button("T  Text").clicked() {
-                ui.close_menu();
-                crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
-            }
-            if ui.button("■  Solid").clicked() {
-                ui.close_menu();
-                crate::panels::add_layer(app, "solid", r#"{"type":"solid","color":[214,52,40,255],"size":[400,400]}"#);
-            }
-        });
-        let has = app.selected.is_some();
-        let mut act = None;
-        if ui.add_enabled(has, egui::Button::new("Duplicate")).on_hover_text("Duplicate the selected layer (⌘D)").clicked() {
-            act = Some("dup");
-        }
-        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the selected layer").clicked() {
-            act = Some("del");
-        }
-        if let (Some(a), Some(i)) = (act, app.selected) {
-            crate::panels::layer_action(app, i, a);
-        }
-        ui.separator();
-        let has_sel = !app.tl.sel.is_empty();
-        ui.label(egui::RichText::new("Ease").weak());
-        for e in Ease::NAMED {
-            if ui.add_enabled(has_sel, egui::Button::new(e.label()).small()).on_hover_text("Set the ease leaving the selected keys").clicked() {
-                set_ease_selected(app, e);
-            }
-        }
-        ui.toggle_value(&mut app.tl.show_curve, "Curve…").on_hover_text("Edit the selected key's ease as a bezier curve");
-        ui.separator();
-        if ui.button("Key all").on_hover_text("Key position, scale, rotation and opacity of the selected layer at the playhead (K)").clicked() {
-            key_all(app);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Fit").clicked() {
-                app.tl.pps = 0.0;
-            }
-            ui.label(egui::RichText::new(format!("{} keys selected", app.tl.sel.len())).weak().small());
-        });
-    });
-}
-
 fn set_ease_selected(app: &mut App, e: Ease) {
     let sel = app.tl.sel.clone();
     for k in sel {
@@ -291,8 +1443,8 @@ pub fn key_all(app: &mut App) {
     k!(tr.scale);
     k!(tr.rotation);
     k!(tr.opacity);
-    let id = app.scene.layers[i].id.clone();
-    app.tl.expanded.insert(id);
+    let tr_no = app.scene.track_of(i);
+    app.tl.expanded.insert(tr_no);
     app.edited();
 }
 
@@ -378,372 +1530,6 @@ fn shift_layer(l: &mut Layer, d: f32) {
     }
 }
 
-fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
-    let p = ui.painter_at(area);
-    let left = area.min.x + LABEL_W;
-    let track_w = (area.max.x - left).max(50.0);
-    if app.tl.pps <= 0.0 {
-        app.tl.pps = track_w / (app.scene.duration * 1.04).max(0.5);
-        app.tl.scroll_t = -12.0 / app.tl.pps;
-    }
-    let extra_h = crate::audio::extra_rows_height(app);
-    let rows_top = area.min.y + RULER_H + extra_h;
-    let rows = rows(app, rows_top);
-    let content_h = rows.last().map_or(0.0, |r| r.y + r.h + app.tl.scroll_y - rows_top);
-
-    // ---------------- scroll / zoom
-    if resp.hovered() {
-        let (scroll, zoom, mods, hover) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers, i.pointer.hover_pos()));
-        let mx = hover.map_or(left, |h| h.x.max(left));
-        if zoom != 1.0 || (mods.command && scroll.y != 0.0) {
-            let f = if zoom != 1.0 { zoom } else { (scroll.y * 0.01).exp() };
-            let tm = app.tl.t_of(left, mx);
-            app.tl.pps = (app.tl.pps * f).clamp(8.0, 4000.0);
-            app.tl.scroll_t = tm - (mx - left) / app.tl.pps;
-        } else {
-            let (dx, dy) = if mods.shift { (scroll.y, 0.0) } else { (scroll.x, scroll.y) };
-            app.tl.scroll_t -= dx / app.tl.pps;
-            app.tl.scroll_y = (app.tl.scroll_y - dy).clamp(0.0, (content_h - (area.max.y - rows_top) + 20.0).max(0.0));
-        }
-    }
-
-    // keep 0s near the left edge and the end on screen
-    let span = track_w / app.tl.pps;
-    let lo = -12.0 / app.tl.pps;
-    let hi = (app.scene.duration - span * 0.5).max(lo);
-    app.tl.scroll_t = app.tl.scroll_t.clamp(lo, hi);
-
-    // ---------------- hit testing
-    let hit_at = |app: &App, pos: Pos2| -> Hit {
-        if pos.y < area.min.y + RULER_H {
-            return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
-        }
-        if pos.y < rows_top {
-            return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
-        }
-        let Some(row) = rows.iter().find(|r| pos.y >= r.y && pos.y < r.y + r.h) else { return Hit::Empty };
-        let cy = row.y + row.h / 2.0;
-        if pos.x < left {
-            let x = pos.x - area.min.x;
-            return match row.kind {
-                RowKind::Camera | RowKind::Layer(_) if x < 21.0 => Hit::Toggle(row.kind),
-                RowKind::Layer(i) if x < 39.0 => Hit::Eye(i),
-                RowKind::Layer(i) if x < 57.0 => Hit::Lock(i),
-                RowKind::Prop(i, p) if (30.0..50.0).contains(&x) => Hit::KeyButton(i, p),
-                k => Hit::Label(k),
-            };
-        }
-        // keys first
-        let mut best: Option<(f32, Vec<KeyRef>)> = None;
-        for (t, ks, _) in row_keys(app, row.kind) {
-            let d = (app.tl.x_of(left, t) - pos.x).abs();
-            if d < 7.0 && (pos.y - cy).abs() < 9.0 && best.as_ref().map_or(true, |b| d < b.0) {
-                best = Some((d, ks));
-            }
-        }
-        if let Some((_, ks)) = best {
-            return Hit::Keys(ks);
-        }
-        if let RowKind::Layer(i) = row.kind {
-            let l = &app.scene.layers[i];
-            let x0 = app.tl.x_of(left, l.t_in);
-            let x1 = app.tl.x_of(left, l.t_out.unwrap_or(app.scene.duration));
-            if (pos.x - x0).abs() < 5.0 {
-                return Hit::Bar(i, Edge::In);
-            }
-            if (pos.x - x1).abs() < 5.0 {
-                return Hit::Bar(i, Edge::Out);
-            }
-            if pos.x > x0 && pos.x < x1 {
-                return Hit::Bar(i, Edge::Body);
-            }
-        }
-        Hit::Empty
-    };
-
-    let (pressed, released, down, ptr, mods, dbl) =
-        ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers, i.pointer.button_double_clicked(egui::PointerButton::Primary)));
-
-    if pressed {
-        if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
-            let h = hit_at(app, pos);
-            match h.clone() {
-                Hit::Ruler => {
-                    app.tl.drag = Some(TlDrag::Scrub);
-                }
-                Hit::Keys(ks) => {
-                    if dbl {
-                        if let Some(t) = keys::track(&app.scene, ks[0].layer, ks[0].prop).map(|tr| tr.time(ks[0].idx)) {
-                            app.t = t;
-                            app.playing = None;
-                        }
-                    }
-                    if mods.shift {
-                        let all_in = ks.iter().all(|k| app.tl.sel.contains(k));
-                        if all_in {
-                            app.tl.sel.retain(|k| !ks.contains(k));
-                        } else {
-                            for k in &ks {
-                                if !app.tl.sel.contains(k) {
-                                    app.tl.sel.push(*k);
-                                }
-                            }
-                        }
-                    } else if !ks.iter().all(|k| app.tl.sel.contains(k)) {
-                        app.tl.sel = ks.clone();
-                    }
-                    app.tl.curve = Some(ks[0]);
-                    if ks[0].layer != CAMERA {
-                        app.selected = Some(ks[0].layer);
-                    }
-                    let anchor = keys::track(&app.scene, ks[0].layer, ks[0].prop).map_or(0.0, |tr| tr.time(ks[0].idx));
-                    let orig = app.tl.sel.iter().map(|k| keys::track(&app.scene, k.layer, k.prop).map_or(0.0, |tr| tr.time(k.idx))).collect();
-                    app.tl.drag = Some(TlDrag::Keys { start_x: pos.x, anchor, orig, moved: false });
-                }
-                Hit::Bar(i, edge) => {
-                    app.selected = Some(i);
-                    if !app.scene.layers[i].locked {
-                        app.tl.drag = Some(TlDrag::Layer { layer: i, start_x: pos.x, orig: Box::new(app.scene.layers[i].clone()), edge });
-                    }
-                }
-                Hit::Toggle(RowKind::Camera) => app.tl.camera_expanded ^= true,
-                Hit::Toggle(RowKind::Layer(i)) => {
-                    let id = app.scene.layers[i].id.clone();
-                    if !app.tl.expanded.remove(&id) {
-                        app.tl.expanded.insert(id);
-                    }
-                }
-                Hit::Eye(i) => {
-                    app.scene.layers[i].hidden ^= true;
-                    app.edited();
-                }
-                Hit::Lock(i) => crate::panels::layer_action(app, i, "lock"),
-                Hit::KeyButton(i, prop) => toggle_key(app, i, prop),
-                Hit::Label(RowKind::Layer(i)) | Hit::Label(RowKind::Prop(i, _)) if i != CAMERA => {
-                    app.selected = Some(i);
-                    if matches!(h, Hit::Label(RowKind::Layer(_))) {
-                        app.tl.drag = Some(TlDrag::Reorder { from: i, start_y: pos.y, moved: false });
-                    }
-                    if dbl {
-                        let id = app.scene.layers[i].id.clone();
-                        if !app.tl.expanded.remove(&id) {
-                            app.tl.expanded.insert(id);
-                        }
-                    }
-                }
-                Hit::Label(_) => app.selected = None,
-                Hit::Empty | Hit::Toggle(_) => {
-                    if pos.x >= left {
-                        app.tl.drag = Some(TlDrag::Marquee { start: pos, add: mods.shift });
-                    }
-                }
-            }
-        }
-    }
-
-    // ---------------- dragging
-    app.tl.snap_line = None;
-    app.tl.scrubbing = false;
-    let snap_on = app.snap && !mods.command;
-    if let (Some(pos), true) = (ptr, down) {
-        let pps = app.tl.pps;
-        match app.tl.drag.take() {
-            Some(TlDrag::Scrub) => {
-                let t = app.tl.t_of(left, pos.x);
-                let (t, s) = snap(app, t, &[], pps, snap_on && mods.shift);
-                app.t = t;
-                app.playing = None;
-                app.tl.snap_line = s;
-                app.tl.scrubbing = true;
-                app.tl.drag = Some(TlDrag::Scrub);
-            }
-            Some(TlDrag::Keys { start_x, anchor, orig, mut moved }) => {
-                if (pos.x - start_x).abs() > 2.0 || moved {
-                    moved = true;
-                    let sel = app.tl.sel.clone();
-                    let (na, s) = snap(app, anchor + (pos.x - start_x) / pps, &sel, pps, snap_on);
-                    app.tl.snap_line = s;
-                    let delta = na - anchor;
-                    let dur = app.scene.duration;
-                    let fps = app.scene.fps;
-                    for (k, o) in sel.iter().zip(&orig) {
-                        if let Some(tr) = keys::track_mut(&mut app.scene, k.layer, k.prop) {
-                            if k.idx < tr.len() {
-                                let nt = (((o + delta) * fps).round() / fps).clamp(0.0, dur);
-                                tr.set_time(k.idx, if s.is_some() && (o - anchor).abs() < 1e-5 { na } else { nt });
-                            }
-                        }
-                    }
-                    // re-sort touched tracks and follow the keys to their new indices
-                    let mut touched: Vec<(usize, PropId)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
-                    touched.dedup();
-                    for (layer, prop) in touched {
-                        if let Some(tr) = keys::track_mut(&mut app.scene, layer, prop) {
-                            let map = tr.sort_map();
-                            for k in app.tl.sel.iter_mut().filter(|k| k.layer == layer && k.prop == prop) {
-                                k.idx = map[k.idx];
-                            }
-                            if let Some(c) = app.tl.curve.as_mut().filter(|c| c.layer == layer && c.prop == prop) {
-                                if c.idx < map.len() {
-                                    c.idx = map[c.idx];
-                                }
-                            }
-                        }
-                    }
-                    app.edited();
-                }
-                app.tl.drag = Some(TlDrag::Keys { start_x, anchor, orig, moved });
-            }
-            Some(TlDrag::Layer { layer, start_x, orig, edge }) => {
-                let d_raw = (pos.x - start_x) / pps;
-                let dur = app.scene.duration;
-                let fd = app.frame_dt();
-                let mut l = (*orig).clone();
-                match edge {
-                    Edge::Body => {
-                        let (nt, s) = snap(app, orig.t_in + d_raw, &[], pps, snap_on);
-                        app.tl.snap_line = s;
-                        let d = nt - orig.t_in;
-                        l.t_in = (orig.t_in + d).max(0.0);
-                        l.t_out = orig.t_out.map(|o| o + d);
-                        shift_layer(&mut l, d);
-                    }
-                    Edge::In => {
-                        let (nt, s) = snap(app, orig.t_in + d_raw, &[], pps, snap_on);
-                        app.tl.snap_line = s;
-                        l.t_in = nt.clamp(0.0, orig.t_out.unwrap_or(dur) - fd);
-                    }
-                    Edge::Out => {
-                        let (nt, s) = snap(app, orig.t_out.unwrap_or(dur) + d_raw, &[], pps, snap_on);
-                        app.tl.snap_line = s;
-                        let o = nt.clamp(orig.t_in + fd, dur);
-                        l.t_out = if o >= dur - 1e-4 { None } else { Some(o) };
-                    }
-                }
-                if layer < app.scene.layers.len() {
-                    app.scene.layers[layer] = l;
-                    app.edited();
-                }
-                app.tl.drag = Some(TlDrag::Layer { layer, start_x, orig, edge });
-            }
-            Some(TlDrag::Reorder { from, start_y, mut moved }) => {
-                moved |= (pos.y - start_y).abs() > 4.0;
-                if moved {
-                    if let Some(j) = reorder_target(&rows, pos.y) {
-                        let r = rows.iter().find(|r| r.kind == RowKind::Layer(j)).unwrap();
-                        let y = if j > from { r.y } else { r.y + r.h };
-                        p.line_segment([pos2(area.min.x, y), pos2(area.max.x, y)], Stroke::new(2.0f32, ACCENT));
-                    }
-                }
-                app.tl.drag = Some(TlDrag::Reorder { from, start_y, moved });
-            }
-            Some(TlDrag::Marquee { start, add }) => {
-                let r = Rect::from_two_pos(start, pos);
-                p.rect(r, 0.0, Color32::from_rgba_unmultiplied(232, 140, 64, 24), Stroke::new(1.0f32, ACCENT), egui::StrokeKind::Middle);
-                app.tl.drag = Some(TlDrag::Marquee { start, add });
-            }
-            None => {}
-        }
-    }
-    if released || !down {
-        if let (Some(TlDrag::Reorder { from, moved: true, .. }), Some(pos)) = (&app.tl.drag, ptr) {
-            let from = *from;
-            if let Some(j) = reorder_target(&rows, pos.y) {
-                crate::panels::layer_action(app, from, &format!("move:{j}"));
-            }
-            app.tl.drag = None;
-        }
-        if let Some(TlDrag::Marquee { start, add }) = app.tl.drag.take() {
-            if let Some(pos) = ptr {
-                let r = Rect::from_two_pos(start, pos);
-                if !add {
-                    app.tl.sel.clear();
-                }
-                if r.width() > 3.0 || r.height() > 3.0 {
-                    for row in &rows {
-                        let cy = row.y + row.h / 2.0;
-                        if cy < r.min.y || cy > r.max.y || matches!(row.kind, RowKind::Layer(i) if app.tl.expanded.contains(&app.scene.layers[i].id)) {
-                            continue;
-                        }
-                        for (t, ks, _) in row_keys(app, row.kind) {
-                            let x = app.tl.x_of(left, t);
-                            if x >= r.min.x && x <= r.max.x {
-                                for k in ks {
-                                    if !app.tl.sel.contains(&k) {
-                                        app.tl.sel.push(k);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if pos.y >= rows_top {
-                    app.tl.curve = None;
-                }
-            }
-        }
-        app.tl.drag = None;
-    }
-    app.interacting |= app.tl.scrubbing;
-
-    // context menu
-    if resp.secondary_clicked() {
-        app.tl.ctx_hit = ptr.map(|p| hit_at(app, p));
-        if let Some(Hit::Keys(ks)) = &app.tl.ctx_hit {
-            if !ks.iter().all(|k| app.tl.sel.contains(k)) {
-                app.tl.sel = ks.clone();
-            }
-        }
-    }
-    resp.context_menu(|ui| context_menu(app, ui));
-
-    // keyboard
-    if (resp.hovered() || !app.tl.sel.is_empty()) && !ui.ctx().wants_keyboard_input() {
-        use egui::{Key, Modifiers};
-        let (del, copy, pastek, kall, esc) = ui.input_mut(|i| {
-            (
-                i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace),
-                i.consume_key(Modifiers::COMMAND, Key::C),
-                i.consume_key(Modifiers::COMMAND, Key::V),
-                i.consume_key(Modifiers::NONE, Key::K),
-                i.key_pressed(Key::Escape),
-            )
-        });
-        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
-            if let Some(i) = app.selected {
-                crate::panels::layer_action(app, i, "dup");
-            }
-        }
-        if del && !app.tl.sel.is_empty() {
-            delete_selected(app);
-        }
-        if copy && !app.tl.sel.is_empty() {
-            copy_selected(app);
-        }
-        if pastek && !app.tl.clip.is_empty() {
-            paste(app);
-        }
-        if kall {
-            key_all(app);
-        }
-        if esc {
-            app.tl.sel.clear();
-        }
-    }
-
-    // ---------------- paint
-    paint(app, &p, area, left, rows_top, &rows);
-    crate::audio::paint_rows(app, &p, area, left, area.min.y + RULER_H);
-}
-
-/// The layer whose row is under y (a property row counts as its layer).
-fn reorder_target(rows: &[Row], y: f32) -> Option<usize> {
-    let r = rows.iter().find(|r| y >= r.y && y < r.y + r.h).or_else(|| rows.iter().rev().find(|r| matches!(r.kind, RowKind::Layer(_))).filter(|r| y >= r.y))?;
-    match r.kind {
-        RowKind::Layer(j) | RowKind::Prop(j, _) if j != CAMERA => Some(j),
-        _ => None,
-    }
-}
-
 fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
     let t = app.quantize(app.t);
     let eps = app.frame_dt() * 0.5;
@@ -764,8 +1550,8 @@ fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
         }
     }
     if layer != CAMERA {
-        let id = app.scene.layers[layer].id.clone();
-        app.tl.expanded.insert(id);
+        let t = app.scene.track_of(layer);
+        app.tl.expanded.insert(t);
     }
     app.edited();
 }
@@ -810,234 +1596,6 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
         _ => {}
     }
 }
-
-fn context_menu(app: &mut App, ui: &mut egui::Ui) {
-    match app.tl.ctx_hit.clone() {
-        Some(Hit::Keys(_)) => {
-            ui.label(egui::RichText::new(format!("{} keys", app.tl.sel.len())).weak());
-            for e in Ease::NAMED {
-                if ui.button(e.label()).clicked() {
-                    set_ease_selected(app, e);
-                    ui.close_menu();
-                }
-            }
-            if ui.button("Edit curve…").clicked() {
-                app.tl.show_curve = true;
-                app.tl.curve = app.tl.sel.first().copied();
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("Copy  ⌘C").clicked() {
-                copy_selected(app);
-                ui.close_menu();
-            }
-            if ui.button("Delete  ⌫").clicked() {
-                delete_selected(app);
-                ui.close_menu();
-            }
-        }
-        Some(Hit::Bar(i, _)) | Some(Hit::Label(RowKind::Layer(i))) if i < app.scene.layers.len() => {
-            if ui.button("Start layer at playhead").clicked() {
-                let t = app.quantize(app.t);
-                let d = t - app.scene.layers[i].t_in;
-                let l = &mut app.scene.layers[i];
-                l.t_in = t;
-                l.t_out = l.t_out.map(|o| o + d);
-                shift_layer(l, d);
-                app.edited();
-                ui.close_menu();
-            }
-            if ui.button("Trim end to playhead").clicked() {
-                let t = app.quantize(app.t);
-                if t > app.scene.layers[i].t_in {
-                    app.scene.layers[i].t_out = Some(t);
-                    app.edited();
-                }
-                ui.close_menu();
-            }
-            if ui.button("Key all at playhead  K").clicked() {
-                app.selected = Some(i);
-                key_all(app);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui.button("Duplicate").clicked() {
-                crate::panels::layer_action(app, i, "dup");
-                ui.close_menu();
-            }
-            if ui.button("Delete layer").clicked() {
-                crate::panels::layer_action(app, i, "del");
-                ui.close_menu();
-            }
-        }
-        _ => {
-            if ui.add_enabled(!app.tl.clip.is_empty(), egui::Button::new("Paste keys at playhead  ⌘V")).clicked() {
-                paste(app);
-                ui.close_menu();
-            }
-            if ui.button("Fit timeline").clicked() {
-                app.tl.pps = 0.0;
-                ui.close_menu();
-            }
-        }
-    }
-}
-
-fn disclosure(p: &egui::Painter, c: Pos2, open: bool) {
-    let pts = if open { vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.0)] } else { vec![c + vec2(-2.5, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.0)] };
-    p.add(egui::Shape::convex_polygon(pts, Color32::from_gray(150), Stroke::NONE));
-}
-
-fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, rows: &[Row]) {
-    let tl = &app.tl;
-    let bg = Color32::from_rgb(24, 24, 27);
-    p.rect_filled(area, 0.0, bg);
-    let dur = app.scene.duration;
-    let x_end = tl.x_of(left, dur);
-    // beyond the end
-    if x_end < area.max.x {
-        p.rect_filled(Rect::from_min_max(pos2(x_end.max(left), area.min.y), area.max), 0.0, Color32::from_rgb(18, 18, 20));
-    }
-    let font = egui::FontId::proportional(12.5);
-    let small = egui::FontId::proportional(10.5);
-    let mono = egui::FontId::monospace(10.5);
-    let rows_clip = Rect::from_min_max(pos2(area.min.x, rows_top), area.max);
-    let pr = p.with_clip_rect(rows_clip);
-
-    for row in rows {
-        if row.y + row.h < rows_top || row.y > area.max.y {
-            continue;
-        }
-        let r = Rect::from_min_size(pos2(area.min.x, row.y), vec2(area.width(), row.h));
-        let cy = row.y + row.h / 2.0;
-        let selected = match row.kind {
-            RowKind::Layer(i) | RowKind::Prop(i, _) => app.selected == Some(i),
-            _ => false,
-        };
-        let row_bg = match row.kind {
-            RowKind::Prop(..) => Color32::from_rgb(28, 28, 31),
-            _ if selected => Color32::from_rgb(44, 40, 38),
-            _ => Color32::from_rgb(33, 33, 36),
-        };
-        pr.rect_filled(r, 0.0, row_bg);
-        pr.line_segment([pos2(area.min.x, row.y + row.h), pos2(area.max.x, row.y + row.h)], Stroke::new(1.0f32, Color32::from_rgb(22, 22, 24)));
-        let lx = area.min.x;
-        match row.kind {
-            RowKind::Camera => {
-                disclosure(&pr, pos2(lx + 12.0, cy), tl.camera_expanded);
-                pr.text(pos2(lx + 44.0, cy), egui::Align2::LEFT_CENTER, "🎥  Camera", font.clone(), Color32::from_rgb(170, 200, 160));
-                let x0 = tl.x_of(left, 0.0).max(left);
-                pr.rect_filled(Rect::from_min_max(pos2(x0, row.y + 5.0), pos2(x_end.min(area.max.x), row.y + row.h - 5.0)), 3.0, CAMERA_COL.gamma_multiply(0.45));
-            }
-            RowKind::Layer(i) => {
-                let l = &app.scene.layers[i];
-                let exp = tl.expanded.contains(&l.id);
-                disclosure(&pr, pos2(lx + 12.0, cy), exp);
-                let dim = Color32::from_gray(150);
-                pr.text(pos2(lx + 30.0, cy), egui::Align2::CENTER_CENTER, if l.hidden { "○" } else { "●" }, small.clone(), if l.hidden { Color32::from_gray(80) } else { dim });
-                pr.text(pos2(lx + 48.0, cy), egui::Align2::CENTER_CENTER, if l.locked { "🔒" } else { "·" }, small.clone(), if l.locked { dim } else { Color32::from_gray(70) });
-                let col = if l.hidden { Color32::DARK_GRAY } else if selected { Color32::WHITE } else { Color32::from_gray(210) };
-                pr.text(pos2(lx + 66.0, cy), egui::Align2::CENTER_CENTER, crate::panels::type_icon(l), font.clone(), type_color(l).gamma_multiply(1.6));
-                pr.text(pos2(lx + 80.0, cy), egui::Align2::LEFT_CENTER, &l.id, font.clone(), col);
-                // in/out bar
-                let x0 = tl.x_of(left, l.t_in).max(left);
-                let x1 = tl.x_of(left, l.t_out.unwrap_or(dur)).min(area.max.x);
-                if x1 > x0 {
-                    let br = Rect::from_min_max(pos2(x0, row.y + 4.0), pos2(x1, row.y + row.h - 4.0));
-                    let c = type_color(l).gamma_multiply(if selected { 0.95 } else { 0.6 });
-                    pr.rect_filled(br, 3.0, c);
-                    if selected {
-                        pr.rect_stroke(br, 3.0, Stroke::new(1.0f32, Color32::from_rgb(255, 210, 170)), egui::StrokeKind::Inside);
-                    }
-                    let edge = Color32::from_white_alpha(70);
-                    pr.line_segment([pos2(x0 + 1.5, br.min.y + 3.0), pos2(x0 + 1.5, br.max.y - 3.0)], Stroke::new(2.0f32, edge));
-                    pr.line_segment([pos2(x1 - 1.5, br.min.y + 3.0), pos2(x1 - 1.5, br.max.y - 3.0)], Stroke::new(2.0f32, edge));
-                    // icon and name on the clip, kept in view when it starts off-screen
-                    let tc = pr.with_clip_rect(br.shrink2(vec2(5.0, 0.0)).intersect(pr.clip_rect()));
-                    let tx = x0.max(left) + 8.0;
-                    let txt = if l.hidden { Color32::from_white_alpha(90) } else { Color32::from_white_alpha(225) };
-                    tc.text(pos2(tx, cy), egui::Align2::LEFT_CENTER, format!("{}  {}", crate::panels::type_icon(l), l.id), small.clone(), txt);
-                }
-            }
-            RowKind::Prop(i, prop) => {
-                let Some(tr) = keys::track(&app.scene, i, prop) else { continue };
-                let animated = tr.len() > 1;
-                let at_key = (0..tr.len()).any(|k| animated && (tr.time(k) - app.t).abs() < 0.5 / app.scene.fps);
-                let kc = if animated { ACCENT } else { Color32::from_gray(100) };
-                diamond(&pr, pos2(lx + 40.0, cy), 4.5, Ease::Smooth, if at_key { kc } else { row_bg }, Stroke::new(1.0f32, kc));
-                pr.text(pos2(lx + 56.0, cy), egui::Align2::LEFT_CENTER, prop.label(), small.clone(), Color32::from_gray(190));
-                pr.text(pos2(left - 8.0, cy), egui::Align2::RIGHT_CENTER, tr.value_text(app.t), mono.clone(), Color32::from_gray(130));
-                if animated {
-                    let xa = tl.x_of(left, tr.time(0)).max(left);
-                    let xb = tl.x_of(left, tr.time(tr.len() - 1)).min(area.max.x);
-                    if xb > xa {
-                        pr.line_segment([pos2(xa, cy), pos2(xb, cy)], Stroke::new(1.0f32, Color32::from_rgb(80, 70, 60)));
-                    }
-                }
-            }
-        }
-        // keys
-        let r_key = if matches!(row.kind, RowKind::Prop(..)) { 5.5 } else { 4.5 };
-        let kclip = pr.with_clip_rect(Rect::from_min_max(pos2(left - 6.0, rows_top), area.max));
-        for (t, ks, ease) in row_keys(app, row.kind) {
-            let x = tl.x_of(left, t);
-            if x < left - 6.0 || x > area.max.x + 6.0 {
-                continue;
-            }
-            let sel = ks.iter().any(|k| tl.sel.contains(k));
-            let fill = if sel { ACCENT } else if matches!(row.kind, RowKind::Prop(..)) { Color32::from_gray(215) } else { Color32::from_gray(160) };
-            let stroke = Stroke::new(1.0f32, if sel { Color32::WHITE } else { Color32::from_gray(40) });
-            diamond(&kclip, pos2(x, cy), r_key, ease, fill, stroke);
-        }
-    }
-    // label column divider
-    p.line_segment([pos2(left, area.min.y), pos2(left, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(50, 50, 55)));
-
-    // ruler
-    let ruler = Rect::from_min_max(area.min, pos2(area.max.x, area.min.y + RULER_H));
-    p.rect_filled(ruler, 0.0, Color32::from_rgb(36, 36, 40));
-    let fps = app.scene.fps;
-    let f = (app.t * fps).round() as i64;
-    p.text(pos2(area.min.x + 10.0, ruler.center().y), egui::Align2::LEFT_CENTER, format!("{:02}:{:05.2}   f {f}", (app.t / 60.0) as i32, app.t % 60.0), egui::FontId::monospace(12.0), ACCENT);
-    let steps = [1.0 / fps, 2.0 / fps, 5.0 / fps, 10.0 / fps, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0];
-    let major = steps.iter().copied().find(|s| s * tl.pps >= 70.0).unwrap_or(60.0);
-    let minor = steps.iter().copied().rev().find(|s| *s < major && s * tl.pps >= 9.0).unwrap_or(major);
-    let t0 = tl.t_of(left, left).max(0.0);
-    let t1 = tl.t_of(left, area.max.x).min(dur);
-    let rp = p.with_clip_rect(Rect::from_min_max(pos2(left, area.min.y), area.max));
-    let mut t = (t0 / minor).floor() * minor;
-    while t <= t1 + 1e-6 {
-        let x = tl.x_of(left, t);
-        let is_major = ((t / major).round() * major - t).abs() < 1e-4;
-        let h = if is_major { 10.0 } else { 5.0 };
-        rp.line_segment([pos2(x, ruler.max.y - h), pos2(x, ruler.max.y)], Stroke::new(1.0f32, Color32::from_gray(if is_major { 150 } else { 90 })));
-        if is_major {
-            let tr = (t * 1000.0).round() / 1000.0;
-            let label = if major < 0.5 { format!("{}f", (t * fps).round() as i64) } else if (tr - tr.round()).abs() < 1e-3 { format!("{:.0}s", tr.round()) } else { format!("{tr:.1}s") };
-            rp.text(pos2(x + 3.0, ruler.min.y + 2.0), egui::Align2::LEFT_TOP, label, small.clone(), Color32::from_gray(170));
-            // faint grid through the rows
-            rp.line_segment([pos2(x, rows_top), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_white_alpha(7)));
-        }
-        t += minor;
-    }
-    // snap line
-    if let Some(s) = tl.snap_line {
-        let x = tl.x_of(left, s);
-        rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(255, 70, 200)));
-    }
-    // playhead
-    let x = tl.x_of(left, app.t);
-    if x >= left {
-        rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5f32, ACCENT));
-        rp.add(egui::Shape::convex_polygon(
-            vec![pos2(x - 6.0, area.min.y), pos2(x + 6.0, area.min.y), pos2(x + 6.0, area.min.y + 10.0), pos2(x, area.min.y + 16.0), pos2(x - 6.0, area.min.y + 10.0)],
-            ACCENT,
-            Stroke::NONE,
-        ));
-    }
-}
-
-// ---------------------------------------------------------------- curve editor
 
 fn curve_window(app: &mut App, ctx: &egui::Context) {
     if !app.tl.show_curve {
@@ -1145,3 +1703,4 @@ fn curve_window(app: &mut App, ctx: &egui::Context) {
         app.tl.show_curve = false;
     }
 }
+

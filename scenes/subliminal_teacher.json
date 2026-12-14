@@ -321,7 +321,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_02",
@@ -358,7 +359,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_03",
@@ -395,7 +397,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_04",
@@ -432,7 +435,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_05",
@@ -469,7 +473,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_06",
@@ -506,7 +511,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_07",
@@ -543,7 +549,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_08",
@@ -580,7 +587,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_09",
@@ -617,7 +625,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_10",
@@ -654,7 +663,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_11",
@@ -691,7 +701,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_12",
@@ -728,7 +739,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_13",
@@ -765,7 +777,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "list_14",
@@ -802,7 +815,8 @@
         "dx": 6,
         "dy": 8,
         "alpha": 0.35
-      }
+      },
+      "group": "lists"
     },
     {
       "id": "counter",

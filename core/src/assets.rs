@@ -6,20 +6,42 @@ use crate::raster::{self, Tex};
 use crate::scene::{BakedSpec, ImageSpec, Layer, LayerKind, SolidSpec, TextSpec};
 use anyhow::{anyhow, Context, Result};
 use image::RgbaImage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+type Shared<T> = Arc<Mutex<T>>;
+
 pub struct Assets {
     pub root: PathBuf,
-    sources: Mutex<HashMap<PathBuf, Arc<RgbaImage>>>,
+    sources: Shared<HashMap<PathBuf, Arc<RgbaImage>>>,
     texs: HashMap<String, (Arc<Tex>, u64)>,
-    fonts: Mutex<HashMap<String, ab_glyph::FontArc>>,
-    seqs: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
+    fonts: Shared<HashMap<String, ab_glyph::FontArc>>,
+    seqs: Shared<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
     tick: u64,
     /// Texture memory to keep before evicting least-recently-used ones.
     pub budget_bytes: usize,
+    /// Editor mode: slow work (image textures, video frame extraction) runs on
+    /// worker threads and the layer keeps its previous texture until it's done.
+    pub background: bool,
+    pending: Shared<HashSet<String>>,
+    arrived: Shared<Vec<(String, std::result::Result<Tex, String>)>>,
+    extracting: Shared<HashSet<PathBuf>>,
+    failed: HashMap<String, String>,
+    /// Last texture shown per layer id, shown while a new one builds.
+    stale: HashMap<String, (String, Arc<Tex>)>,
+    fresh: bool,
 }
+
+/// Returned (inside anyhow) while a video's frames are still being extracted.
+#[derive(Debug)]
+pub struct Pending;
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("still loading")
+    }
+}
+impl std::error::Error for Pending {}
 
 const MARGIN: f32 = 4.0;
 
@@ -27,13 +49,71 @@ impl Assets {
     pub fn new(root: impl Into<PathBuf>) -> Assets {
         Assets {
             root: root.into(),
-            sources: Mutex::new(HashMap::new()),
+            sources: Default::default(),
             texs: HashMap::new(),
-            fonts: Mutex::new(HashMap::new()),
-            seqs: Mutex::new(HashMap::new()),
+            fonts: Default::default(),
+            seqs: Default::default(),
             tick: 0,
             budget_bytes: 1500 << 20,
+            background: false,
+            pending: Default::default(),
+            arrived: Default::default(),
+            extracting: Default::default(),
+            failed: HashMap::new(),
+            stale: HashMap::new(),
+            fresh: false,
         }
+    }
+
+    /// A copy sharing the source/font/frame caches, for building on another thread.
+    fn worker(&self) -> Assets {
+        let mut w = Assets::new(self.root.clone());
+        w.sources = self.sources.clone();
+        w.fonts = self.fonts.clone();
+        w.seqs = self.seqs.clone();
+        w
+    }
+
+    /// Is background work still running? (The editor keeps repainting while so.)
+    pub fn busy(&self) -> bool {
+        !self.pending.lock().unwrap().is_empty() || !self.extracting.lock().unwrap().is_empty()
+    }
+
+    /// Take finished background builds into the cache. True when anything new
+    /// arrived since the last call (the frame should be drawn again).
+    pub fn collect(&mut self) -> bool {
+        let done: Vec<_> = std::mem::take(&mut *self.arrived.lock().unwrap());
+        for (k, r) in done {
+            if k.is_empty() {
+                // a video finished extracting
+                self.fresh = true;
+                continue;
+            }
+            self.pending.lock().unwrap().remove(&k);
+            match r {
+                Ok(t) => {
+                    self.tick += 1;
+                    self.texs.insert(k, (Arc::new(t), self.tick));
+                }
+                Err(e) => {
+                    self.failed.insert(k, e);
+                }
+            }
+            self.fresh = true;
+        }
+        std::mem::take(&mut self.fresh)
+    }
+
+    fn spawn_build(&self, key: String, layer: Layer, t: f32) {
+        if !self.pending.lock().unwrap().insert(key.clone()) {
+            return;
+        }
+        let w = self.worker();
+        let arrived = self.arrived.clone();
+        rayon::spawn(move || {
+            let r = w.build(&layer, t).map_err(|e| format!("layer \"{}\": {e:#}", layer.id));
+            arrived.lock().unwrap().push((key, r));
+        });
     }
 
     pub fn resolve(&self, p: &str) -> PathBuf {
@@ -91,6 +171,20 @@ impl Assets {
         let dir = if path.is_dir() {
             path.to_path_buf()
         } else if path.is_file() {
+            if self.background && !self.extracted(path, fps)?.is_dir() {
+                let ex = self.extracting.clone();
+                if ex.lock().unwrap().insert(path.to_path_buf()) {
+                    let w = self.worker();
+                    let (p, fresh_flag) = (path.to_path_buf(), self.arrived.clone());
+                    std::thread::spawn(move || {
+                        let _ = w.extract_video(&p, fps);
+                        ex.lock().unwrap().remove(&p);
+                        // an empty arrival makes collect() report a change
+                        fresh_flag.lock().unwrap().push((String::new(), Err(String::new())));
+                    });
+                }
+                return Err(anyhow::Error::new(Pending));
+            }
             self.extract_video(path, fps)?
         } else {
             return Err(anyhow!("baked frames not found: {}", path.display()));
@@ -108,7 +202,8 @@ impl Assets {
         Ok(v)
     }
 
-    fn extract_video(&self, path: &Path, fps: f32) -> Result<PathBuf> {
+    /// Where a video's frames go (whether or not they're there yet).
+    fn extracted(&self, path: &Path, fps: f32) -> Result<PathBuf> {
         use std::hash::{Hash, Hasher};
         let meta = std::fs::metadata(path)?;
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -117,10 +212,18 @@ impl Assets {
         meta.modified().ok().hash(&mut h);
         fps.to_bits().hash(&mut h);
         let stem = path.file_stem().map_or("video".into(), |s| s.to_string_lossy().to_string());
-        let dir = self.root.join("renders/cache/baked").join(format!("{stem}_{:012x}", h.finish() & 0xffff_ffff_ffff));
+        Ok(self.root.join("renders/cache/baked").join(format!("{stem}_{:012x}", h.finish() & 0xffff_ffff_ffff)))
+    }
+
+    fn extract_video(&self, path: &Path, fps: f32) -> Result<PathBuf> {
+        let dir = self.extracted(path, fps)?;
         if dir.is_dir() {
             return Ok(dir);
         }
+        self.extract_into(path, fps, dir)
+    }
+
+    fn extract_into(&self, path: &Path, fps: f32, dir: PathBuf) -> Result<PathBuf> {
         let tmp = dir.with_extension("partial");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
@@ -186,18 +289,34 @@ impl Assets {
         })
     }
 
-    /// The texture a layer shows at time t, building it if needed.
-    pub fn layer_tex(&mut self, layer: &Layer, t: f32) -> Result<(String, Arc<Tex>)> {
-        let key = self.key_for(layer, t)?;
+    /// The texture a layer shows at time t, building it if needed. In
+    /// background mode an image whose texture isn't ready yet shows its
+    /// previous texture (or nothing, the first time): Ok(None).
+    pub fn layer_tex(&mut self, layer: &Layer, t: f32) -> Result<Option<(String, Arc<Tex>)>> {
+        let key = match self.key_for(layer, t) {
+            Ok(k) => k,
+            Err(e) if e.downcast_ref::<Pending>().is_some() => return Ok(self.stale.get(&layer.id).cloned()),
+            Err(e) => return Err(e),
+        };
         self.tick += 1;
         if let Some((tex, used)) = self.texs.get_mut(&key) {
             *used = self.tick;
-            return Ok((key, tex.clone()));
+            let tex = tex.clone();
+            self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
+            return Ok(Some((key, tex)));
+        }
+        if let Some(e) = self.failed.get(&key) {
+            return Err(anyhow!("{e}"));
+        }
+        if self.background && matches!(layer.kind, LayerKind::Image(_)) {
+            self.spawn_build(key, layer.clone(), t);
+            return Ok(self.stale.get(&layer.id).cloned());
         }
         let tex = Arc::new(self.build(layer, t).with_context(|| format!("layer \"{}\"", layer.id))?);
         self.texs.insert(key.clone(), (tex.clone(), self.tick));
+        self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
         self.evict();
-        Ok((key, tex))
+        Ok(Some((key, tex)))
     }
 
     /// Build, on worker threads, every texture the scene shows at the given
@@ -214,6 +333,12 @@ impl Assets {
                     }
                 }
             }
+        }
+        if self.background {
+            for (k, l, t) in todo {
+                self.spawn_build(k, l.clone(), t);
+            }
+            return;
         }
         let built: Vec<(String, Option<Tex>)> = todo.par_iter().map(|(k, l, t)| (k.clone(), self.build(l, *t).ok())).collect();
         for (k, tex) in built.into_iter() {
@@ -249,6 +374,7 @@ impl Assets {
     /// Drop textures not used for a while (keys that went stale after edits).
     pub fn forget(&mut self, key: &str) {
         self.texs.remove(key);
+        self.failed.remove(key);
     }
 
     fn pad_for(layer: &Layer) -> u32 {

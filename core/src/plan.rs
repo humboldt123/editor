@@ -179,9 +179,9 @@ pub fn lod_for(inv: &Affine) -> f32 {
 
 /// Draw order at time t: indices into scene.layers, back to front.
 pub fn draw_order(scene: &Scene, t: f32) -> Vec<usize> {
-    let mut v: Vec<(f32, usize)> = scene.layers.iter().enumerate().map(|(i, l)| (l.transform.z.eval(t), i)).collect();
-    v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    v.into_iter().map(|x| x.1).collect()
+    let mut v: Vec<(f32, u32, usize)> = scene.layers.iter().enumerate().map(|(i, l)| (l.transform.z.eval(t), scene.track_of(i), i)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    v.into_iter().map(|x| x.2).collect()
 }
 
 /// Build the draw list for time t at `res` output px per canvas px.
@@ -209,7 +209,8 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             continue;
         }
         let (key, tex) = match assets.layer_tex(layer, t) {
-            Ok(x) => x,
+            Ok(Some(x)) => x,
+            Ok(None) => continue, // still loading
             Err(e) => {
                 errors.push(format!("{e:#}"));
                 continue;
