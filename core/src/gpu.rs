@@ -673,7 +673,7 @@ fn push_slots(plan: &FramePlan, slots: &mut Vec<DrawU>) {
             off: [0.0, 0.0, ow, oh],
             gr0: it.grade.map_or([1.0, 1.0, 1.0, 0.0], |g| [g[0], g[1], g[2], g[3]]),
             gr1: it.grade.map_or([0.0; 4], |g| [g[4], g[5], g[6], 1.0]),
-            bl: [it.blend.code(), 0.0, 0.0, 0.0],
+            bl: [it.blend.code(), if it.nearest { 1.0 } else { 0.0 }, 0.0, 0.0],
             ed,
             rect,
             _pad: [[0.0; 4]; 1],

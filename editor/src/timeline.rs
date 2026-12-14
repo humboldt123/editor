@@ -108,6 +108,9 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Shape(_) => Color32::from_rgb(64, 120, 84),
         LayerKind::Captions(_) => Color32::from_rgb(64, 84, 120),
         LayerKind::Comp(_) => Color32::from_rgb(140, 70, 96),
+        LayerKind::Adjustment(_) => Color32::from_rgb(120, 120, 70),
+        LayerKind::Group(_) => Color32::from_rgb(90, 90, 120),
+        LayerKind::Shader(_) => Color32::from_rgb(130, 60, 140),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -119,6 +122,9 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Shape(_) => ph::BEZIER_CURVE,
         LayerKind::Captions(_) => ph::SUBTITLES,
         LayerKind::Comp(_) => ph::FILM_REEL,
+        LayerKind::Adjustment(_) => ph::SLIDERS_HORIZONTAL,
+        LayerKind::Group(_) => ph::FOLDER_SIMPLE,
+        LayerKind::Shader(_) => ph::CODE,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);

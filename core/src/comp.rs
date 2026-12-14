@@ -28,6 +28,14 @@ pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view:
         bail!("comps nested more than {MAX_DEPTH} deep");
     }
     let (sub, mut child) = assets.take_comp(&path)?;
+    // a component instance: the template with this layer's params at t
+    let sub = match (&sub.template, spec.params.is_empty()) {
+        (Some(raw), false) => {
+            let vals = crate::component::resolve(&sub.params, &spec.params, t);
+            instance(&path, raw, &vals, &spec.params, t)?
+        }
+        _ => sub,
+    };
     let size = [sub.width as f32, sub.height as f32];
     let m0 = view.then_after(&plan::local_to_canvas(p, size));
     // plan the sub-scene at the size it's shown (output px per sub-canvas px), in 1/32 steps
@@ -57,8 +65,8 @@ pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view:
         key += &format!("#partial{}", N.fetch_add(1, Ordering::Relaxed));
     }
     // a sticker, shadow or glow needs pixels to outline / blur: bake on the CPU
-    let (tex, comp) = if layer.sticker.is_some() || layer.shadow.is_some() || layer.glow.is_some() {
-        key += &format!("|{}", serde_json::to_string(&(&layer.sticker, &layer.shadow, &layer.glow))?);
+    let (tex, comp) = if layer.sticker.is_some() || layer.shadow.is_some() || layer.glow.is_some() || spec.radius > 0.0 || plan::needs_fx(layer) {
+        key += &format!("|{}|r{}", serde_json::to_string(&(&layer.sticker, &layer.shadow, &layer.glow))?, spec.radius);
         (assets.comp_tex(layer, &key, &sub_plan, k, size, !partial), None)
     } else {
         (Arc::new(Tex { w, h, origin: [0.0, 0.0], size, levels: vec![], shadow: None, glow: None }), Some(Arc::new(sub_plan)))
@@ -92,7 +100,15 @@ pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view:
         shade,
         comp,
         edge,
+        nearest: false,
     }))
+}
+
+/// A string's hash (texture keys).
+pub fn str_hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 /// Everything that decides a plan's pixels, hashed: equal hashes draw the same frame.
@@ -123,4 +139,26 @@ pub fn plan_hash(p: &FramePlan) -> u64 {
         }
     }
     h.finish()
+}
+
+/// Instantiated components, by file and parameter values.
+fn instance(path: &std::path::Path, raw: &Arc<serde_json::Value>, vals: &serde_json::Map<String, serde_json::Value>, inst: &serde_json::Map<String, serde_json::Value>, t: f32) -> Result<Arc<crate::scene::Scene>> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    thread_local! {
+        static CACHE: RefCell<HashMap<(PathBuf, u64), (Arc<serde_json::Value>, Arc<crate::scene::Scene>)>> = RefCell::new(HashMap::new());
+    }
+    let key = (path.to_path_buf(), crate::component::values_hash(vals));
+    if let Some(s) = CACHE.with(|c| c.borrow().get(&key).filter(|e| Arc::ptr_eq(&e.0, raw)).map(|e| e.1.clone())) {
+        return Ok(s);
+    }
+    let s = Arc::new(crate::component::instantiate(raw, inst, t)?);
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 256 {
+            c.clear();
+        }
+        c.insert(key, (raw.clone(), s.clone()));
+    });
+    Ok(s)
 }

@@ -5,6 +5,7 @@
 use crate::anim::{Track, Vec2};
 pub use crate::shape::{Blend, Fill, Glow, Gradient, ShapeSpec};
 pub use crate::media::{Clip, CompSpec, Edge};
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,7 @@ fn d_one() -> f32 {
 fn d_bg() -> Rgba {
     [0, 0, 0, 255]
 }
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 fn is_zero(v: &f32) -> bool {
@@ -85,6 +86,20 @@ pub struct Scene {
     pub notes: String,
     /// Bottom to top.
     pub layers: Vec<Layer>,
+    /// Effects on the finished frame (before grain and vignette): the same
+    /// stack a layer takes, e.g. a beat-hit zoom blur keyed on over a few frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post: Vec<crate::fx::Effect>,
+    /// Component parameters: a scene with these is a template other scenes
+    /// use as a comp layer with `params` (see `component`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<crate::parts::Param>,
+    /// The file as written, placeholders and all (components only).
+    #[serde(skip)]
+    pub template: Option<Arc<serde_json::Value>>,
+    /// Fields this build doesn't know, kept as written.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,21 +135,69 @@ impl Default for Camera {
 }
 
 /// kit.py `shake()`: a decaying jitter starting at `t`.
+/// `mode: "random"` jumps to a new offset each frame instead, as
+/// `rr = np.random.default_rng(int(t*fps) + seed); (rr.uniform(-a, a), rr.uniform(-a, a))`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Shake {
     pub t: f32,
     pub amp: f32,
     #[serde(default = "d_shake_dur")]
     pub dur: f32,
+    #[serde(default, skip_serializing_if = "ShakeMode::is_sine")]
+    pub mode: ShakeMode,
+    /// Random mode: added to the frame number before seeding.
+    #[serde(default, skip_serializing_if = "is_zero_u")]
+    pub seed: u32,
+    /// Random mode: frames per second of the jitter (default: the scene's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f32>,
+    /// Fade the amplitude to 0 over `dur` (the sine mode always does).
+    #[serde(default = "d_true", skip_serializing_if = "is_true")]
+    pub decay: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShakeMode {
+    #[default]
+    Sine,
+    Random,
+}
+impl ShakeMode {
+    pub fn is_sine(&self) -> bool {
+        *self == ShakeMode::Sine
+    }
+}
+fn is_zero_u(v: &u32) -> bool {
+    *v == 0
+}
+fn d_true() -> bool {
+    true
+}
+fn is_true(b: &bool) -> bool {
+    *b
 }
 fn d_shake_dur() -> f32 {
     0.3
 }
 impl Shake {
+    /// The kit's decaying sine shake.
+    pub fn kick(t: f32, amp: f32, dur: f32) -> Shake {
+        Shake { t, amp, dur, mode: ShakeMode::Sine, seed: 0, fps: None, decay: true }
+    }
     pub fn offset(&self, t: f32) -> Vec2 {
         if t >= self.t && t < self.t + self.dur {
             let k = 1.0 - (t - self.t) / self.dur;
-            [(t * 90.0).sin() * self.amp * k, (t * 77.0).cos() * self.amp * k]
+            match self.mode {
+                ShakeMode::Sine => [(t * 90.0).sin() * self.amp * k, (t * 77.0).cos() * self.amp * k],
+                ShakeMode::Random => {
+                    let a = if self.decay { self.amp * k } else { self.amp };
+                    let fps = self.fps.unwrap_or_else(|| crate::expr::scope().fps).max(1e-3);
+                    let frame = ((t * fps + 1e-4).floor().max(0.0) as u64) + self.seed as u64;
+                    let u = crate::expr::np_uniforms(frame, 2);
+                    [(-a as f64 + 2.0 * a as f64 * u[0]) as f32, (-a as f64 + 2.0 * a as f64 * u[1]) as f32]
+                }
+            }
         } else {
             [0.0, 0.0]
         }
@@ -163,6 +226,7 @@ impl Default for Effects {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Layer {
     pub id: String,
     #[serde(flatten)]
@@ -212,6 +276,91 @@ pub struct Layer {
     /// Play this video layer's own sound (into the voice bus) from in to out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<crate::mix::LayerAudio>,
+    /// Effect stack run on the layer's pixels, in order (see `fx`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<crate::fx::Effect>,
+    /// Shapes that cut the layer (one object or a list).
+    #[serde(default, skip_serializing_if = "crate::fx::Masks::is_empty")]
+    pub mask: crate::fx::Masks,
+    /// Show the layer only where another layer is (track matte).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matte: Option<crate::fx::Matte>,
+    /// Draw the layer as several copies (brick walls, confetti, star fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<crate::fx::Repeat>,
+    /// `nearest` for crisp scaled pixel art.
+    #[serde(default, skip_serializing_if = "crate::fx::Sampling::is_linear")]
+    pub sampling: crate::fx::Sampling,
+    /// Id of a layer whose transform this one rides on: position is then
+    /// relative to the parent's anchor point, turned and scaled with it, and
+    /// opacity multiplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Apply `grade` to the picture before the sticker outline, so the white edge stays white.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub grade_before_sticker: bool,
+    /// Fields this build doesn't know (notes, tool metadata), kept as written.
+    #[serde(flatten, skip_serializing)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Layer fields at the top level (not the kind's).
+const LAYER_FIELDS: &[&str] = &[
+    "id", "transform", "in", "out", "sticker", "shadow", "grade", "blend", "glow", "wobble", "shake", "perspective", "edge_shade", "hidden", "locked", "track", "group", "audio", "effects", "mask", "matte", "repeat", "sampling",
+    "parent", "grade_before_sticker", "type",
+];
+
+impl<'de> Deserialize<'de> for Layer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Layer, D::Error> {
+        use serde::de::Error;
+        let m = serde_json::Map::<String, serde_json::Value>::deserialize(d)?;
+        let mut l = Layer::deserialize(serde_json::Value::Object(m.clone())).map_err(D::Error::custom)?;
+        // the catch-all also sees the kind's fields: keep only keys the kind ignores
+        if l.extra.keys().any(|k| !LAYER_FIELDS.contains(&k.as_str())) {
+            let full = serde_json::to_value(&l.kind).ok();
+            let known: Vec<String> = l
+                .extra
+                .keys()
+                .filter(|k| !LAYER_FIELDS.contains(&k.as_str()))
+                .filter(|k| {
+                    let mut m2 = m.clone();
+                    m2.remove(*k);
+                    serde_json::from_value::<LayerKind>(serde_json::Value::Object(m2)).ok().and_then(|k2| serde_json::to_value(&k2).ok()) != full
+                })
+                .cloned()
+                .collect();
+            l.extra.retain(|k, _| !LAYER_FIELDS.contains(&k.as_str()) && !known.contains(k));
+        } else {
+            l.extra.clear();
+        }
+        Ok(l)
+    }
+}
+
+impl Serialize for Layer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        struct Core<'a>(&'a Layer);
+        impl Serialize for Core<'_> {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                Layer::serialize(self.0, s)
+            }
+        }
+        #[derive(Serialize)]
+        struct Out<'a> {
+            #[serde(flatten)]
+            core: Core<'a>,
+            #[serde(flatten)]
+            extra: serde_json::Map<String, serde_json::Value>,
+        }
+        let mut extra = self.extra.clone();
+        if !extra.is_empty() {
+            // never write a key twice: what the layer writes itself wins
+            if let Ok(serde_json::Value::Object(core)) = Layer::serialize(self, serde_json::value::Serializer) {
+                extra.retain(|k, _| !core.contains_key(k));
+            }
+        }
+        Out { core: Core(self), extra }.serialize(s)
+    }
 }
 
 impl Layer {
@@ -230,6 +379,9 @@ impl Layer {
             LayerKind::Shape(_) => "shape",
             LayerKind::Captions(_) => "captions",
             LayerKind::Comp(_) => "comp",
+            LayerKind::Adjustment(_) => "adjustment",
+            LayerKind::Group(_) => "group",
+            LayerKind::Shader(_) => "shader",
         }
     }
 }
@@ -246,6 +398,13 @@ pub enum LayerKind {
     Captions(crate::captions::CaptionsSpec),
     /// Another scene, rendered into this layer each frame.
     Comp(CompSpec),
+    /// Runs its effects over everything drawn below it.
+    Adjustment(crate::fx::AdjustmentSpec),
+    /// A handle other layers parent to; with `unit`, its children render
+    /// together into one picture that takes this layer's sticker, shadow and effects.
+    Group(crate::fx::GroupSpec),
+    /// A picture drawn by custom WGSL (see `shader`).
+    Shader(crate::shader::ShaderSpec),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -261,6 +420,106 @@ pub struct ImageSpec {
     /// Highlighter sweeps over line boxes, drawn into the texture.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<crate::marks::Mark>,
+    /// Round the picture's corners (px), before the sticker and shadow.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
+    /// Flipbook: a list of image files, or a glob like "walk_*.png" (sorted);
+    /// `path` is then only the first frame (for the editor's thumbnail).
+    #[serde(default, skip_serializing_if = "Frames::is_empty")]
+    pub frames: Frames,
+    /// Flipbook from a sprite sheet: `path` split into cells, row by row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Sheet>,
+    /// Which flipbook frame (keys or an expression; wraps around). Default:
+    /// `frame_fps` frames per second from the layer's in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<Track<f32>>,
+    #[serde(default = "d_frame_fps", skip_serializing_if = "is_frame_fps")]
+    pub frame_fps: f32,
+    /// Repeat the picture to fill a box (tilemaps, floors, wallpaper).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile: Option<Tile>,
+}
+fn d_frame_fps() -> f32 {
+    12.0
+}
+fn is_frame_fps(v: &f32) -> bool {
+    *v == 12.0
+}
+
+/// A list of files or one glob pattern.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(untagged)]
+pub enum Frames {
+    #[default]
+    None,
+    Glob(String),
+    List(Vec<String>),
+}
+impl Frames {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Frames::None => true,
+            Frames::Glob(g) => g.is_empty(),
+            Frames::List(l) => l.is_empty(),
+        }
+    }
+}
+
+/// `{"cols": 8, "rows": 2, "count": 14}`: cells of equal size, read row by row.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Sheet {
+    pub cols: u32,
+    #[serde(default = "d_one_u")]
+    pub rows: u32,
+    /// Cells in use (default cols × rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+}
+fn d_one_u() -> u32 {
+    1
+}
+
+/// `{"size": [1080, 400], "repeat": "x", "offset": [0, 0], "scale": 1}`
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Tile {
+    /// The layer's box, px.
+    pub size: Vec2,
+    #[serde(default)]
+    pub repeat: TileRepeat,
+    /// Where the first copy's corner sits (keyframe or expression it to scroll).
+    #[serde(default = "d_zero2_track", skip_serializing_if = "is_zero2_track")]
+    pub offset: Track<Vec2>,
+    /// Size of one copy relative to the picture.
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub scale: f32,
+}
+fn d_zero2_track() -> Track<Vec2> {
+    Track::constant([0.0, 0.0])
+}
+fn is_zero2_track(t: &Track<Vec2>) -> bool {
+    t.is_const(&[0.0, 0.0])
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TileRepeat {
+    #[default]
+    Both,
+    X,
+    Y,
+}
+
+impl ImageSpec {
+    pub fn is_flipbook(&self) -> bool {
+        !self.frames.is_empty() || self.sheet.is_some()
+    }
+    /// The flipbook frame index at t (unwrapped), for a layer starting at `t_in`.
+    pub fn frame_index(&self, t: f32, t_in: f32) -> i64 {
+        match &self.frame {
+            Some(tr) => tr.eval(t).floor() as i64,
+            None => ((t - t_in) * self.frame_fps + 1e-4).floor() as i64,
+        }
+    }
 }
 
 /// Static colour adjustments, baked into the texture once.
@@ -334,6 +593,13 @@ pub struct TextSpec {
     /// A speech-bubble wedge or thought dots from the box toward a point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<crate::textfx::Tail>,
+    /// Typewriter: `fade` (each character fades in over one step) or `pop`
+    /// (each appears whole, like `text[:int(n)]`).
+    #[serde(default, skip_serializing_if = "crate::textfx::RevealMode::is_fade")]
+    pub reveal_mode: crate::textfx::RevealMode,
+    /// An outline around the glyphs (PIL `stroke_width` / `stroke_fill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<crate::textfx::TextStroke>,
 }
 fn d_font() -> String {
     "serif".into()
@@ -411,6 +677,9 @@ pub struct BakedSpec {
     /// What shows beyond the frame when a zoom or drop exposes the canvas.
     #[serde(default, skip_serializing_if = "Edge::is_transparent")]
     pub edge: Edge,
+    /// Round the picture's corners (px), before the sticker and shadow.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -445,7 +714,7 @@ pub struct Transform {
     pub pitch: Track<f32>,
 }
 fn is_zero_track(t: &Track<f32>) -> bool {
-    t.keys.iter().all(|k| k.v == 0.0)
+    t.is_const(&0.0)
 }
 fn d_focal() -> f32 {
     2200.0
@@ -465,6 +734,27 @@ fn is_edge_shade(v: &f32) -> bool {
 enum ScaleIn {
     Uniform(f32),
     Xy(Vec2),
+}
+
+impl crate::anim::TrackValue for ScaleIn {
+    fn comp(&self, i: usize) -> f32 {
+        match self {
+            ScaleIn::Uniform(s) => *s,
+            ScaleIn::Xy(v) => v[i.min(1)],
+        }
+    }
+    fn set_comp(&mut self, i: usize, v: f32) {
+        match self {
+            ScaleIn::Uniform(s) => *s = v,
+            ScaleIn::Xy(p) => p[i.min(1)] = v,
+        }
+    }
+    fn from_comps(c: &[f32]) -> Self {
+        match c {
+            [x, y, ..] => ScaleIn::Xy([*x, *y]),
+            _ => ScaleIn::Uniform(c.first().copied().unwrap_or(1.0)),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -492,7 +782,9 @@ fn one_scale_in() -> Track<ScaleIn> {
 }
 impl From<TransformRepr> for Transform {
     fn from(r: TransformRepr) -> Self {
-        let uniform = r.scale.keys.iter().all(|k| matches!(k.v, ScaleIn::Uniform(_)));
+        // an expression per axis (["1 + 0.1*sin(t)", 1]) makes it a stretch
+        let expr_xy = r.scale.expr.as_ref().map_or(false, |e| e.comps.len() > 1);
+        let uniform = !expr_xy && r.scale.keys.iter().all(|k| matches!(k.v, ScaleIn::Uniform(_)));
         let key = |k: &crate::anim::Key<ScaleIn>| -> crate::anim::Key<Vec2> {
             let v = match k.v {
                 ScaleIn::Uniform(s) => [s, s],
@@ -502,9 +794,9 @@ impl From<TransformRepr> for Transform {
         };
         let (scale, scale_xy) = if uniform {
             let keys = r.scale.keys.iter().map(|k| crate::anim::Key { t: k.t, v: if let ScaleIn::Uniform(s) = k.v { s } else { 1.0 }, ease: k.ease }).collect();
-            (Track { keys }, r.scale_xy)
+            (Track { keys, expr: r.scale.expr.clone() }, r.scale_xy)
         } else {
-            (one_track(), Some(Track { keys: r.scale.keys.iter().map(key).collect() }))
+            (one_track(), Some(Track { keys: r.scale.keys.iter().map(key).collect(), expr: r.scale.expr.clone() }))
         };
         Transform { position: r.position, scale, scale_xy, rotation: r.rotation, anchor: r.anchor, opacity: r.opacity, z: r.z, yaw: r.yaw, pitch: r.pitch }
     }
@@ -582,7 +874,9 @@ impl Default for Transform {
 }
 
 /// The kit's rough white "sticker" outline, baked into the texture once.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// A list `[inner, outer]` (or an `outer` field) draws a second outline
+/// around the first.
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Sticker {
     /// Outline width in the layer's own px.
     #[serde(default = "d_outline")]
@@ -593,6 +887,56 @@ pub struct Sticker {
     pub color: Rgb,
     #[serde(default)]
     pub seed: u32,
+    /// A second outline drawn around this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer: Option<Box<Sticker>>,
+}
+impl<'de> Deserialize<'de> for Sticker {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Sticker, D::Error> {
+        use serde::de::Error;
+        #[derive(Deserialize)]
+        struct One {
+            #[serde(default = "d_outline")]
+            width: f32,
+            #[serde(default = "d_rough")]
+            rough: f32,
+            #[serde(default = "d_paper")]
+            color: Rgb,
+            #[serde(default)]
+            seed: u32,
+            #[serde(default)]
+            outer: Option<Box<Sticker>>,
+        }
+        let one = |o: One| Sticker { width: o.width, rough: o.rough, color: o.color, seed: o.seed, outer: o.outer };
+        match serde_json::Value::deserialize(d)? {
+            serde_json::Value::Array(v) => {
+                // [inner, outer, ...]: each wraps the one before
+                let mut it = v.into_iter().rev().map(|x| serde_json::from_value::<One>(x).map(one).map_err(D::Error::custom));
+                let mut acc = it.next().ok_or_else(|| D::Error::custom("empty sticker list"))??;
+                for s in it {
+                    let mut s = s?;
+                    s.outer = Some(Box::new(acc));
+                    acc = s;
+                }
+                Ok(acc)
+            }
+            v => serde_json::from_value::<One>(v).map(one).map_err(D::Error::custom),
+        }
+    }
+}
+impl Sticker {
+    /// Widths and roughness times k (outer outlines too).
+    pub fn scale(&mut self, k: f32) {
+        self.width *= k;
+        self.rough *= k;
+        if let Some(o) = &mut self.outer {
+            o.scale(k);
+        }
+    }
+    /// Inner plus outer widths (and roughness): how far the outlines reach.
+    pub fn reach(&self) -> f32 {
+        self.width + self.rough + self.outer.as_ref().map_or(0.0, |o| o.reach())
+    }
 }
 fn d_outline() -> f32 {
     8.0
@@ -605,7 +949,7 @@ fn d_paper() -> Rgb {
 }
 impl Default for Sticker {
     fn default() -> Self {
-        Sticker { width: 8.0, rough: 3.0, color: d_paper(), seed: 0 }
+        Sticker { width: 8.0, rough: 3.0, color: d_paper(), seed: 0, outer: None }
     }
 }
 
@@ -666,7 +1010,13 @@ impl Wobble {
 impl Scene {
     pub fn load(path: &Path) -> anyhow::Result<Scene> {
         let s = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
-        let scene: Scene = serde_json::from_str(&s).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        let raw: serde_json::Value = serde_json::from_str(&s).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        let scene: Scene = if crate::component::is_component(&raw) {
+            // a component: shown with its defaults
+            crate::component::instantiate(&Arc::new(raw), &Default::default(), 0.0).map_err(|e| anyhow::anyhow!("parsing {}: {e:#}", path.display()))?
+        } else {
+            serde_json::from_value(raw).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?
+        };
         if scene.version > FORMAT_VERSION {
             anyhow::bail!("{} is scene format v{}, this build reads up to v{}", path.display(), scene.version, FORMAT_VERSION);
         }
@@ -709,6 +1059,11 @@ impl Scene {
     }
     pub fn frame_count(&self) -> usize {
         (self.duration * self.fps).round().max(1.0) as usize
+    }
+    /// A copy with no layers (cheap: for nested scenes built from some of these layers).
+    pub fn clone_shallow(&self) -> Scene {
+        let layers = Vec::new();
+        Scene { layers, version: self.version, width: self.width, height: self.height, fps: self.fps, duration: self.duration, background: self.background, camera: self.camera.clone(), effects: self.effects.clone(), audio: None, words: self.words.clone(), sounds: vec![], music: None, vo: None, master: None, bed: None, notes: String::new(), post: vec![], params: vec![], template: None, extra: Default::default() }
     }
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.id == id)

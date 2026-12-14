@@ -8,7 +8,8 @@ name = "cutout"
 path = "src/main.rs"
 
 [dependencies]
-cutout-core = { path = "../core" }
+cutout-core = { path = "../core", features = ["gpu"] }
 anyhow.workspace = true
 image.workspace = true
 rayon.workspace = true
+serde_json.workspace = true

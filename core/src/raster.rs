@@ -301,6 +301,24 @@ pub fn make_tex_glow(img: &RgbaImage, origin: [f32; 2], size: [f32; 2], shadow_s
     Tex { w, h, origin, size, levels: mip_chain(w, h, premultiply(img), 4), shadow: shadow_sigma.map(mask), glow: glow_sigma.map(mask) }
 }
 
+/// Make the corners of the rect at `origin` (size `size`) transparent past a
+/// rounded corner of radius r (antialiased), in place.
+pub fn round_corners(img: &mut RgbaImage, origin: [f32; 2], size: [f32; 2], r: f32) {
+    let r = r.min(size[0] / 2.0).min(size[1] / 2.0).max(0.0);
+    if r <= 0.0 {
+        return;
+    }
+    let (x0, y0, x1, y1) = (origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let cx = if px < x0 + r { x0 + r } else if px > x1 - r { x1 - r } else { continue };
+        let cy = if py < y0 + r { y0 + r } else if py > y1 - r { y1 - r } else { continue };
+        let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+        let k = (r + 0.5 - d).clamp(0.0, 1.0);
+        p[3] = (p[3] as f32 * k).round() as u8;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // shapes and text
 

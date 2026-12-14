@@ -16,7 +16,7 @@ fn one_track() -> Track<f32> {
     Track::constant(1.0)
 }
 fn is_one_track(t: &Track<f32>) -> bool {
-    !t.is_animated() && t.keys[0].v == 1.0
+    t.is_const(&1.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -86,8 +86,9 @@ pub struct ShapeSpec {
     #[serde(default)]
     pub path: PathKind,
     /// The layer's box. For point shapes, [0, 0] means "the points' extent".
-    #[serde(default, skip_serializing_if = "is_zero2")]
-    pub size: Vec2,
+    /// Keyframeable (progress bars): a pair, keys or expressions.
+    #[serde(default = "zero_size", skip_serializing_if = "is_zero_size")]
+    pub size: Track<Vec2>,
     /// Each point is its own track, so single points can be keyed (brows, needles).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<Track<Vec2>>,
@@ -101,8 +102,9 @@ pub struct ShapeSpec {
     pub fill: Option<Fill>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Rgba>,
+    /// Keyframeable (a number, keys or an expression).
     #[serde(default = "d_stroke_w")]
-    pub stroke_width: f32,
+    pub stroke_width: Track<f32>,
     #[serde(default, skip_serializing_if = "is_butt")]
     pub cap: Cap,
     #[serde(default, skip_serializing_if = "is_miter")]
@@ -114,11 +116,14 @@ pub struct ShapeSpec {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub blur: f32,
 }
-fn d_stroke_w() -> f32 {
-    4.0
+fn d_stroke_w() -> Track<f32> {
+    Track::constant(4.0)
 }
-fn is_zero2(v: &Vec2) -> bool {
-    *v == [0.0, 0.0]
+fn zero_size() -> Track<Vec2> {
+    Track::constant([0.0, 0.0])
+}
+fn is_zero_size(t: &Track<Vec2>) -> bool {
+    t.is_const(&[0.0, 0.0])
 }
 fn is_butt(c: &Cap) -> bool {
     *c == Cap::Butt
@@ -131,13 +136,13 @@ impl Default for ShapeSpec {
     fn default() -> Self {
         ShapeSpec {
             path: PathKind::Rect,
-            size: [200.0, 200.0],
+            size: Track::constant([200.0, 200.0]),
             points: vec![],
             closed: false,
             radius: 0.0,
             fill: Some(Fill::Color([214, 52, 40, 255])),
             stroke: None,
-            stroke_width: 4.0,
+            stroke_width: d_stroke_w(),
             cap: Cap::Butt,
             join: Join::Miter,
             trim: one_track(),
@@ -152,6 +157,8 @@ impl Default for ShapeSpec {
 pub enum Fill {
     Color(Rgba),
     Gradient(Gradient),
+    /// A color that changes: keys `[{"t":0,"v":[r,g,b,a]}, ...]` or an expression.
+    Keyed(Track<Rgba>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -159,6 +166,78 @@ pub enum Fill {
 pub enum Gradient {
     Linear(Linear),
     Radial(Radial),
+    /// Fractal noise through the stops (paper grain, fog, fire, clouds).
+    Noise(NoiseFill),
+    /// Squares alternating the first and last stop colors.
+    Checker(Checker),
+    /// Bands along `angle`; each band runs through the stops.
+    Stripes(Stripes),
+}
+
+/// `{"noise": {"scale": 120, "octaves": 4, "stops": [...], "speed": 0.5}}`
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NoiseFill {
+    /// Feature size, layer px.
+    #[serde(default = "d_noise_scale")]
+    pub scale: f32,
+    #[serde(default = "d_octaves")]
+    pub octaves: u32,
+    #[serde(default = "d_grey_stops")]
+    pub stops: Vec<Stop>,
+    /// How fast it changes (noise z per second); 0 = still.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub speed: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seed: f32,
+    /// Stretch: [sx, sy] multiplies the scale per axis (long streaks of fog).
+    #[serde(default = "d_stretch", skip_serializing_if = "is_unit2")]
+    pub stretch: Vec2,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Checker {
+    /// Square size, layer px.
+    #[serde(default = "d_cell")]
+    pub size: f32,
+    #[serde(default = "d_grey_stops")]
+    pub stops: Vec<Stop>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Stripes {
+    /// One band (light to dark and back through the stops), layer px.
+    #[serde(default = "d_cell")]
+    pub width: f32,
+    /// Degrees; 0 = vertical bands.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub angle: f32,
+    #[serde(default = "d_grey_stops")]
+    pub stops: Vec<Stop>,
+    /// Bands drift this many px per second.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub speed: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+}
+fn d_noise_scale() -> f32 {
+    120.0
+}
+fn d_octaves() -> u32 {
+    4
+}
+fn d_cell() -> f32 {
+    40.0
+}
+fn d_stretch() -> Vec2 {
+    [1.0, 1.0]
+}
+fn is_unit2(v: &Vec2) -> bool {
+    *v == [1.0, 1.0]
+}
+fn d_grey_stops() -> Vec<Stop> {
+    vec![(0.0, [0, 0, 0, 255]), (1.0, [255, 255, 255, 255])]
 }
 
 /// `[position 0..1, [r, g, b, a]]`
@@ -208,6 +287,21 @@ impl Fill {
         match self {
             Fill::Color(c) => c.map(|v| v as f32 / 255.0),
             Fill::Gradient(g) => g.at(p),
+            Fill::Keyed(k) => k.eval(0.0).map(|v| v as f32 / 255.0),
+        }
+    }
+    /// The fill at time t (keyed colors resolved to a flat color).
+    pub fn at_time(&self, t: f32) -> Fill {
+        match self {
+            Fill::Keyed(k) => Fill::Color(k.eval(t)),
+            f => f.clone(),
+        }
+    }
+    /// Does it change over time (noise or stripes with a speed)?
+    pub fn animated(&self) -> bool {
+        match self {
+            Fill::Keyed(k) => k.is_animated() || k.has_expr(),
+            _ => matches!(self, Fill::Gradient(Gradient::Noise(NoiseFill { speed, .. }) | Gradient::Stripes(Stripes { speed, .. })) if *speed != 0.0),
         }
     }
     pub fn is_color(&self) -> bool {
@@ -220,17 +314,50 @@ impl Gradient {
         match self {
             Gradient::Linear(l) => &l.stops,
             Gradient::Radial(r) => &r.stops,
+            Gradient::Noise(n) => &n.stops,
+            Gradient::Checker(c) => &c.stops,
+            Gradient::Stripes(c) => &c.stops,
         }
     }
     pub fn stops_mut(&mut self) -> &mut Vec<Stop> {
         match self {
             Gradient::Linear(l) => &mut l.stops,
             Gradient::Radial(r) => &mut r.stops,
+            Gradient::Noise(n) => &mut n.stops,
+            Gradient::Checker(c) => &mut c.stops,
+            Gradient::Stripes(c) => &mut c.stops,
         }
     }
-    /// Gradient position (before invert) at layer px p.
-    fn pos(&self, p: Vec2) -> f32 {
+    fn invert(&self) -> bool {
         match self {
+            Gradient::Linear(l) => l.invert,
+            Gradient::Radial(r) => r.invert,
+            Gradient::Noise(n) => n.invert,
+            Gradient::Checker(c) => c.invert,
+            Gradient::Stripes(c) => c.invert,
+        }
+    }
+    /// Gradient position (before invert) at layer px p and time `time`.
+    fn pos(&self, p: Vec2, time: f32) -> f32 {
+        match self {
+            Gradient::Noise(n) => {
+                let sx = (n.scale * n.stretch[0]).abs().max(0.5) as f64;
+                let sy = (n.scale * n.stretch[1]).abs().max(0.5) as f64;
+                let z = (time * n.speed) as f64 + n.seed as f64 * 7.77;
+                0.5 + 0.5 * crate::expr::fbm3(p[0] as f64 / sx, p[1] as f64 / sy, z, n.octaves.clamp(1, 10)) as f32 * 1.2
+            }
+            Gradient::Checker(c) => {
+                let s = c.size.abs().max(0.5);
+                (((p[0] / s).floor() + (p[1] / s).floor()) as i64).rem_euclid(2) as f32
+            }
+            Gradient::Stripes(st) => {
+                let (sn, cs) = st.angle.to_radians().sin_cos();
+                let d = p[0] * cs + p[1] * sn - time * st.speed;
+                let w = st.width.abs().max(0.5);
+                let f = (d / w).rem_euclid(1.0);
+                // there and back, so bands have no hard seam
+                1.0 - (2.0 * f - 1.0).abs()
+            }
             Gradient::Linear(l) => {
                 let d = [l.to[0] - l.from[0], l.to[1] - l.from[1]];
                 let n = d[0] * d[0] + d[1] * d[1];
@@ -250,11 +377,11 @@ impl Gradient {
     /// Straight-alpha 0..1 color at layer px p. Stops interpolate premultiplied,
     /// so fading to transparent never darkens the edge.
     pub fn at(&self, p: Vec2) -> [f32; 4] {
-        let inv = match self {
-            Gradient::Linear(l) => l.invert,
-            Gradient::Radial(r) => r.invert,
-        };
-        let mut t = self.pos(p).clamp(0.0, 1.0);
+        self.at_t(p, 0.0)
+    }
+    pub fn at_t(&self, p: Vec2, time: f32) -> [f32; 4] {
+        let inv = self.invert();
+        let mut t = self.pos(p, time).clamp(0.0, 1.0);
         if inv {
             t = 1.0 - t;
         }
@@ -262,12 +389,9 @@ impl Gradient {
     }
 
     /// As `at`, with the stops pre-sorted (for per-pixel loops).
-    fn at_sorted(&self, p: Vec2, sorted: &[Stop]) -> [f32; 4] {
-        let inv = match self {
-            Gradient::Linear(l) => l.invert,
-            Gradient::Radial(r) => r.invert,
-        };
-        let mut t = self.pos(p).clamp(0.0, 1.0);
+    fn at_sorted(&self, p: Vec2, sorted: &[Stop], time: f32) -> [f32; 4] {
+        let inv = self.invert();
+        let mut t = self.pos(p, time).clamp(0.0, 1.0);
         if inv {
             t = 1.0 - t;
         }
@@ -319,9 +443,15 @@ pub enum Blend {
     Add,
     Screen,
     Difference,
+    /// The brighter of the two per channel (np.maximum: iblis film burn).
+    Lighten,
+    /// The darker of the two per channel.
+    Darken,
+    /// Multiply the darks, screen the lights (of what's below).
+    Overlay,
 }
 impl Blend {
-    pub const ALL: [Blend; 5] = [Blend::Normal, Blend::Multiply, Blend::Add, Blend::Screen, Blend::Difference];
+    pub const ALL: [Blend; 8] = [Blend::Normal, Blend::Multiply, Blend::Add, Blend::Screen, Blend::Difference, Blend::Lighten, Blend::Darken, Blend::Overlay];
     pub fn is_normal(&self) -> bool {
         *self == Blend::Normal
     }
@@ -332,6 +462,9 @@ impl Blend {
             Blend::Add => "add",
             Blend::Screen => "screen",
             Blend::Difference => "difference",
+            Blend::Lighten => "lighten",
+            Blend::Darken => "darken",
+            Blend::Overlay => "overlay",
         }
     }
     /// Index passed to the GPU shader.
@@ -352,6 +485,12 @@ impl Blend {
                 Blend::Add => (s[c] + d[c]).min(ra),
                 Blend::Screen => s[c] + d[c] - s[c] * d[c],
                 Blend::Difference => s[c] + d[c] - 2.0 * (s[c] * da).min(d[c] * sa),
+                Blend::Lighten => (s[c] * da).max(d[c] * sa) + s[c] * (1.0 - da) + d[c] * (1.0 - sa),
+                Blend::Darken => (s[c] * da).min(d[c] * sa) + s[c] * (1.0 - da) + d[c] * (1.0 - sa),
+                Blend::Overlay => {
+                    let o = if 2.0 * d[c] <= da { 2.0 * s[c] * d[c] } else { sa * da - 2.0 * (da - d[c]) * (sa - s[c]) };
+                    o + s[c] * (1.0 - da) + d[c] * (1.0 - sa)
+                }
             };
         }
         r
@@ -392,17 +531,46 @@ pub struct ShapeAt<'a> {
     pub spec: &'a ShapeSpec,
     pub points: Vec<Vec2>,
     pub trim: f32,
+    pub stroke_width: f32,
+    /// The layer box at this time.
+    pub size: Vec2,
+    /// Scene time, for fills that move (0 otherwise, so the texture key holds still).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub time: f32,
 }
 
 impl ShapeSpec {
+    /// The shape at t. Point expressions see `i` (point index), `n` (count)
+    /// and `u` = i/(n-1); the repeater copy index is `copy`.
     pub fn at(&self, t: f32) -> ShapeAt<'_> {
-        ShapeAt { spec: self, points: self.points.iter().map(|p| p.eval(t)).collect(), trim: self.trim.eval(t).clamp(0.0, 1.0) }
+        let n = self.points.len();
+        let sc = crate::expr::scope();
+        let points = self
+            .points
+            .iter()
+            .enumerate()
+            .map(|(k, p)| {
+                if p.has_expr() {
+                    let u = if n > 1 { k as f32 / (n - 1) as f32 } else { 0.0 };
+                    crate::expr::with_scope(crate::expr::Scope { i: k as f32, n: n as f32, u, ..sc }, || p.eval(t))
+                } else {
+                    p.eval(t)
+                }
+            })
+            .collect();
+        let time = if self.fill.as_ref().map_or(false, |f| f.animated()) { t } else { 0.0 };
+        ShapeAt { spec: self, points, trim: self.trim.eval(t).clamp(0.0, 1.0), stroke_width: self.stroke_width.eval(t).max(0.0), size: self.box_size_at(t), time }
     }
     /// The layer box: `size`, or for point shapes with no size, the extent of
     /// every key of every point (so the anchor doesn't drift while it morphs).
+    /// The layer box at t=0 (see `box_size_at`).
     pub fn box_size(&self) -> Vec2 {
-        if self.size != [0.0, 0.0] || !self.path.uses_points() {
-            return [self.size[0].max(1.0), self.size[1].max(1.0)];
+        self.box_size_at(0.0)
+    }
+    pub fn box_size_at(&self, t: f32) -> Vec2 {
+        let size = self.size.eval(t);
+        if size != [0.0, 0.0] || !self.path.uses_points() {
+            return [size[0].max(1.0), size[1].max(1.0)];
         }
         let mut m = [1.0f32, 1.0];
         for k in self.points.iter().flat_map(|p| p.keys.iter()) {
@@ -412,7 +580,7 @@ impl ShapeSpec {
         m
     }
     pub fn animated(&self) -> bool {
-        self.trim.is_animated() || self.points.iter().any(|p| p.is_animated())
+        self.trim.is_animated() || self.trim.has_expr() || self.size.is_animated() || self.size.has_expr() || self.fill.as_ref().map_or(false, |f| f.animated()) || self.stroke_width.is_animated() || self.stroke_width.has_expr() || self.points.iter().any(|p| p.is_animated() || p.has_expr())
     }
 }
 
@@ -429,9 +597,9 @@ fn dist(a: Vec2, b: Vec2) -> f32 {
 fn flatten(s: &ShapeAt) -> Vec<Poly> {
     let sp = s.spec;
     let p = &s.points;
-    let [w, h] = sp.box_size();
+    let [w, h] = s.size;
     // rect/ellipse strokes sit inside the box, like PIL's outline
-    let inset = if sp.stroke.is_some() && sp.stroke_width > 0.0 { sp.stroke_width / 2.0 } else { 0.0 };
+    let inset = if sp.stroke.is_some() && s.stroke_width > 0.0 { s.stroke_width / 2.0 } else { 0.0 };
     match sp.path {
         PathKind::Rect => {
             let (x0, y0, x1, y1) = (inset, inset, w - inset, h - inset);
@@ -496,6 +664,11 @@ fn flatten(s: &ShapeAt) -> Vec<Poly> {
     }
 }
 
+/// The shape's outline as closed polygons in layer px (masks fill these).
+pub fn outline(s: &ShapeAt) -> Vec<Vec<Vec2>> {
+    flatten(s).into_iter().map(|p| p.pts).collect()
+}
+
 /// The first `frac` of the polylines' total length.
 fn trim(polys: &[Poly], frac: f32) -> Vec<Poly> {
     if frac >= 1.0 {
@@ -553,7 +726,8 @@ fn to_path(polys: &[Poly], dx: f32, dy: f32) -> Option<tiny_skia::Path> {
 
 /// Fill a path's coverage with `fill` (flat or gradient, in layer px; the
 /// pixmap's (0,0) is layer px `-off`) over what's in `pm`.
-pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill, off: Vec2) {
+pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill, off: Vec2, time: f32) {
+    let fill = &fill.at_time(time);
     if let Fill::Color(c) = fill {
         let mut p = tiny_skia::Paint::default();
         p.set_color_rgba8(c[0], c[1], c[2], c[3]);
@@ -575,7 +749,7 @@ pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill
             if cov <= 0.0 {
                 continue;
             }
-            let c = g.at_sorted([x as f32 + 0.5 - off[0], y as f32 + 0.5 - off[1]], &sorted);
+            let c = g.at_sorted([x as f32 + 0.5 - off[0], y as f32 + 0.5 - off[1]], &sorted, time);
             let a = c[3] * cov;
             let px = &mut row[x * 4..x * 4 + 4];
             // premultiplied src over premultiplied dst
@@ -592,8 +766,8 @@ pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill
 pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
     let sp = s.spec;
     let polys = flatten(s);
-    let size = sp.box_size();
-    let sw = if sp.stroke.is_some() { sp.stroke_width.max(0.0) } else { 0.0 };
+    let size = s.size;
+    let sw = if sp.stroke.is_some() { s.stroke_width.max(0.0) } else { 0.0 };
     let reach = match sp.join {
         Join::Miter => sw * 2.0,
         _ => sw / 2.0,
@@ -619,7 +793,7 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
     if let Some(fill) = &sp.fill {
         let closed: Vec<Poly> = polys.iter().map(|p| Poly { pts: p.pts.clone(), closed: true }).collect();
         if let Some(path) = to_path(&closed, off[0], off[1]) {
-            fill_path(&mut pm, &path, fill, off);
+            fill_path(&mut pm, &path, fill, off, s.time);
         }
     }
     if let (Some(c), true) = (sp.stroke, sw > 0.0 && s.trim > 0.0) {
@@ -723,7 +897,7 @@ pub fn check_layer(l: &crate::scene::Layer) -> Vec<String> {
             let n = s.points.len();
             let ok = match s.path {
                 PathKind::Rect | PathKind::Ellipse => {
-                    if s.size[0] <= 0.0 || s.size[1] <= 0.0 {
+                    if s.size.eval(0.0)[0] <= 0.0 || s.size.eval(0.0)[1] <= 0.0 {
                         out.push(format!("{id}: {} needs a size", s.path.label()));
                     }
                     true
@@ -742,7 +916,7 @@ pub fn check_layer(l: &crate::scene::Layer) -> Vec<String> {
                 };
                 out.push(format!("{id}: {} has {n} points, needs {need}", s.path.label()));
             }
-            if s.fill.is_none() && (s.stroke.is_none() || s.stroke_width <= 0.0) {
+            if s.fill.is_none() && (s.stroke.is_none() || s.stroke_width.is_const(&0.0)) {
                 out.push(format!("{id}: shape has neither fill nor stroke, so it draws nothing"));
             }
             if s.trim.keys.iter().any(|k| !(0.0..=1.0).contains(&k.v)) {

@@ -82,7 +82,7 @@ fn default_gradient(radial: bool, size: Vec2, c: [u8; 4]) -> Fill {
     })
 }
 
-fn v2(ui: &mut egui::Ui, name: &str, v: &mut Vec2) -> bool {
+pub(crate) fn v2(ui: &mut egui::Ui, name: &str, v: &mut Vec2) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -98,16 +98,19 @@ fn v2(ui: &mut egui::Ui, name: &str, v: &mut Vec2) -> bool {
 pub fn gradient_ui(ui: &mut egui::Ui, fill: &mut Option<Fill>, size: Vec2, color: [u8; 4]) -> bool {
     let mut ch = false;
     let cur = match fill {
-        None | Some(Fill::Color(_)) => 0,
+        None | Some(Fill::Color(_)) | Some(Fill::Keyed(_)) => 0,
         Some(Fill::Gradient(Gradient::Linear(_))) => 1,
         Some(Fill::Gradient(Gradient::Radial(_))) => 2,
+        Some(Fill::Gradient(Gradient::Noise(_))) => 3,
+        Some(Fill::Gradient(Gradient::Checker(_))) => 4,
+        Some(Fill::Gradient(Gradient::Stripes(_))) => 5,
     };
     let mut pick = cur;
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, "Fill");
-        egui::ComboBox::from_id_salt("solid_fill").selected_text(["flat", "linear", "radial"][cur]).show_ui(ui, |ui| {
-            for (i, n) in ["flat", "linear", "radial"].iter().enumerate() {
+        egui::ComboBox::from_id_salt("solid_fill").selected_text(FILL_KINDS[cur]).show_ui(ui, |ui| {
+            for (i, n) in FILL_KINDS.iter().enumerate() {
                 ui.selectable_value(&mut pick, i, *n);
             }
         });
@@ -115,7 +118,8 @@ pub fn gradient_ui(ui: &mut egui::Ui, fill: &mut Option<Fill>, size: Vec2, color
     if pick != cur {
         *fill = match pick {
             0 => None,
-            k => Some(default_gradient(k == 2, size, color)),
+            k @ 1..=2 => Some(default_gradient(k == 2, size, color)),
+            k => Some(pattern_fill(k, color)),
         };
         ch = true;
     }
@@ -125,11 +129,26 @@ pub fn gradient_ui(ui: &mut egui::Ui, fill: &mut Option<Fill>, size: Vec2, color
     ch
 }
 
+pub const FILL_KINDS: [&str; 6] = ["flat", "linear", "radial", "noise", "checker", "stripes"];
+
+/// A noise / checker / stripes fill running from dark to the layer's color.
+pub fn pattern_fill(k: usize, color: [u8; 4]) -> Fill {
+    let stops = vec![(0.0, [20, 18, 16, 255]), (1.0, color)];
+    Fill::Gradient(match k {
+        3 => Gradient::Noise(serde_json::from_value(serde_json::json!({ "stops": stops })).unwrap()),
+        4 => Gradient::Checker(serde_json::from_value(serde_json::json!({ "stops": stops })).unwrap()),
+        _ => Gradient::Stripes(serde_json::from_value(serde_json::json!({ "stops": stops })).unwrap()),
+    })
+}
+
 /// Edit a fill in place: flat color or gradient parameters and stops.
 pub fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, salt: &str) -> bool {
     let mut ch = false;
     match f {
         Fill::Color(c) => ch |= color_row(ui, "Color", c),
+        Fill::Keyed(_) => {
+            ui.label(RichText::new("Keyed color (edit in the scene JSON)").weak());
+        }
         Fill::Gradient(g) => {
             match g {
                 Gradient::Linear(l) => {
@@ -145,6 +164,28 @@ pub fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, salt: &str) -> bool {
                         ch = true;
                     }
                     ch |= switch(ui, &mut r.invert, "Invert (spotlight)");
+                }
+                Gradient::Noise(n) => {
+                    ch |= num(ui, "Scale", &mut n.scale, 1.0);
+                    let mut o = n.octaves as f32;
+                    if num(ui, "Octaves", &mut o, 0.05) {
+                        n.octaves = o.round().clamp(1.0, 10.0) as u32;
+                        ch = true;
+                    }
+                    ch |= v2(ui, "Stretch", &mut n.stretch);
+                    ch |= num(ui, "Speed", &mut n.speed, 0.01);
+                    ch |= num(ui, "Seed", &mut n.seed, 1.0);
+                    ch |= switch(ui, &mut n.invert, "Invert");
+                }
+                Gradient::Checker(c) => {
+                    ch |= num(ui, "Size", &mut c.size, 0.5);
+                    ch |= switch(ui, &mut c.invert, "Invert");
+                }
+                Gradient::Stripes(c) => {
+                    ch |= num(ui, "Width", &mut c.width, 0.5);
+                    ch |= num(ui, "Angle", &mut c.angle, 0.5);
+                    ch |= num(ui, "Speed", &mut c.speed, 0.5);
+                    ch |= switch(ui, &mut c.invert, "Invert");
                 }
             }
             let stops = g.stops_mut();
@@ -207,16 +248,12 @@ pub fn shape_inspector(ui: &mut egui::Ui, s: &mut ShapeSpec, t: f32, eps: f32) -
         if s.path.uses_points() && s.points.is_empty() {
             s.points = seed_points(s.path, s.box_size()).into_iter().map(Track::constant).collect();
         }
-        if !s.path.uses_points() && s.size == [0.0, 0.0] {
-            s.size = s.box_size();
+        if !s.path.uses_points() && s.size.is_const(&[0.0, 0.0]) {
+            s.size = Track::constant(s.box_size());
         }
         ch = true;
     }
-    let mut sz = s.size;
-    if v2(ui, if s.path.uses_points() { "Box (0 = fit)" } else { "Size" }, &mut sz) {
-        s.size = [sz[0].max(0.0), sz[1].max(0.0)];
-        ch = true;
-    }
+    ch |= crate::panels::row_vec2(ui, if s.path.uses_points() { "Box (0 = fit)" } else { "Size" }, &mut s.size, t, eps, 1.0);
     if s.path == PathKind::Rect {
         ch |= num(ui, "Corner radius", &mut s.radius, 0.5);
     }
@@ -254,18 +291,22 @@ pub fn shape_inspector(ui: &mut egui::Ui, s: &mut ShapeSpec, t: f32, eps: f32) -
         s.fill = has_fill.then_some(Fill::Color([214, 52, 40, 255]));
         ch = true;
     }
+    let bsize = s.box_size_at(t);
     if let Some(f) = &mut s.fill {
         let cur = match f {
-            Fill::Color(_) => 0,
+            Fill::Color(_) | Fill::Keyed(_) => 0,
             Fill::Gradient(Gradient::Linear(_)) => 1,
             Fill::Gradient(Gradient::Radial(_)) => 2,
+            Fill::Gradient(Gradient::Noise(_)) => 3,
+            Fill::Gradient(Gradient::Checker(_)) => 4,
+            Fill::Gradient(Gradient::Stripes(_)) => 5,
         };
         let mut pick = cur;
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             label(ui, "Kind");
-            egui::ComboBox::from_id_salt("shape_fill").selected_text(["flat", "linear", "radial"][cur]).show_ui(ui, |ui| {
-                for (i, n) in ["flat", "linear", "radial"].iter().enumerate() {
+            egui::ComboBox::from_id_salt("shape_fill").selected_text(FILL_KINDS[cur]).show_ui(ui, |ui| {
+                for (i, n) in FILL_KINDS.iter().enumerate() {
                     ui.selectable_value(&mut pick, i, *n);
                 }
             });
@@ -273,9 +314,14 @@ pub fn shape_inspector(ui: &mut egui::Ui, s: &mut ShapeSpec, t: f32, eps: f32) -
         if pick != cur {
             let base = match f {
                 Fill::Color(c) => *c,
+                Fill::Keyed(k) => k.eval(t),
                 Fill::Gradient(g) => g.stops().first().map_or([214, 52, 40, 255], |s| s.1),
             };
-            *f = if pick == 0 { Fill::Color(base) } else { default_gradient(pick == 2, s.size, base) };
+            *f = match pick {
+                0 => Fill::Color(base),
+                1 | 2 => default_gradient(pick == 2, bsize, base),
+                k => pattern_fill(k, base),
+            };
             ch = true;
         }
         ch |= fill_ui(ui, f, "shf");
@@ -287,8 +333,7 @@ pub fn shape_inspector(ui: &mut egui::Ui, s: &mut ShapeSpec, t: f32, eps: f32) -
     }
     if let Some(c) = &mut s.stroke {
         ch |= color_row(ui, "Color", c);
-        ch |= num(ui, "Width", &mut s.stroke_width, 0.2);
-        s.stroke_width = s.stroke_width.clamp(0.0, 500.0);
+        ch |= crate::panels::row_f32(ui, "Width", &mut s.stroke_width, t, eps, 0.2, 0.0..=500.0);
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             label(ui, "Caps · joins");

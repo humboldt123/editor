@@ -787,6 +787,9 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Shape(_) => (ph::BEZIER_CURVE, "Shape"),
         LayerKind::Captions(_) => (ph::SUBTITLES, "Captions"),
         LayerKind::Comp(_) => (ph::FILM_REEL, "Scene"),
+        LayerKind::Adjustment(_) => (ph::SLIDERS_HORIZONTAL, "Adjustment"),
+        LayerKind::Group(_) => (ph::FOLDER_SIMPLE, "Group"),
+        LayerKind::Shader(_) => (ph::CODE, "Shader"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -899,7 +902,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
                 ch = true;
             }
             if ui.button(format!("{}  Shake here", ph::PLUS)).on_hover_text("A decaying jolt at the playhead (impacts)").clicked() {
-                l.shake.push(scene::Shake { t, amp: 14.0, dur: 0.3 });
+                l.shake.push(scene::Shake::kick(t, 14.0, 0.3));
                 ch = true;
             }
         });
@@ -1048,6 +1051,28 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             ch |= edge_row(ui, &mut s.edge);
             if ui.button(format!("{}  Open this scene", ph::ARROW_SQUARE_OUT)).on_hover_text("Edit the nested scene (or double-click the clip)").clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("open_comp"), true));
+            }
+        }
+        LayerKind::Adjustment(_) => {
+            ui.label(RichText::new("Runs its effects over everything below it.").weak());
+        }
+        LayerKind::Group(g) => {
+            ch |= crate::shape_ui::v2(ui, "Size", &mut g.size);
+            ch |= switch(ui, &mut g.unit, "Draw children as one picture");
+        }
+        LayerKind::Shader(s) => {
+            ch |= crate::shape_ui::v2(ui, "Size", &mut s.size);
+            ui.label(RichText::new("WGSL: fn shade(uv, px) -> vec4<f32>").weak());
+            ch |= ui.add(egui::TextEdit::multiline(&mut s.code).code_editor().desired_rows(8).desired_width(f32::INFINITY)).changed();
+            let src = cutout_core::shader::source(&s.code, |p| root.join(p));
+            match src.map_err(|e| format!("{e:#}")).and_then(|c| cutout_core::shader::check(&c)) {
+                Ok(()) => {}
+                Err(e) => {
+                    ui.label(RichText::new(e).color(egui::Color32::from_rgb(220, 90, 80)).monospace().size(11.0));
+                }
+            }
+            for (i, p) in s.params.iter_mut().enumerate() {
+                ch |= row_f32(ui, &format!("param({i})"), p, t, eps, 0.01, -1e6..=1e6);
             }
         }
     }

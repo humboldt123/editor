@@ -107,7 +107,7 @@ pub fn apply(scene: &mut Scene, i: usize, id: &str, t: f32) -> Result<(), String
         }
         "shake" => {
             l.shake.retain(|s| (s.t - t).abs() > 1e-3);
-            l.shake.push(Shake { t: (t * 1000.0).round() / 1000.0, amp: 14.0, dur: 0.3 });
+            l.shake.push(Shake::kick((t * 1000.0).round() / 1000.0, 14.0, 0.3));
             l.shake.sort_by(|a, b| a.t.total_cmp(&b.t));
         }
         "wobble" => {

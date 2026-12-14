@@ -7,6 +7,8 @@
 //!   cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
 //!   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
 //!   cutout library <scene.json>
+//!   cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [-o sheet.png]
+//!   cutout new component <name>
 
 use anyhow::{anyhow, bail, Context, Result};
 use cutout_core::{plan, scene, Assets, LayerKind, Scene};
@@ -26,6 +28,12 @@ const USAGE: &str = "usage:
   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
                                              apply an effect preset (flash_red, pop_in, flip_in…)
   cutout library <scene.json>                list the shelves and parts the editor's Insert panel shows
+  cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [--width px] [-o sheet.png]
+                                             a contact sheet: frames in a grid, each stamped with its time
+                                             (small; for looking at motion in one image). Params: numbers,
+                                             JSON (colors [r,g,b,a] or keys) or text
+  cutout new component <name> [--dir d]      start a component file (default: the project's
+                                             scripts/cutout/components/, else ./components/)
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
   --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
@@ -53,13 +61,16 @@ impl Args {
         let mut it = std::env::args().skip(1).peekable();
         while let Some(a) = it.next() {
             if let Some(name) = a.strip_prefix("--") {
-                let takes_val = matches!(name, "scale" | "from" | "to" | "fps" | "at" | "out");
+                let takes_val = matches!(name, "scale" | "from" | "to" | "fps" | "at" | "out" | "params" | "times" | "frames" | "width" | "dir");
                 flags.push((name.to_string(), if takes_val { it.next() } else { None }));
             } else {
                 pos.push(a);
             }
         }
         Args { pos, flags }
+    }
+    fn all(&self, f: &str) -> Vec<String> {
+        self.flags.iter().filter(|(n, _)| n == f).filter_map(|(_, v)| v.clone()).collect()
     }
     fn has(&self, f: &str) -> bool {
         self.flags.iter().any(|(n, _)| n == f)
@@ -91,6 +102,8 @@ fn run() -> Result<()> {
         Some("insert-part") if a.pos.len() >= 3 => insert_part(&a),
         Some("effect") if a.pos.len() >= 4 => effect(&a),
         Some("library") if a.pos.len() == 2 => library(&a),
+        Some("preview") if a.pos.len() >= 2 => preview(&a),
+        Some("new") if a.pos.len() == 3 && a.pos[1] == "component" => new_component(&a),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -303,6 +316,26 @@ fn check(a: &Args) -> Result<()> {
     let (scene, mut assets) = open(&a.pos[1])?;
     let mut problems = assets.missing(&scene);
     let mut warnings = vec![];
+    // effects, masks, mattes, expressions, parents, repeaters
+    let (fe, fw) = cutout_core::fx::check_scene(&scene);
+    problems.extend(fe);
+    warnings.extend(fw);
+    problems.extend(cutout_core::fx::check_shaders(&assets.root, &scene));
+    // component instances: params must exist and fit their types
+    for l in &scene.layers {
+        if let LayerKind::Comp(c) = &l.kind {
+            let p = assets.resolve(&c.path);
+            let raw: Option<serde_json::Value> = std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok());
+            match raw {
+                Some(raw) if cutout_core::component::is_component(&raw) => {
+                    let decl: Vec<cutout_core::parts::Param> = serde_json::from_value(raw["params"].clone()).unwrap_or_default();
+                    problems.extend(cutout_core::component::check_instance(&l.id, &decl, &c.params));
+                }
+                Some(_) if !c.params.is_empty() => problems.push(format!("{}: {} has no params to set", l.id, c.path)),
+                _ => {}
+            }
+        }
+    }
     let mut ids = std::collections::HashSet::new();
     for l in &scene.layers {
         if !ids.insert(&l.id) {
@@ -563,5 +596,130 @@ fn library(a: &Args) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `cutout preview`: frames in a grid with their times, for seeing motion at a glance.
+fn preview(a: &Args) -> Result<()> {
+    let path = PathBuf::from(&a.pos[1]);
+    let out = a.pos.iter().position(|p| p == "-o").and_then(|i| a.pos.get(i + 1)).cloned().or_else(|| a.all("out").pop()).unwrap_or_else(|| "preview.png".into());
+    let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))?;
+    let mut inst = serde_json::Map::new();
+    for kv in a.all("params").iter().flat_map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>()) {
+        let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("--params wants key=value, got {kv}"))?;
+        let val = serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!(v));
+        inst.insert(k.to_string(), val);
+    }
+    let raw = std::sync::Arc::new(raw);
+    let comp = cutout_core::component::is_component(&raw);
+    if !comp && !inst.is_empty() {
+        bail!("{} has no params", path.display());
+    }
+    let scene_at = |t: f32| -> Result<Scene> {
+        if comp {
+            cutout_core::component::instantiate(&raw, &inst, t)
+        } else {
+            Ok(serde_json::from_value((*raw).clone())?)
+        }
+    };
+    let first = scene_at(0.0)?;
+    if comp {
+        for p in cutout_core::component::check_instance("--params", &first.params, &inst) {
+            eprintln!("warning: {p}");
+        }
+    }
+    let times: Vec<f32> = match a.all("times").pop() {
+        Some(ts) => ts.split(',').map(|x| x.trim().parse::<f32>().with_context(|| format!("--times {x}"))).collect::<Result<_>>()?,
+        None => {
+            let n = a.num("frames")?.unwrap_or(8.0).max(1.0) as usize;
+            (0..n).map(|i| i as f32 * first.duration / n as f32).collect()
+        }
+    };
+    let cell_w = a.num("width")?.unwrap_or(240.0).max(32.0);
+    let res = cell_w / first.width as f32;
+    let (cw, ch) = ((first.width as f32 * res).round() as u32, (first.height as f32 * res).round() as u32);
+    let n = times.len();
+    let cols = ((n as f32 * ch as f32 / cw as f32).sqrt().ceil() as usize).clamp(1, n);
+    let rows = n.div_ceil(cols);
+    let (gap, label) = (6u32, 14u32);
+    let (sw, sh) = (cols as u32 * (cw + gap) + gap, rows as u32 * (ch + label + gap) + gap);
+    let mut sheet = image::RgbaImage::from_pixel(sw, sh, image::Rgba([34, 32, 38, 255]));
+    let root = scene::find_root(&path);
+    let mut assets = Assets::new(root);
+    for (i, &t) in times.iter().enumerate() {
+        let s = scene_at(t)?;
+        let (img, errs) = cutout_core::render_still(&s, &mut assets, t, res);
+        for e in errs.iter().take(3) {
+            eprintln!("warning: t={t}: {e}");
+        }
+        let (x0, y0) = (gap + (i % cols) as u32 * (cw + gap), gap + (i / cols) as u32 * (ch + label + gap));
+        // transparent parts over a checkerboard
+        for (x, y, p) in img.enumerate_pixels() {
+            if x >= cw || y >= ch {
+                continue;
+            }
+            let c = if ((x / 8) + (y / 8)) % 2 == 0 { 92.0 } else { 70.0 };
+            let al = p[3] as f32 / 255.0;
+            let q = [0, 1, 2].map(|k| (p[k] as f32 * al + c * (1.0 - al)).round() as u8);
+            sheet.put_pixel(x0 + x, y0 + y, image::Rgba([q[0], q[1], q[2], 255]));
+        }
+        stamp(&mut sheet, x0 + 2, y0 + ch + 3, &format!("{}  t={t:.2}s", i + 1));
+    }
+    sheet.save(&out).with_context(|| format!("writing {out}"))?;
+    eprintln!("wrote {out} ({sw}x{sh}, {n} frames of {}x{} at t = {})", first.width, first.height, times.iter().map(|t| format!("{t:.2}")).collect::<Vec<_>>().join(", "));
+    Ok(())
+}
+
+/// Tiny 3x5 pixel digits and letters (no font files needed), drawn 2x.
+fn stamp(img: &mut image::RgbaImage, x: u32, y: u32, s: &str) {
+    const G: &[(char, [u8; 5])] = &[
+        ('0', [7, 5, 5, 5, 7]), ('1', [2, 6, 2, 2, 7]), ('2', [7, 1, 7, 4, 7]), ('3', [7, 1, 3, 1, 7]), ('4', [5, 5, 7, 1, 1]),
+        ('5', [7, 4, 7, 1, 7]), ('6', [7, 4, 7, 5, 7]), ('7', [7, 1, 1, 2, 2]), ('8', [7, 5, 7, 5, 7]), ('9', [7, 5, 7, 1, 7]),
+        ('.', [0, 0, 0, 0, 2]), ('t', [2, 7, 2, 2, 3]), ('=', [0, 7, 0, 7, 0]), ('s', [0, 3, 6, 3, 6]), ('-', [0, 0, 7, 0, 0]),
+    ];
+    let mut cx = x;
+    for c in s.chars() {
+        if let Some((_, rows)) = G.iter().find(|g| g.0 == c) {
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..3 {
+                    if bits & (4 >> rx) != 0 {
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let (px, py) = (cx + rx * 2 + dx, y + ry as u32 * 2 + dy);
+                            if px < img.width() && py < img.height() {
+                                img.put_pixel(px, py, image::Rgba([235, 230, 220, 255]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += 8;
+    }
+}
+
+/// `cutout new component <name>`.
+fn new_component(a: &Args) -> Result<()> {
+    let name = &a.pos[2];
+    let dir = match a.all("dir").pop() {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let cwd = std::env::current_dir()?;
+            let root = scene::find_root(&cwd.join("x.json"));
+            if root.join("scripts/cutout").is_dir() {
+                root.join(cutout_core::library::COMPONENTS_DIR)
+            } else {
+                cwd.join("components")
+            }
+        }
+    };
+    std::fs::create_dir_all(&dir)?;
+    let slug: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    let path = dir.join(format!("{slug}.json"));
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    std::fs::write(&path, cutout_core::component::scaffold(name))?;
+    println!("{}", path.display());
+    eprintln!("next: cutout preview {} --frames 8 -o /tmp/{slug}.png", path.display());
     Ok(())
 }
