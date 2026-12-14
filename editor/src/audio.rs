@@ -1,12 +1,16 @@
 //! Audio: decode the scene's track or voice take with ffmpeg (background
 //! thread), play it through cpal in sync with the playhead, draw its waveform
 //! and detected beats, and show caption words from words.json on the timeline.
+//! Scenes with the mixer's fields (sounds, music, vo, …) play the full mix
+//! instead, rendered by cutout_core::mix on a background thread whenever the
+//! audio fields change (debounced), and swapped in without stopping playback.
 
 use crate::App;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui::{self, pos2, vec2, Color32, Rect, Stroke};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const AUDIO_H: f32 = 46.0;
 pub const WORDS_H: f32 = 24.0;
@@ -19,21 +23,37 @@ pub struct Decoded {
     samples: Arc<Vec<f32>>,
     peaks: Vec<(f32, f32)>,
     pub beats: Vec<f32>,
+    summary: String,
 }
 
 struct Shared {
     playing: AtomicBool,
     /// Position in source frames, as f64 bits.
     pos: AtomicU64,
+    /// What the output stream plays; replaced when a new mix arrives.
+    samples: Mutex<Arc<Vec<f32>>>,
+}
+
+type Slot = Arc<Mutex<Option<Result<Decoded, String>>>>;
+
+/// The mixer side of `Audio`: what was mixed last and when the fields changed.
+struct MixState {
+    cache: Arc<cutout_core::mix::Cache>,
+    /// The audio fields of the scene the playing mix (or the one in flight) came from.
+    key: String,
+    /// Fields changed at this time and haven't been mixed yet.
+    dirty: Option<Instant>,
+    summary: String,
 }
 
 pub struct Audio {
     pub path: String,
-    pending: Option<Arc<Mutex<Option<Result<Decoded, String>>>>>,
+    pending: Option<Slot>,
     data: Option<Decoded>,
     shared: Arc<Shared>,
     stream: Option<cpal::Stream>,
     pub error: Option<String>,
+    mix: Option<MixState>,
 }
 
 fn decode(path: &std::path::Path) -> Result<Decoded, String> {
@@ -47,6 +67,11 @@ fn decode(path: &std::path::Path) -> Result<Decoded, String> {
         return Err(format!("ffmpeg could not decode {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
     let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    Ok(analyze(samples))
+}
+
+/// Waveform peaks and beats for interleaved stereo at RATE.
+fn analyze(samples: Vec<f32>) -> Decoded {
     let frames = samples.len() / 2;
     let per = (RATE as f32 / BINS) as usize;
     let mut peaks = Vec::with_capacity(frames / per + 1);
@@ -60,7 +85,7 @@ fn decode(path: &std::path::Path) -> Result<Decoded, String> {
         peaks.push((lo, hi));
     }
     let beats = onsets(&samples);
-    Ok(Decoded { samples: Arc::new(samples), peaks, beats })
+    Decoded { samples: Arc::new(samples), peaks, beats, summary: String::new() }
 }
 
 /// Simple onset detector: rise in high-passed energy over its recent average,
@@ -112,7 +137,61 @@ impl Audio {
             let r = decode(&abs);
             *s2.lock().unwrap() = Some(r);
         });
-        Audio { path, pending: Some(slot), data: None, shared: Arc::new(Shared { playing: AtomicBool::new(false), pos: AtomicU64::new(0) }), stream: None, error: None }
+        Audio { path, pending: Some(slot), data: None, shared: new_shared(), stream: None, error: None, mix: None }
+    }
+
+    /// Mix mode: plays the scene's soundtrack, remixed as its audio fields change.
+    pub fn mixer() -> Audio {
+        let mix = MixState { cache: Arc::new(cutout_core::mix::Cache::new()), key: String::new(), dirty: None, summary: String::new() };
+        Audio { path: "mix".into(), pending: None, data: None, shared: new_shared(), stream: None, error: None, mix: Some(mix) }
+    }
+    pub fn is_mix(&self) -> bool {
+        self.mix.is_some()
+    }
+    /// A mix is waiting for its debounce or being rendered.
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.mix.as_ref().is_some_and(|m| m.dirty.is_some())
+    }
+    /// One line about the last mix (levels, warnings).
+    pub fn summary(&self) -> &str {
+        self.mix.as_ref().map_or("", |m| m.summary.as_str())
+    }
+
+    /// Mix mode: note the scene's current audio fields; start a remix once
+    /// they've been still for a moment and no mix is running.
+    fn want_mix(&mut self, scene: &cutout_core::Scene, root: &std::path::Path) {
+        let Some(m) = &mut self.mix else { return };
+        let key = mix_key(scene);
+        if key != m.key {
+            m.key = key;
+            m.dirty = Some(Instant::now());
+        }
+        let Some(since) = m.dirty else { return };
+        // the first mix goes at once; edits wait until dragging pauses
+        let wait = if self.data.is_none() { Duration::ZERO } else { Duration::from_millis(250) };
+        if self.pending.is_some() || since.elapsed() < wait {
+            return;
+        }
+        m.dirty = None;
+        let slot: Slot = Arc::new(Mutex::new(None));
+        let (s2, scene, root, cache) = (slot.clone(), scene.clone(), root.to_path_buf(), m.cache.clone());
+        std::thread::spawn(move || {
+            let r = cutout_core::mix::mix(&scene, &root, &cache).map_err(|e| format!("{e:#}")).map(|mx| {
+                let st = &mx.stats;
+                let mut line = format!("mix: peak {:.1} dBFS", st.peak_db);
+                if scene.music.is_some() {
+                    line += &format!(", music {:.1} dB under speech, outro {:.1} dBFS", st.snr_db, st.outro_music_db);
+                }
+                if let Some(w) = mx.warnings.first() {
+                    line += &format!(" ({} warning{}: {w})", mx.warnings.len(), if mx.warnings.len() == 1 { "" } else { "s" });
+                }
+                let mut d = analyze(mx.samples);
+                d.summary = line;
+                d
+            });
+            *s2.lock().unwrap() = Some(r);
+        });
+        self.pending = Some(slot);
     }
 
     /// Pick up the decoded audio when the thread is done. True when it just arrived.
@@ -121,10 +200,17 @@ impl Audio {
         let Some(r) = slot.lock().unwrap().take() else { return false };
         self.pending = None;
         match r {
-            Ok(d) => {
+            Ok(mut d) => {
+                if let Some(m) = &mut self.mix {
+                    m.summary = std::mem::take(&mut d.summary);
+                }
+                *self.shared.samples.lock().unwrap() = d.samples.clone();
                 self.data = Some(d);
-                if let Err(e) = self.open_stream() {
-                    self.error = Some(e);
+                self.error = None;
+                if self.stream.is_none() {
+                    if let Err(e) = self.open_stream() {
+                        self.error = Some(e);
+                    }
                 }
                 true
             }
@@ -146,7 +232,6 @@ impl Audio {
     }
 
     fn open_stream(&mut self) -> Result<(), String> {
-        let data = self.data.as_ref().unwrap().samples.clone();
         let host = cpal::default_host();
         let dev = host.default_output_device().ok_or("no audio output device")?;
         let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
@@ -157,7 +242,6 @@ impl Audio {
         let ch = config.channels as usize;
         let step = RATE as f64 / config.sample_rate.0 as f64;
         let sh = self.shared.clone();
-        let frames = data.len() / 2;
         let stream = dev
             .build_output_stream(
                 &config,
@@ -166,6 +250,8 @@ impl Audio {
                         out.iter_mut().for_each(|s| *s = 0.0);
                         return;
                     }
+                    let data = sh.samples.lock().unwrap().clone();
+                    let frames = data.len() / 2;
                     let mut pos = f64::from_bits(sh.pos.load(Ordering::Relaxed));
                     for f in out.chunks_mut(ch) {
                         let i = pos.floor();
@@ -205,23 +291,60 @@ impl Audio {
     }
 }
 
+fn new_shared() -> Arc<Shared> {
+    Arc::new(Shared { playing: AtomicBool::new(false), pos: AtomicU64::new(0), samples: Mutex::new(Arc::new(vec![])) })
+}
+
+/// Everything the mix depends on, as a string to compare between frames.
+fn mix_key(s: &cutout_core::Scene) -> String {
+    let clips: Vec<_> = s
+        .layers
+        .iter()
+        .filter(|l| l.audio.is_some())
+        .map(|l| {
+            let src = match &l.kind {
+                cutout_core::LayerKind::Baked(b) => (b.path.as_str(), b.start),
+                _ => ("", 0.0),
+            };
+            (src, l.t_in, l.t_out, l.hidden, &l.audio)
+        })
+        .collect();
+    serde_json::to_string(&(s.duration, &s.audio, &s.sounds, &s.music, &s.vo, &s.master, &s.bed, clips)).unwrap_or_default()
+}
+
+/// Scene time 0 in the playing buffer: the audio ref's offset, or 0 for the mix.
+pub fn offset(app: &App) -> f32 {
+    if app.audio.as_ref().is_some_and(|a| a.is_mix()) {
+        0.0
+    } else {
+        app.scene.audio.as_ref().map_or(0.0, |a| a.offset)
+    }
+}
+
 /// Keep `app.audio` and `app.words` in step with the scene's audio/words refs.
 pub fn sync(app: &mut App) {
-    let want = app.scene.audio.as_ref().map(|a| a.path.clone());
-    if want.as_deref() != app.audio.as_ref().map(|a| a.path.as_str()) {
+    let use_mix = cutout_core::mix::uses_mix(&app.scene);
+    let want = if use_mix { Some("mix".to_string()) } else { app.scene.audio.as_ref().map(|a| a.path.clone()) };
+    if use_mix != app.audio.as_ref().is_some_and(|a| a.is_mix()) || want.as_deref() != app.audio.as_ref().map(|a| a.path.as_str()) {
         if let Some(a) = &app.audio {
             a.stop();
         }
         app.audio = want.map(|p| {
-            let abs = app.assets.resolve(&p);
-            Audio::load(p, abs)
+            if use_mix {
+                Audio::mixer()
+            } else {
+                let abs = app.assets.resolve(&p);
+                Audio::load(p, abs)
+            }
         });
     }
     if let Some(a) = &mut app.audio {
+        a.want_mix(&app.scene, &app.assets.root);
         if a.poll() {
             app.beats = a.beats().to_vec();
             app.status = match &a.error {
                 Some(e) => format!("audio: {e}"),
+                None if a.is_mix() => a.summary().to_string(),
                 None => format!("audio loaded: {} ({} beats found)", a.path, app.beats.len()),
             };
         }
@@ -269,11 +392,11 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
     if let Some(a) = &app.audio {
         let r = Rect::from_min_max(pos2(area.min.x, y), pos2(area.max.x, y + AUDIO_H));
         p.rect_filled(r, 0.0, Color32::from_rgb(26, 30, 32));
-        let name = a.path.rsplit('/').next().unwrap_or(&a.path);
-        let label = if a.loading() { format!("♪  {name} (loading…)") } else if a.error.is_some() { format!("♪  {name} (error)") } else { format!("♪  {name}") };
+        let name = if a.is_mix() { "Mix" } else { a.path.rsplit('/').next().unwrap_or(&a.path) };
+        let label = if a.is_mix() && a.busy() { format!("♪  {name} (mixing…)") } else if a.loading() { format!("♪  {name} (loading…)") } else if a.error.is_some() { format!("♪  {name} (error)") } else { format!("♪  {name}") };
         p.text(pos2(area.min.x + 10.0, r.center().y), egui::Align2::LEFT_CENTER, label, small.clone(), Color32::from_gray(170));
         if let Some(d) = &a.data {
-            let off = app.scene.audio.as_ref().map_or(0.0, |a| a.offset);
+            let off = offset(app);
             let cy = r.center().y;
             let hh = AUDIO_H * 0.46;
             let col = Color32::from_rgb(90, 170, 180);
@@ -299,8 +422,31 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
                 }
             }
         }
+        // sound effects: a tick and a little flag per event (drag to retime)
+        for (i, s) in app.scene.sounds.iter().enumerate() {
+            let x = x_of(s.t);
+            if x < left - 2.0 || x > r.max.x {
+                continue;
+            }
+            let sel = app.tl.sound == Some(i);
+            let col = if sel { crate::ACCENT } else { Color32::from_rgb(236, 170, 90) };
+            clip.line_segment([pos2(x, r.min.y + 3.0), pos2(x, r.max.y - 3.0)], Stroke::new(if sel { 2.0f32 } else { 1.0 }, col));
+            let flag = [pos2(x, r.min.y + 3.0), pos2(x + 6.0, r.min.y + 6.0), pos2(x, r.min.y + 9.0)];
+            clip.add(egui::Shape::convex_polygon(flag.to_vec(), col, Stroke::NONE));
+            if tl.pps > 60.0 {
+                let name = s.path.rsplit('/').next().unwrap_or(&s.path);
+                let name = name.rsplit_once('.').map_or(name, |n| n.0);
+                clip.text(pos2(x + 3.0, r.max.y - 4.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::proportional(9.5), col.gamma_multiply(0.8));
+            }
+        }
         p.line_segment([pos2(area.min.x, r.max.y), pos2(area.max.x, r.max.y)], Stroke::new(1.0f32, Color32::from_rgb(20, 20, 22)));
     }
+}
+
+/// The sound effect marker under x on the audio row, if any.
+pub fn sound_at(app: &App, left: f32, x: f32) -> Option<usize> {
+    let x_of = |t: f32| left + (t - app.tl.scroll_t) * app.tl.pps;
+    app.scene.sounds.iter().enumerate().map(|(i, s)| (i, (x_of(s.t) - x).abs())).filter(|(_, d)| *d <= 4.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i)
 }
 
 /// The transcript as a ribbon: words grouped into phrases at the pauses.
