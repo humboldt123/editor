@@ -1,5 +1,5 @@
 // Layer and finish passes for the wgpu backend. The maths mirrors cpu.rs:
-// pixel centre -> inverse affine -> texture px -> trilinear at an explicit LOD,
+// pixel centre -> inverse map (affine, or a homography for 3D-turned layers) -> texture px -> trilinear at an explicit LOD,
 // premultiplied "over" blending, then vignette + grain + quantise.
 
 struct Draw {
@@ -12,6 +12,9 @@ struct Draw {
     off: vec4<f32>,  // offset x y (out px), out w, out h
     gr0: vec4<f32>,  // brightness, contrast, saturation, tint amount
     gr1: vec4<f32>,  // tint rgb, 1 when graded
+    m2: vec4<f32>,   // tex px -> out px, third (w) row: 0 0 1 when affine
+    i2: vec4<f32>,   // out px -> tex px, third (w) row
+    px: vec4<f32>,   // 1 when projective (per-pixel LOD), edge shade
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -22,20 +25,36 @@ struct Draw {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     var corners = array<vec2<f32>, 4>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
-    let c = corners[vi] * d.tex.xy;
-    let p = vec2(dot(d.m0.xyz, vec3(c, 1.0)), dot(d.m1.xyz, vec3(c, 1.0))) + d.off.xy;
+    let c = vec3(corners[vi] * d.tex.xy, 1.0);
+    let p = vec2(dot(d.m0.xyz, c), dot(d.m1.xyz, c)) / dot(d.m2.xyz, c) + d.off.xy;
     return vec4(p.x / d.off.z * 2.0 - 1.0, 1.0 - p.y / d.off.w * 2.0, 0.0, 1.0);
 }
 
 fn tex_uv(pos: vec2<f32>) -> vec2<f32> {
-    let q = pos - d.off.xy;
-    let p = vec2(dot(d.i0.xyz, vec3(q, 1.0)), dot(d.i1.xyz, vec3(q, 1.0)));
+    let q = vec3(pos - d.off.xy, 1.0);
+    let p = vec2(dot(d.i0.xyz, q), dot(d.i1.xyz, q)) / dot(d.i2.xyz, q);
     return p / d.tex.xy;
+}
+
+// Mip level: fixed per draw for affine maps; per pixel for homographies
+// (same sums as plan::Homog::lod_at), since texel size varies across the quad.
+fn tex_lod(pos: vec2<f32>) -> f32 {
+    if (d.px.x == 0.0) {
+        return d.tex.z;
+    }
+    let q = vec3(pos - d.off.xy, 1.0);
+    let iw = 1.0 / dot(d.i2.xyz, q);
+    let u = dot(d.i0.xyz, q) * iw;
+    let v = dot(d.i1.xyz, q) * iw;
+    let dx = vec2(d.i0.x - u * d.i2.x, d.i1.x - v * d.i2.x) * iw;
+    let dy = vec2(d.i0.y - u * d.i2.y, d.i1.y - v * d.i2.y) * iw;
+    let l = max(dot(dx, dx), dot(dy, dy));
+    return max(0.5 * log2(max(l, 1e-12)), 0.0);
 }
 
 @fragment
 fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    var s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), d.tex.z);
+    var s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), tex_lod(pos.xy));
     if (d.gr1.w > 0.0 && s.a > 0.0) {
         // same maths as scene::grade_rgb, on straight alpha
         var c = (s.rgb / s.a * d.gr0.x - 0.5) * d.gr0.y + 0.5;
@@ -44,12 +63,15 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         c = clamp(mix(c, d.gr1.rgb, d.gr0.w), vec3(0.0), vec3(1.0));
         s = vec4(c * s.a, s.a);
     }
+    if (d.px.y > 0.0) {
+        s = vec4(s.rgb * (1.0 - d.px.y), s.a);
+    }
     return s * d.tex.w;
 }
 
 @fragment
 fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let a = textureSampleLevel(t_shadow, samp, tex_uv(pos.xy), d.tex.z).r * d.sh.w * d.tex.w;
+    let a = textureSampleLevel(t_shadow, samp, tex_uv(pos.xy), tex_lod(pos.xy)).r * d.sh.w * d.tex.w;
     return vec4(d.sh.rgb * a, a);
 }
 

@@ -142,6 +142,14 @@ fn props_on(app: &App, track: u32) -> Vec<PropId> {
     if clips_on(app, track).iter().any(|&i| keys::props_of(&app.scene.layers[i]).contains(&PropId::Value)) {
         v.push(PropId::Value);
     }
+    // 3D turn and highlight rows only for tracks that use them
+    let clips = clips_on(app, track);
+    let tr_of = |i: usize| &app.scene.layers[i].transform;
+    if clips.iter().any(|&i| tr_of(i).yaw.keys.iter().chain(&tr_of(i).pitch.keys).any(|k| k.v != 0.0)) {
+        v.extend([PropId::Yaw, PropId::Pitch]);
+    }
+    let marks = clips.iter().map(|&i| if let LayerKind::Image(im) = &app.scene.layers[i].kind { im.marks.len() } else { 0 }).max().unwrap_or(0);
+    v.extend((0..marks).map(PropId::Mark));
     v
 }
 fn group_tracks(app: &App, name: &str) -> Vec<u32> {
@@ -793,7 +801,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         }
                     }
                     let mut touched: Vec<(usize, PropId)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
-                    touched.sort_by_key(|x| (x.0, x.1 as u8));
+                    touched.sort_by_key(|x| (x.0, x.1));
                     touched.dedup();
                     for (layer, prop) in touched {
                         if let Some(tr) = keys::track_mut(&mut app.scene, layer, prop) {
@@ -1684,6 +1692,15 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
         PropId::Opacity => add(&mut tr.opacity, t, eps),
         PropId::Anchor => add(&mut tr.anchor, t, eps),
         PropId::Z => add(&mut tr.z, t, eps),
+        PropId::Yaw => add(&mut tr.yaw, t, eps),
+        PropId::Pitch => add(&mut tr.pitch, t, eps),
+        PropId::Mark(n) => {
+            if let LayerKind::Image(im) = &mut l.kind {
+                if let Some(m) = im.marks.get_mut(n) {
+                    add(&mut m.progress, t, eps)
+                }
+            }
+        }
         PropId::Value => {
             if let LayerKind::Text(tx) = &mut l.kind {
                 if let Some(v) = &mut tx.value {

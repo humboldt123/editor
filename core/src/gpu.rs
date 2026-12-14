@@ -20,7 +20,10 @@ struct DrawU {
     off: [f32; 4],
     gr0: [f32; 4], // brightness, contrast, saturation, tint
     gr1: [f32; 4], // tint rgb, 1 when graded
-    _pad: [[f32; 4]; 7], // to 256 bytes (dynamic offset alignment)
+    m2: [f32; 4],  // third (w) rows of the tex->out and out->tex maps
+    i2: [f32; 4],
+    px: [f32; 4],  // 1 when projective, edge shade
+    _pad: [[f32; 4]; 4], // to 256 bytes (dynamic offset alignment)
 }
 
 #[repr(C)]
@@ -334,19 +337,24 @@ impl Gpu {
         let mut slots: Vec<DrawU> = vec![];
         let (ow, oh) = (plan.width as f32, plan.height as f32);
         for it in &plan.items {
-            let m = it.m;
-            let i = it.inv;
+            let (m, i) = match &it.h {
+                Some((h, hi)) => (h.0, hi.0),
+                None => (crate::plan::Homog::from_affine(&it.m).0, crate::plan::Homog::from_affine(&it.inv).0),
+            };
             let base = DrawU {
-                m0: [m.a, m.b, m.c, 0.0],
-                m1: [m.d, m.e, m.f, 0.0],
-                i0: [i.a, i.b, i.c, 0.0],
-                i1: [i.d, i.e, i.f, 0.0],
+                m0: [m[0], m[1], m[2], 0.0],
+                m1: [m[3], m[4], m[5], 0.0],
+                i0: [i[0], i[1], i[2], 0.0],
+                i1: [i[3], i[4], i[5], 0.0],
+                m2: [m[6], m[7], m[8], 0.0],
+                i2: [i[6], i[7], i[8], 0.0],
+                px: [if it.h.is_some() { 1.0 } else { 0.0 }, it.shade, 0.0, 0.0],
                 tex: [it.tex.w as f32, it.tex.h as f32, it.lod, it.opacity],
                 sh: [0.0; 4],
                 off: [0.0, 0.0, ow, oh],
                 gr0: it.grade.map_or([1.0, 1.0, 1.0, 0.0], |g| [g[0], g[1], g[2], g[3]]),
                 gr1: it.grade.map_or([0.0; 4], |g| [g[4], g[5], g[6], 1.0]),
-                _pad: [[0.0; 4]; 7],
+                _pad: [[0.0; 4]; 4],
             };
             if let Some(s) = &it.shadow {
                 slots.push(DrawU { sh: [s.color[0], s.color[1], s.color[2], s.alpha], off: [s.offset[0], s.offset[1], ow, oh], ..base });

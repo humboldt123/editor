@@ -14,6 +14,8 @@ pub struct StageState {
     drag: Option<Drag>,
     guides: Vec<Guide>,
     pub hover: Option<usize>,
+    /// Mark tool (M): dragging on a selected image adds a highlight box.
+    pub mark_tool: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -22,6 +24,7 @@ enum Kind {
     Scale,
     Rotate,
     Pan,
+    Mark,
 }
 
 struct Drag {
@@ -92,8 +95,8 @@ fn layer_corners(app: &App, i: usize) -> Option<([Vec2; 4], Vec2, plan::Pose)> {
     let l = app.scene.layers.get(i)?;
     let size = layer_size(app, i)?;
     let p = plan::pose(l, app.t);
-    let m = plan::local_to_canvas(&p, size);
-    Some(([m.apply([0.0, 0.0]), m.apply([size[0], 0.0]), m.apply([size[0], size[1]]), m.apply([0.0, size[1]])], p.position, p))
+    // follows the projected quad when the layer is turned in 3D
+    Some((plan::layer_quad(&p, size, l.perspective), p.position, p))
 }
 
 /// The layer's own size, from the texture the last frame drew (or built now).
@@ -123,7 +126,7 @@ fn pick(app: &App, out: Vec2, skip_above: Option<usize>) -> Option<usize> {
         if app.scene.layers.get(it.layer).map_or(true, |l| l.locked) {
             continue;
         }
-        let q = it.inv.apply(out);
+        let Some(q) = it.out_to_tex(out) else { continue };
         let (x, y) = (q[0].floor() as i64, q[1].floor() as i64);
         if x < 0 || y < 0 || x >= it.tex.w as i64 || y >= it.tex.h as i64 {
             continue;
@@ -190,6 +193,8 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         let mut layer = app.selected.unwrap_or(0);
         if middle {
             kind = Some(Kind::Pan);
+        } else if app.stage.mark_tool && app.selected.map_or(false, |i| is_image(app, i)) {
+            kind = Some(Kind::Mark);
         } else if let (Some(i), Some((_, _, _, scr))) = (app.selected, handles) {
             let top_mid = pos2((scr[0].x + scr[1].x) / 2.0, (scr[0].y + scr[1].y) / 2.0);
             let up = rot_dir(&scr);
@@ -245,6 +250,10 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         let t = app.t;
         match d.kind {
             Kind::Pan => app.stage.pan = d.start_pan + (cur - d.start_screen),
+            Kind::Mark => {
+                let r = Rect::from_two_pos(d.start_screen, cur);
+                painter.rect_stroke(r, 0.0, Stroke::new(1.5f32, Color32::from_rgb(255, 226, 64)), egui::StrokeKind::Middle);
+            }
             Kind::Move => {
                 let c = view.to_canvas(cur);
                 let mut delta = [c[0] - d.start_canvas[0], c[1] - d.start_canvas[1]];
@@ -295,7 +304,18 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+        let mark = app.stage.drag.as_ref().filter(|d| d.kind == Kind::Mark).map(|d| (d.layer, d.start_screen));
+        if let (Some((layer, a)), Some(b)) = (mark, resp.interact_pointer_pos().or(hover)) {
+            add_mark_box(app, layer, to_out(a), to_out(b));
+        }
         app.stage.drag = None;
+    }
+    if !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::M) && i.modifiers.is_none()) {
+        app.stage.mark_tool ^= true;
+    }
+    if app.stage.mark_tool {
+        let txt = if app.selected.map_or(false, |i| is_image(app, i)) { "Mark tool (M): drag over a line to highlight it" } else { "Mark tool (M): select an image layer" };
+        painter.text(avail.left_top() + vec2(10.0, 10.0), egui::Align2::LEFT_TOP, txt, egui::FontId::proportional(12.0), Color32::from_rgb(255, 226, 64));
     }
 
     if resp.clicked() {
@@ -428,7 +448,9 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
-    if app.stage.drag.is_some() {
+    if app.stage.drag.as_ref().map_or(false, |d| d.kind == Kind::Mark) || app.stage.mark_tool && hover.is_some() && app.stage.drag.is_none() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    } else if app.stage.drag.is_some() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     }
     // zoom readout + fit button
@@ -440,6 +462,40 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         app.stage.zoom = 1.0;
         app.stage.pan = egui::Vec2::ZERO;
     }
+}
+
+fn is_image(app: &App, i: usize) -> bool {
+    matches!(app.scene.layers.get(i).map(|l| &l.kind), Some(cutout_core::LayerKind::Image(_)))
+}
+
+/// Output px -> the image layer's source px (crop and flip undone), through
+/// whatever the last frame drew (3D turn included).
+fn out_to_source(app: &App, i: usize, out: Vec2) -> Option<Vec2> {
+    let it = app.last_plan.as_ref()?.items.iter().find(|it| it.layer == i)?;
+    let q = it.out_to_tex(out)?;
+    let (mut x, y) = (q[0] - it.tex.origin[0], q[1] - it.tex.origin[1]);
+    let cutout_core::LayerKind::Image(s) = &app.scene.layers[i].kind else { return None };
+    if s.flip_x {
+        x = it.tex.size[0] - x;
+    }
+    let c = s.crop.map_or([0.0, 0.0], |c| [c[0], c[1]]);
+    Some([x + c[0], y + c[1]])
+}
+
+/// Add the dragged rectangle as a box of the layer's last highlight (making
+/// one if needed), lit at once so it shows.
+fn add_mark_box(app: &mut App, i: usize, a: Vec2, b: Vec2) {
+    let (Some(p), Some(q)) = (out_to_source(app, i, a), out_to_source(app, i, b)) else { return };
+    let bx = [p[0].min(q[0]), p[1].min(q[1]), (p[0] - q[0]).abs(), (p[1] - q[1]).abs()].map(|v| (v * 10.0).round() / 10.0);
+    if bx[2] < 2.0 || bx[3] < 2.0 {
+        return;
+    }
+    let cutout_core::LayerKind::Image(s) = &mut app.scene.layers[i].kind else { return };
+    if s.marks.is_empty() {
+        s.marks.push(cutout_core::marks::Mark::new(vec![]));
+    }
+    s.marks.last_mut().unwrap().boxes.push(bx);
+    app.edited();
 }
 
 fn round2(v: f32) -> f32 {
@@ -485,8 +541,7 @@ fn snap_move(app: &App, d: &Drag, delta: Vec2, thresh: f32) -> (Vec2, Vec<Guide>
     let Some(size) = layer_size(app, d.layer) else { return ([0.0, 0.0], vec![]) };
     let mut p = d.start_pose;
     p.position = [p.position[0] + delta[0], p.position[1] + delta[1]];
-    let m = plan::local_to_canvas(&p, size);
-    let pts = [m.apply([0.0, 0.0]), m.apply([size[0], 0.0]), m.apply([size[0], size[1]]), m.apply([0.0, size[1]])];
+    let pts = plan::layer_quad(&p, size, app.scene.layers[d.layer].perspective);
     let (x0, x1) = (pts.iter().map(|q| q[0]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[0]).fold(f32::MIN, f32::max));
     let (y0, y1) = (pts.iter().map(|q| q[1]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[1]).fold(f32::MIN, f32::max));
     let xs = [p.position[0], (x0 + x1) / 2.0, x0, x1];

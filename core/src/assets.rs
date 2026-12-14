@@ -273,6 +273,10 @@ impl Assets {
     pub fn key_for(&self, layer: &Layer, t: f32) -> Result<String> {
         let style = serde_json::to_string(&(&layer.sticker, Self::shadow_sigma(layer).map(|s| (s * 100.0).round() as i32)))?;
         Ok(match &layer.kind {
+            LayerKind::Image(s) if !s.marks.is_empty() => {
+                let unit = (crate::marks::unit(layer) * 100.0).round() as i32;
+                format!("img|{}|{style}|mk{unit}", serde_json::to_string(&crate::marks::spec_at(s, t))?)
+            }
             LayerKind::Image(s) => format!("img|{}|{style}", serde_json::to_string(s)?),
             LayerKind::Solid(s) => format!("solid|{}|{style}", serde_json::to_string(s)?),
             LayerKind::Text(s) => {
@@ -399,7 +403,7 @@ impl Assets {
 
     fn build(&self, layer: &Layer, t: f32) -> Result<Tex> {
         match &layer.kind {
-            LayerKind::Image(s) => self.build_image(layer, s),
+            LayerKind::Image(s) => self.build_image(layer, s, t),
             LayerKind::Solid(s) => Ok(Self::build_solid(layer, s)),
             LayerKind::Text(s) => self.build_text(layer, s, t),
             LayerKind::Baked(s) => {
@@ -412,7 +416,7 @@ impl Assets {
         }
     }
 
-    fn build_image(&self, layer: &Layer, s: &ImageSpec) -> Result<Tex> {
+    fn build_image(&self, layer: &Layer, s: &ImageSpec, t: f32) -> Result<Tex> {
         let src = self.source(&self.resolve(&s.path))?;
         let (sw, sh) = (src.width() as f32, src.height() as f32);
         let (mut img, mut origin, size) = match s.crop {
@@ -427,6 +431,11 @@ impl Assets {
             }
             None => ((*src).clone(), [0.0, 0.0], [sw, sh]),
         };
+        if !s.marks.is_empty() {
+            // marks are in source px; the texture starts at the crop's corner
+            let off = s.crop.map_or([0.0, 0.0], |c| [c[0] - origin[0], c[1] - origin[1]]);
+            crate::marks::apply(&mut img, &s.marks, t, off, crate::marks::unit(layer));
+        }
         if s.flip_x {
             image::imageops::flip_horizontal_in_place(&mut img);
             origin[0] = img.width() as f32 - origin[0] - size[0];

@@ -69,6 +69,68 @@ impl Affine {
     }
 }
 
+/// Projective map (row-major 3x3): [x' y' w'] = H [x y 1], then divide by w'.
+/// Used instead of the affine for layers turned in 3D (yaw/pitch).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Homog(pub [f32; 9]);
+
+impl Homog {
+    pub fn from_affine(a: &Affine) -> Homog {
+        Homog([a.a, a.b, a.c, a.d, a.e, a.f, 0.0, 0.0, 1.0])
+    }
+    /// self ∘ o (apply o first).
+    pub fn then_after(&self, o: &Homog) -> Homog {
+        let (a, b) = (&self.0, &o.0);
+        let mut r = [0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[i * 3 + j] = (0..3).map(|k| a[i * 3 + k] as f64 * b[k * 3 + j] as f64).sum::<f64>() as f32;
+            }
+        }
+        Homog(r)
+    }
+    pub fn apply3(&self, p: Vec2) -> [f32; 3] {
+        let m = &self.0;
+        [m[0] * p[0] + m[1] * p[1] + m[2], m[3] * p[0] + m[4] * p[1] + m[5], m[6] * p[0] + m[7] * p[1] + m[8]]
+    }
+    /// None when the point lands behind the eye (w' <= 0).
+    pub fn apply(&self, p: Vec2) -> Option<Vec2> {
+        let q = self.apply3(p);
+        (q[2] > 1e-9).then(|| [q[0] / q[2], q[1] / q[2]])
+    }
+    pub fn invert(&self) -> Option<Homog> {
+        let m: Vec<f64> = self.0.iter().map(|&v| v as f64).collect();
+        let c = [
+            m[4] * m[8] - m[5] * m[7],
+            m[2] * m[7] - m[1] * m[8],
+            m[1] * m[5] - m[2] * m[4],
+            m[5] * m[6] - m[3] * m[8],
+            m[0] * m[8] - m[2] * m[6],
+            m[2] * m[3] - m[0] * m[5],
+            m[3] * m[7] - m[4] * m[6],
+            m[1] * m[6] - m[0] * m[7],
+            m[0] * m[4] - m[1] * m[3],
+        ];
+        let det = m[0] * c[0] + m[1] * c[3] + m[2] * c[6];
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        Some(Homog(c.map(|v| (v / det) as f32)))
+    }
+    /// Mip level at output px p for this output->texture map: log2 of the
+    /// longer texture-space step per output px (the same sum the shader does).
+    pub fn lod_at(&self, p: Vec2) -> f32 {
+        let m = &self.0;
+        let q = self.apply3(p);
+        let iw = 1.0 / q[2];
+        let (u, v) = (q[0] * iw, q[1] * iw);
+        let dx = [(m[0] - u * m[6]) * iw, (m[3] - v * m[6]) * iw];
+        let dy = [(m[1] - u * m[7]) * iw, (m[4] - v * m[7]) * iw];
+        let l = (dx[0] * dx[0] + dx[1] * dx[1]).max(dy[0] * dy[0] + dy[1] * dy[1]);
+        (0.5 * l.max(1e-12).log2()).max(0.0)
+    }
+}
+
 /// A layer's animated transform values at one time, wobble and shake included.
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
@@ -78,6 +140,9 @@ pub struct Pose {
     pub anchor: Vec2,
     pub opacity: f32,
     pub z: f32,
+    /// Degrees, 3D turn about the vertical / horizontal axis through the anchor.
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 pub fn pose(layer: &Layer, t: f32) -> Pose {
@@ -89,6 +154,8 @@ pub fn pose(layer: &Layer, t: f32) -> Pose {
         anchor: tr.anchor.eval(t),
         opacity: tr.opacity.eval(t),
         z: tr.z.eval(t),
+        yaw: tr.yaw.eval(t),
+        pitch: tr.pitch.eval(t),
     };
     for w in &layer.wobble {
         let v = w.at(t);
@@ -115,6 +182,37 @@ pub fn local_to_canvas(p: &Pose, size: Vec2) -> Affine {
         .then_after(&Affine::rotate(p.rotation))
         .then_after(&Affine::scale(p.scale, p.scale))
         .then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]))
+}
+
+/// Is the layer turned in 3D at this pose?
+pub fn is_3d(p: &Pose) -> bool {
+    p.yaw != 0.0 || p.pitch != 0.0
+}
+
+/// Layer-local px (0..size) -> canvas px, with yaw/pitch seen in perspective
+/// (kit.py card_quad: scale, then yaw, pitch and roll about the anchor, then
+/// x,y *= f / (f + z) around the anchor's canvas position).
+pub fn local_to_canvas_3d(p: &Pose, size: Vec2, focal: f32) -> Homog {
+    let (sy, cy) = p.yaw.to_radians().sin_cos();
+    let (sp, cp) = p.pitch.to_radians().sin_cos();
+    let f = focal.max(1.0);
+    // rows of Rx(pitch) Ry(yaw) applied to (x, y, 0); z' = row 3 feeds w = 1 + z'/f
+    let proj = Homog([cy, 0.0, 0.0, sp * sy, cp, 0.0, -cp * sy / f, sp / f, 1.0]);
+    let pre = Affine::scale(p.scale, p.scale).then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]));
+    let post = Affine::translate(p.position[0], p.position[1]).then_after(&Affine::rotate(p.rotation));
+    Homog::from_affine(&post).then_after(&proj).then_after(&Homog::from_affine(&pre))
+}
+
+/// The layer's outline in canvas px (tl, tr, br, bl), 3D turn included.
+pub fn layer_quad(p: &Pose, size: Vec2, focal: f32) -> [Vec2; 4] {
+    let c = [[0.0, 0.0], [size[0], 0.0], [size[0], size[1]], [0.0, size[1]]];
+    if is_3d(p) {
+        let h = local_to_canvas_3d(p, size, focal);
+        c.map(|q| h.apply(q).unwrap_or([p.position[0], p.position[1]]))
+    } else {
+        let m = local_to_canvas(p, size);
+        c.map(|q| m.apply(q))
+    }
 }
 
 /// Canvas px -> what the camera sees, in canvas px (kit.py camera(): zoom about
@@ -157,6 +255,30 @@ pub struct DrawItem {
     pub shadow: Option<ShadowDraw>,
     /// Layer color grade at this time (see scene::Grade::at).
     pub grade: Option<[f32; 7]>,
+    /// Set for layers turned in 3D: texture px -> output px and back, used
+    /// instead of `m`/`inv` (which then hold the flat pose).
+    pub h: Option<(Homog, Homog)>,
+    /// rgb *= 1 - shade (a 3D-turned card darkening edge-on).
+    pub shade: f32,
+}
+
+impl DrawItem {
+    /// Output px -> texture px.
+    pub fn out_to_tex(&self, p: Vec2) -> Option<Vec2> {
+        match &self.h {
+            Some((_, hi)) => hi.apply(p),
+            None => Some(self.inv.apply(p)),
+        }
+    }
+    /// The texture's corners in output px (tl, tr, br, bl).
+    pub fn corners(&self) -> Option<[Vec2; 4]> {
+        let (w, h) = (self.tex.w as f32, self.tex.h as f32);
+        let c = [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]];
+        match &self.h {
+            Some((hm, _)) => Some([hm.apply(c[0])?, hm.apply(c[1])?, hm.apply(c[2])?, hm.apply(c[3])?]),
+            None => Some(c.map(|q| self.m.apply(q))),
+        }
+    }
 }
 
 pub struct FramePlan {
@@ -222,12 +344,26 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             .then_after(&local_to_canvas(&p, tex.size))
             .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1]));
         let Some(inv) = m.invert() else { continue };
+        let (mut h, mut shade) = (None, 0.0);
+        if is_3d(&p) {
+            let hm = Homog::from_affine(&view)
+                .then_after(&local_to_canvas_3d(&p, tex.size, layer.perspective))
+                .then_after(&Homog::from_affine(&Affine::translate(-tex.origin[0], -tex.origin[1])));
+            let (tw, th) = (tex.w as f32, tex.h as f32);
+            // skip when edge-on or any corner falls behind the eye
+            let Some(hi) = hm.invert() else { continue };
+            if [[0.0, 0.0], [tw, 0.0], [tw, th], [0.0, th]].iter().any(|&c| hm.apply3(c)[2] <= 1e-3) {
+                continue;
+            }
+            h = Some((hm, hi));
+            shade = (layer.edge_shade * p.yaw.to_radians().sin().abs()).clamp(0.0, 1.0);
+        }
         let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
             // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
             let off = view.apply_vec([s.dx, s.dy]);
             ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
         });
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)) });
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade });
     }
     let fx = &scene.effects;
     FramePlan {

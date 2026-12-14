@@ -5,7 +5,7 @@ use cutout_core::anim::{Ease, Key, Track};
 use cutout_core::{Layer, LayerKind, Scene};
 use serde::{de::DeserializeOwned, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PropId {
     Position,
     Scale,
@@ -20,6 +20,10 @@ pub enum PropId {
     Contrast,
     Saturation,
     Tint,
+    Yaw,
+    Pitch,
+    /// Progress of image mark n (highlighter sweep).
+    Mark(usize),
 }
 
 impl PropId {
@@ -38,6 +42,9 @@ impl PropId {
             PropId::Contrast => "Contrast",
             PropId::Saturation => "Saturation",
             PropId::Tint => "Tint",
+            PropId::Yaw => "Yaw",
+            PropId::Pitch => "Pitch",
+            PropId::Mark(_) => "Highlight",
         }
     }
 }
@@ -141,7 +148,10 @@ impl<T: Clone + Serialize + DeserializeOwned + cutout_core::anim::Lerp + ValueTe
 }
 
 pub fn props_of(l: &Layer) -> Vec<PropId> {
-    let mut v = vec![PropId::Position, PropId::Scale, PropId::Rotation, PropId::Opacity, PropId::Anchor, PropId::Z];
+    let mut v = vec![PropId::Position, PropId::Scale, PropId::Rotation, PropId::Opacity, PropId::Anchor, PropId::Z, PropId::Yaw, PropId::Pitch];
+    if let LayerKind::Image(im) = &l.kind {
+        v.extend((0..im.marks.len()).map(PropId::Mark));
+    }
     if let LayerKind::Text(t) = &l.kind {
         if t.value.is_some() {
             v.push(PropId::Value);
@@ -186,6 +196,12 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
         PropId::Contrast => &l.grade.as_ref()?.contrast,
         PropId::Saturation => &l.grade.as_ref()?.saturation,
         PropId::Tint => &l.grade.as_ref()?.tint,
+        PropId::Yaw => &tr.yaw,
+        PropId::Pitch => &tr.pitch,
+        PropId::Mark(n) => match &l.kind {
+            LayerKind::Image(im) => &im.marks.get(n)?.progress,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -204,6 +220,12 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         PropId::Contrast => return Some(&mut l.grade.as_mut()?.contrast),
         PropId::Saturation => return Some(&mut l.grade.as_mut()?.saturation),
         PropId::Tint => return Some(&mut l.grade.as_mut()?.tint),
+        PropId::Mark(n) => {
+            return match &mut l.kind {
+                LayerKind::Image(im) => Some(&mut im.marks.get_mut(n)?.progress),
+                _ => None,
+            }
+        }
         _ => {}
     }
     let tr = &mut l.transform;
@@ -214,6 +236,8 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         PropId::Opacity => &mut tr.opacity,
         PropId::Anchor => &mut tr.anchor,
         PropId::Z => &mut tr.z,
+        PropId::Yaw => &mut tr.yaw,
+        PropId::Pitch => &mut tr.pitch,
         PropId::Value => match &mut l.kind {
             LayerKind::Text(t) => t.value.as_mut()?,
             _ => return None,

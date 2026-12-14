@@ -30,10 +30,31 @@ fn cpu_and_gpu_agree_on_teacher() {
         eprintln!("no GPU adapter: skipping the CPU/GPU comparison");
         return;
     };
+    compare(&scene, &mut assets, &mut gpu, &[(0.3, 1.0), (1.0, 0.5), (3.3, 1.0), (5.9, 1.0), (6.5, 0.5)], "");
+    // turn every third layer in 3D (yaw + pitch, edge shade) and highlight the
+    // image layers, so the homography path and the marks are compared too
+    let mut s3 = scene.clone();
+    for (i, l) in s3.layers.iter_mut().enumerate() {
+        if i % 3 == 0 {
+            l.transform.yaw = cutout_core::Track::constant(if i % 2 == 0 { 38.0 } else { -61.0 });
+            l.transform.pitch = cutout_core::Track::constant(if i % 2 == 0 { -14.0 } else { 9.0 });
+            l.perspective = 1600.0;
+        }
+        if let cutout_core::LayerKind::Image(im) = &mut l.kind {
+            let b = |x: f32, y: f32| [x, y, 220.0, 40.0];
+            let mut m = cutout_core::marks::Mark::new(vec![b(20.0, 30.0), b(10.0, 80.0), b(30.0, 130.0)]);
+            m.progress = cutout_core::Track::constant(0.7);
+            im.marks.push(m);
+        }
+    }
+    compare(&s3, &mut assets, &mut gpu, &[(0.3, 1.0), (3.3, 0.5), (5.9, 1.0)], "3d_");
+}
+
+fn compare(scene: &Scene, assets: &mut Assets, gpu: &mut Gpu, times: &[(f32, f32)], tag: &str) {
     let mut cpu = cutout_core::cpu::Cpu;
-    for (t, res) in [(0.3, 1.0), (1.0, 0.5), (3.3, 1.0), (5.9, 1.0), (6.5, 0.5)] {
+    for &(t, res) in times {
         let mut errs = vec![];
-        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        let p = plan::build(scene, assets, t, res, &mut errs);
         assert!(errs.is_empty(), "{errs:?}");
         let a = cpu.render(&p).unwrap();
         let b = gpu.render(&p).unwrap();
@@ -49,11 +70,12 @@ fn cpu_and_gpu_agree_on_teacher() {
         let mean = sum as f64 / n as f64;
         let over4 = hist[5..].iter().sum::<usize>() as f64 / n as f64;
         let max = hist.iter().rposition(|&c| c > 0).unwrap();
-        eprintln!("t={t} res={res}: mean |diff| {mean:.3}, max {max}, {:.4}% of channels differ by more than 4", over4 * 100.0);
+        eprintln!("{tag}t={t} res={res}: {} draws ({} in 3D), mean |diff| {mean:.3}, max {max}, {:.4}% of channels differ by more than 4", p.items.len(), p.items.iter().filter(|i| i.h.is_some()).count(), over4 * 100.0);
         if std::env::var("CUTOUT_DUMP").is_ok() {
-            a.save(format!("/tmp/cutout_cpu_{t}.png")).unwrap();
-            b.save(format!("/tmp/cutout_gpu_{t}.png")).unwrap();
+            a.save(format!("/tmp/cutout_cpu_{tag}{t}.png")).unwrap();
+            b.save(format!("/tmp/cutout_gpu_{tag}{t}.png")).unwrap();
         }
+        assert!(tag.is_empty() || p.items.iter().any(|i| i.h.is_some()), "no 3D layer drawn at t={t}");
         assert!(mean < 0.25, "mean diff {mean}");
         assert!(max <= 6 && over4 < 0.0005, "max diff {max}; {over4} of channels differ by more than 4 levels");
     }
