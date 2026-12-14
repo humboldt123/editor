@@ -243,6 +243,12 @@ fn kind_icon(k: MediaKind) -> &'static str {
 
 fn refresh(app: &mut App) {
     let root = app.assets.root.clone();
+    // look at the disk every 2 s at most (and right away for a new scene)
+    let st = &app.insert;
+    let same = st.lib_key.as_ref().is_some_and(|k| k.0 == app.path && k.1 == root);
+    if same && st.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+        return;
+    }
     let file = Library::locate(app.path.as_deref(), &root);
     let mt = file.as_ref().and_then(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok());
     let key = (app.path.clone(), root.clone(), mt);
