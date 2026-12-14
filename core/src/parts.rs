@@ -453,7 +453,7 @@ impl Cx<'_> {
 }
 
 /// Shift every time in a layer's JSON by d: `in`/`out`, keyframes (objects
-/// with `t` and `v`), `shake` hits and caption `clears`.
+/// with `t` and `v`), `shake` hits and caption `clears` and `breaks`.
 pub fn shift_layer_json(v: &mut Value, d: f64) {
     if let Some(o) = v.as_object_mut() {
         let tin = o.get("in").and_then(|x| x.as_f64()).unwrap_or(0.0);
@@ -468,10 +468,12 @@ pub fn shift_layer_json(v: &mut Value, d: f64) {
                 }
             }
         }
-        if let Some(Value::Array(cl)) = o.get_mut("clears") {
-            for c in cl.iter_mut() {
-                if let Some(x) = c.as_f64() {
-                    *c = num(x + d);
+        for key in ["clears", "breaks"] {
+            if let Some(Value::Array(cl)) = o.get_mut(key) {
+                for c in cl.iter_mut() {
+                    if let Some(x) = c.as_f64() {
+                        *c = num(x + d);
+                    }
                 }
             }
         }

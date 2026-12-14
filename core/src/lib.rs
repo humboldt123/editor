@@ -15,6 +15,7 @@ pub mod media;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod library;
+pub mod loudnorm;
 pub mod marks;
 pub mod mix;
 pub mod parts;

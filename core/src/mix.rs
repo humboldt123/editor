@@ -8,6 +8,8 @@
 
 use crate::anim::Track;
 use crate::dsp::{self, Sos};
+use crate::loudnorm;
+use crate::media::PtsMap;
 use crate::scene::{LayerKind, Scene};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -180,6 +182,43 @@ pub struct Duck {
     /// With no voice recorded yet (a draft), pretend speech at this dBFS fills the spans.
     #[serde(default = "d_draft_vo", skip_serializing_if = "is_draft_vo")]
     pub draft_vo_db: f32,
+    /// What the duck listens to: the voice and SFX (music_mix.py) or the voice alone (sfx_mix.py).
+    #[serde(default, skip_serializing_if = "DuckKey::is_default")]
+    pub key: DuckKey,
+    /// Listen through a 130-4200 Hz band-pass (music_mix.py); off: full band (sfx_mix.py).
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub bandpass: bool,
+    /// Key level (dBFS RMS per 5 ms) where the duck starts; it's full `range_db` above that.
+    #[serde(default = "d_duck_thresh", skip_serializing_if = "is_duck_thresh")]
+    pub threshold_db: f32,
+    #[serde(default = "d_duck_range", skip_serializing_if = "is_duck_range")]
+    pub range_db: f32,
+}
+fn d_duck_thresh() -> f32 {
+    -40.0
+}
+fn is_duck_thresh(v: &f32) -> bool {
+    *v == -40.0
+}
+fn d_duck_range() -> f32 {
+    18.0
+}
+fn is_duck_range(v: &f32) -> bool {
+    *v == 18.0
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum DuckKey {
+    #[default]
+    #[serde(rename = "vo+sfx")]
+    VoSfx,
+    #[serde(rename = "vo")]
+    Vo,
+}
+impl DuckKey {
+    pub fn is_default(&self) -> bool {
+        *self == DuckKey::VoSfx
+    }
 }
 fn d_depth() -> f32 {
     3.4
@@ -201,7 +240,7 @@ fn is_draft_vo(v: &f32) -> bool {
 }
 impl Default for Duck {
     fn default() -> Self {
-        Duck { depth_db: d_depth(), attack: d_attack(), release: d_release(), snr_db: Some(12.4), pocket: vec![[550.0, -2.5, 1.0], [1400.0, -3.5, 0.85]], pocket_depth: d_pocket_depth(), spans: vec![], draft_vo_db: d_draft_vo() }
+        Duck { depth_db: d_depth(), attack: d_attack(), release: d_release(), snr_db: Some(12.4), pocket: vec![[550.0, -2.5, 1.0], [1400.0, -3.5, 0.85]], pocket_depth: d_pocket_depth(), spans: vec![], draft_vo_db: d_draft_vo(), key: DuckKey::VoSfx, bandpass: true, threshold_db: d_duck_thresh(), range_db: d_duck_range() }
     }
 }
 
@@ -258,18 +297,53 @@ fn d_vo_hp() -> f32 {
 }
 impl Default for VoBus {
     fn default() -> Self {
-        VoBus { highpass: d_vo_hp(), normalize: Some(VoNorm { rms_db: Some(-18.0), lufs: None }) }
+        VoBus { highpass: d_vo_hp(), normalize: Some(VoNorm { rms_db: Some(-18.0), lufs: None, loudnorm: None }) }
     }
 }
 
-/// One of: RMS of the non-silent samples to `rms_db` dBFS (draft_reel), or
-/// integrated loudness to `lufs` (a static gain, where talking_head used ffmpeg loudnorm).
+/// A static gain, one of: RMS of the non-silent samples to `rms_db` dBFS
+/// (draft_reel), or integrated loudness to `lufs`; then, optionally, ffmpeg's
+/// dynamic `loudnorm` (talking_head/edit.py and draft_reel's take mode ran
+/// `loudnorm=I=-14:TP=-1.5` on the voice).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct VoNorm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rms_db: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lufs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudnorm: Option<Loudnorm>,
+}
+
+/// ffmpeg `loudnorm` (one pass, dynamic) on the voice bus, measured as mono
+/// when the bus is (it is for a mono take). With `sfx` the sound effects go
+/// through it too (draft_reel mixed them in before loudnorm); else they're
+/// added after (edit.py + sfx_mix.py). The bus runs to the end of the last
+/// voice clip (with `sfx`, to the end of the scene), like the Python graphs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Loudnorm {
+    #[serde(rename = "I", alias = "i", default = "d_ln_i")]
+    pub i: f32,
+    #[serde(rename = "TP", alias = "tp", default = "d_ln_tp")]
+    pub tp: f32,
+    #[serde(rename = "LRA", alias = "lra", default = "d_ln_lra")]
+    pub lra: f32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sfx: bool,
+}
+fn d_ln_i() -> f32 {
+    -24.0
+}
+fn d_ln_tp() -> f32 {
+    -2.0
+}
+fn d_ln_lra() -> f32 {
+    7.0
+}
+impl Default for Loudnorm {
+    fn default() -> Self {
+        Loudnorm { i: -14.0, tp: -1.5, lra: 7.0, sfx: false }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -277,6 +351,9 @@ pub struct Master {
     /// True-peak ceiling of the limiter, dBFS.
     #[serde(default = "d_limiter")]
     pub limiter_db: f32,
+    /// The limiter's design; without it, music_mix.py's true-peak limiter at `limiter_db`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiter: Option<Limiter>,
     /// AAC bitrate for `cutout render`.
     #[serde(default = "d_bitrate")]
     pub bitrate: String,
@@ -289,8 +366,50 @@ fn d_bitrate() -> String {
 }
 impl Default for Master {
     fn default() -> Self {
-        Master { limiter_db: d_limiter(), bitrate: d_bitrate() }
+        Master { limiter_db: d_limiter(), limiter: None, bitrate: d_bitrate() }
     }
+}
+
+/// The master limiter. `true_peak` (music_mix.py): 2x-oversampled peaks, a
+/// Hann-smoothed attack across the look-ahead, release at a 2 kHz control
+/// rate; it holds the ceiling. `sample_peak` (sfx_mix.py): the running max of
+/// sample peaks over `lookahead_ms`, followed per sample by a one-pole gain
+/// (`attack_ms` down, `release_ms` up), so fast peaks can poke through a little.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Limiter {
+    /// dBFS; default: the master's `limiter_db`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling_db: Option<f32>,
+    #[serde(default)]
+    pub mode: LimiterMode,
+    #[serde(default = "d_look_ms")]
+    pub lookahead_ms: f32,
+    /// `sample_peak` only.
+    #[serde(default = "d_att_ms")]
+    pub attack_ms: f32,
+    #[serde(default = "d_rel_ms")]
+    pub release_ms: f32,
+}
+fn d_look_ms() -> f32 {
+    2.0
+}
+fn d_att_ms() -> f32 {
+    1.0
+}
+fn d_rel_ms() -> f32 {
+    80.0
+}
+impl Default for Limiter {
+    fn default() -> Self {
+        Limiter { ceiling_db: None, mode: LimiterMode::TruePeak, lookahead_ms: d_look_ms(), attack_ms: d_att_ms(), release_ms: d_rel_ms() }
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LimiterMode {
+    #[default]
+    TruePeak,
+    SamplePeak,
 }
 
 /// Room tone looped under everything at a fixed RMS (when there's no music).
@@ -316,13 +435,24 @@ pub struct LayerAudio {
     /// Linear fade at both cut edges, seconds.
     #[serde(default = "d_clip_fade")]
     pub fade: f32,
+    /// Fade in at each cut instead of `fade` (edit.py: 0.01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_in: Option<f32>,
+    /// Fade out at each cut instead of `fade`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fade_out: Option<f32>,
+}
+impl LayerAudio {
+    pub fn fades(&self) -> (f32, f32) {
+        (self.fade_in.unwrap_or(self.fade), self.fade_out.unwrap_or(self.fade))
+    }
 }
 fn d_clip_fade() -> f32 {
     0.012
 }
 impl Default for LayerAudio {
     fn default() -> Self {
-        LayerAudio { gain_db: 0.0, fade: d_clip_fade() }
+        LayerAudio { gain_db: 0.0, fade: d_clip_fade(), fade_in: None, fade_out: None }
     }
 }
 
@@ -333,14 +463,49 @@ pub fn uses_mix(s: &Scene) -> bool {
 
 // ---------------------------------------------------------------- decoding
 
+type Stereo64 = (Vec<f64>, Vec<f64>);
+
 /// Decoded sources, kept between mixes (the editor remixes on every change).
 #[derive(Default)]
 pub struct Cache {
     map: Mutex<HashMap<String, Arc<Vec<f32>>>>,
+    pts: Mutex<HashMap<PathBuf, Option<Arc<PtsMap>>>>,
+    /// The last loudnorm run: (hash of its input and settings, output). The
+    /// editor remixes on every change; the voice rarely changes with it.
+    ln: Mutex<Option<(u64, Arc<Stereo64>)>>,
 }
 impl Cache {
     pub fn new() -> Cache {
         Cache::default()
+    }
+
+    /// loudnorm over a voice bus (mono when both sides match), memoized on its input.
+    fn loudnorm(&self, l: &[f64], r: &[f64], p: loudnorm::Params) -> (Vec<f64>, Vec<f64>) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for v in l.iter().chain(r.iter()).chain([p.i, p.lra, p.tp].iter()) {
+            v.to_bits().hash(&mut h);
+        }
+        l.len().hash(&mut h);
+        let key = h.finish();
+        if let Some((k, v)) = self.ln.lock().unwrap().as_ref() {
+            if *k == key {
+                return (v.0.clone(), v.1.clone());
+            }
+        }
+        let out = if l == r {
+            let mut ch = vec![l.to_vec()];
+            loudnorm::process(&mut ch, SRF, p);
+            let m = ch.pop().unwrap();
+            (m.clone(), m)
+        } else {
+            let mut ch = vec![l.to_vec(), r.to_vec()];
+            loudnorm::process(&mut ch, SRF, p);
+            let rr = ch.pop().unwrap();
+            (ch.pop().unwrap(), rr)
+        };
+        *self.ln.lock().unwrap() = Some((key, Arc::new(out.clone())));
+        out
     }
     fn get(&self, key: String, f: impl FnOnce() -> Result<Vec<f32>>) -> Result<Arc<Vec<f32>>> {
         if let Some(v) = self.map.lock().unwrap().get(&key) {
@@ -377,6 +542,16 @@ fn sample_rate(path: &Path) -> Result<f64> {
         .context("running ffprobe")?;
     let s = String::from_utf8_lossy(&out.stdout);
     s.trim().parse::<f64>().map_err(|_| anyhow!("{} has no audio stream", path.display()))
+}
+
+/// The file's timestamp map, probed once (None: its timestamps don't jump).
+fn pts_map(cache: &Cache, path: &Path) -> Result<Option<Arc<PtsMap>>> {
+    if let Some(m) = cache.pts.lock().unwrap().get(path) {
+        return Ok(m.clone());
+    }
+    let m = PtsMap::probe(path, SRF)?.map(Arc::new);
+    cache.pts.lock().unwrap().insert(path.to_path_buf(), m.clone());
+    Ok(m)
 }
 
 /// The whole file, stereo at SR.
@@ -427,24 +602,31 @@ fn lin(a: f64, b: f64, n: usize, i: usize) -> f64 {
     }
 }
 
+/// Edge fades in samples: `fade` = (in, out), each at most half the piece.
+fn edge_gain(j: usize, len: usize, fade: (usize, usize)) -> f64 {
+    let (ki, ko) = (fade.0.min(len / 2), fade.1.min(len / 2));
+    let mut g = 1.0;
+    if ki > 0 && j < ki {
+        g *= lin(0.0, 1.0, ki, j);
+    }
+    if ko > 0 && j >= len - ko {
+        g *= lin(1.0, 0.0, ko, j - (len - ko));
+    }
+    g
+}
+
 /// Add stereo `src` (interleaved) into l/r starting at output sample `at`
 /// (negative: skip the head), `len` frames, with linear edge fades and gain.
-fn place(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: i64, at: i64, len: usize, fade: usize, gain: f64) {
+#[allow(clippy::too_many_arguments)]
+fn place(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: i64, at: i64, len: usize, fade: (usize, usize), gain: f64) {
     let frames = src.len() as i64 / 2;
     let n = l.len() as i64;
-    let k = fade.min(len / 2);
     for j in 0..len {
         let (o, s) = (at + j as i64, src_from + j as i64);
         if o < 0 || o >= n || s < 0 || s >= frames {
             continue;
         }
-        let mut g = gain;
-        if k > 0 && j < k {
-            g *= lin(0.0, 1.0, k, j);
-        }
-        if k > 0 && j >= len - k {
-            g *= lin(1.0, 0.0, k, j - (len - k));
-        }
+        let g = gain * edge_gain(j, len, fade);
         l[o as usize] += src[s as usize * 2] as f64 * g;
         r[o as usize] += src[s as usize * 2 + 1] as f64 * g;
     }
@@ -454,10 +636,9 @@ fn place(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: i64, at: i64, len:
 /// sample from fractional source sample `src_from` (tape speed: pitch follows,
 /// like the picture), linearly interpolated.
 #[allow(clippy::too_many_arguments)]
-fn place_rate(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: f64, rate: f64, at: i64, len: usize, fade: usize, gain: f64) {
+fn place_rate(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: f64, rate: f64, at: i64, len: usize, fade: (usize, usize), gain: f64) {
     let frames = src.len() as i64 / 2;
     let n = l.len() as i64;
-    let k = fade.min(len / 2);
     for j in 0..len {
         let o = at + j as i64;
         let pos = src_from + j as f64 * rate;
@@ -467,13 +648,7 @@ fn place_rate(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: f64, rate: f6
         }
         let f = pos - s as f64;
         let s1 = (s + 1).min(frames - 1);
-        let mut g = gain;
-        if k > 0 && j < k {
-            g *= lin(0.0, 1.0, k, j);
-        }
-        if k > 0 && j >= len - k {
-            g *= lin(1.0, 0.0, k, j - (len - k));
-        }
+        let g = gain * edge_gain(j, len, fade);
         let (a, b) = (s as usize * 2, s1 as usize * 2);
         l[o as usize] += (src[a] as f64 * (1.0 - f) + src[b] as f64 * f) * g;
         r[o as usize] += (src[a + 1] as f64 * (1.0 - f) + src[b + 1] as f64 * f) * g;
@@ -496,11 +671,14 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
 
     // ---- voice bus: the scene audio and clip audio
     let (mut vl, mut vr) = (vec![0.0f64; n], vec![0.0f64; n]);
+    // where the last voice ends: a loudnorm bus stops there, like the Python concat
+    let mut vo_end = 0usize;
     if let Some(a) = &scene.audio {
         match decode_file(cache, &resolve(&a.path)) {
             Ok(src) => {
                 let off = (a.offset as f64 * SRF).round() as i64;
-                place(&mut vl, &mut vr, &src, off.max(0), (-off).max(0), n, 0, 1.0);
+                place(&mut vl, &mut vr, &src, off.max(0), (-off).max(0), n, (0, 0), 1.0);
+                vo_end = vo_end.max(((src.len() / 2) as i64 - off).clamp(0, n as i64) as usize);
                 stats.voice = true;
             }
             Err(e) => warnings.push(format!("audio: {e:#}")),
@@ -529,20 +707,33 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
                 // the clip list, speed and in/out, as the picture plays them:
                 // one linear piece of source per span, each with its own edge fades
                 // (a cut between clips is a short fade out and in, not a click)
-                let fade = (la.fade as f64 * SRF) as usize;
+                let (fi, fo) = la.fades();
+                let fade = ((fi.max(0.0) as f64 * SRF) as usize, (fo.max(0.0) as f64 * SRF) as usize);
                 let g = undb(la.gain_db as f64);
+                // source time -> decoded sample by timestamp when the file's timestamps jump
+                let pts = match pts_map(cache, &p) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warnings.push(format!("{}: {e:#}", layer.id));
+                        None
+                    }
+                };
+                let at_src = |t: f64| pts.as_ref().map_or(t * SRF, |m| m.index(t, SRF));
                 for sp in layer.source_spans(layer.t_in, layer.end(scene.duration)) {
                     if sp.rate <= 0.0 {
                         warnings.push(format!("{}: audio can't play at speed {}", layer.id, sp.rate));
                         break;
                     }
-                    let at = (sp.t0 as f64 * SRF).round() as i64;
-                    let len = (((sp.t1 - sp.t0).max(0.0)) as f64 * SRF).round() as usize;
+                    let at = (sp.t0 * SRF).round() as i64;
+                    let len = ((sp.t1 * SRF).round() - (sp.t0 * SRF).round()).max(0.0) as usize;
                     if (sp.rate - 1.0).abs() < 1e-6 {
-                        place(&mut vl, &mut vr, &src, (sp.src as f64 * SRF).round() as i64, at, len, fade, g);
+                        // the source sample a cut starts on is truncated, like draft_reel's int(s * SR) (edit.py's
+                        // millisecond cuts are whole samples either way); the micro-epsilon absorbs float noise
+                        place(&mut vl, &mut vr, &src, (at_src(sp.src) + 1e-6).floor() as i64, at, len, fade, g);
                     } else {
-                        place_rate(&mut vl, &mut vr, &src, sp.src as f64 * SRF, sp.rate as f64, at, len, fade, g);
+                        place_rate(&mut vl, &mut vr, &src, at_src(sp.src), sp.rate, at, len, fade, g);
                     }
+                    vo_end = vo_end.max((at.max(0) as usize + len).min(n));
                 }
                 stats.voice = true;
             }
@@ -618,9 +809,29 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
         }
     }
 
+    // ---- dynamic loudness (ffmpeg loudnorm) on the voice, or on voice + SFX
+    if let (Some(ln), true) = (scene.vo.as_ref().and_then(|v| v.normalize.as_ref()).and_then(|nm| nm.loudnorm.as_ref()), stats.voice) {
+        let end = if ln.sfx { n } else { vo_end };
+        if ln.sfx {
+            // draft_reel wrote voice + SFX to a 16-bit WAV before loudnorm: they clip at full scale
+            for i in 0..n {
+                vl[i] = (vl[i] + sfx[i]).clamp(-1.0, 1.0);
+                vr[i] = (vr[i] + sfx[i]).clamp(-1.0, 1.0);
+            }
+            sfx.iter_mut().for_each(|v| *v = 0.0);
+        }
+        if end > 0 {
+            let p = loudnorm::Params { i: ln.i as f64, lra: ln.lra as f64, tp: ln.tp as f64 };
+            let (al, ar) = cache.loudnorm(&vl[..end], &vr[..end], p);
+            vl[..end].copy_from_slice(&al);
+            vr[..end].copy_from_slice(&ar);
+        }
+    }
+
     // centered voice + SFX
     let (mut l, mut r): (Vec<f64>, Vec<f64>) = ((0..n).map(|i| vl[i] + sfx[i]).collect(), (0..n).map(|i| vr[i] + sfx[i]).collect());
-    let center_mono: Vec<f64> = (0..n).map(|i| 0.5 * (vl[i] + vr[i]) + sfx[i]).collect();
+    let key_sfx = scene.music.as_ref().and_then(|m| m.duck.as_ref()).is_none_or(|d| d.key == DuckKey::VoSfx);
+    let center_mono: Vec<f64> = (0..n).map(|i| 0.5 * (vl[i] + vr[i]) + if key_sfx { sfx[i] } else { 0.0 }).collect();
     drop((vl, vr, sfx));
 
     // ---- music
@@ -662,9 +873,14 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
         }
     }
 
-    // ---- master: true-peak limiter (music_mix.py), 2 ms lookahead, 80 ms release
+    // ---- master limiter: music_mix.py's true-peak one (2 ms lookahead, 80 ms release) unless set
     let master = scene.master.clone().unwrap_or_default();
-    stats.limited = limit(&mut l, &mut r, undb(master.limiter_db as f64));
+    let lim = master.limiter.clone().unwrap_or_default();
+    let ceiling = undb(lim.ceiling_db.unwrap_or(master.limiter_db) as f64);
+    stats.limited = match lim.mode {
+        LimiterMode::TruePeak => limit(&mut l, &mut r, ceiling, lim.lookahead_ms as f64 / 1000.0, lim.release_ms as f64 / 1000.0),
+        LimiterMode::SamplePeak => limit_sample_peak(&mut l, &mut r, ceiling, lim.lookahead_ms as f64 / 1000.0, lim.attack_ms as f64 / 1000.0, lim.release_ms as f64 / 1000.0),
+    };
     let peak = l.iter().chain(r.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
     stats.peak_db = db(peak);
 
@@ -749,7 +965,10 @@ fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, 
     if let Some(dk) = &m.duck {
         let gate = speech_gate(&dk.spans, n);
         let bp: [Sos; 2] = [dsp::butter_hp(130.0, SRF), dsp::butter_lp(4200.0, SRF)];
-        let speech: Vec<f64> = dsp::filtfilt(&bp, center).iter().zip(&gate).map(|(a, g)| a * g).collect();
+        let keyed = if dk.bandpass { dsp::filtfilt(&bp, center) } else { center.to_vec() };
+        let speech: Vec<f64> = keyed.iter().zip(&gate).map(|(a, g)| a * g).collect();
+        drop(keyed);
+        let (thr, range) = (dk.threshold_db as f64, (dk.range_db as f64).max(0.1));
         let hop = 240;
         let n_env = n.div_ceil(hop);
         let (att, rel) = ((-(hop as f64) / (dk.attack.max(1e-4) as f64 * SRF)).exp(), (-(hop as f64) / (dk.release.max(1e-4) as f64 * SRF)).exp());
@@ -758,7 +977,7 @@ fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, 
         for (k, e) in env.iter_mut().enumerate() {
             let blk = &speech[k * hop..((k + 1) * hop).min(n)];
             let r = (blk.iter().map(|v| v * v).sum::<f64>() / hop as f64).sqrt();
-            let x = ((db(r + 1e-9) + 40.0) / 18.0).clamp(0.0, 1.0);
+            let x = ((db(r + 1e-9) - thr) / range).clamp(0.0, 1.0);
             let c = if x > prev { att } else { rel };
             prev = c * prev + (1.0 - c) * x;
             *e = prev;
@@ -910,13 +1129,13 @@ fn speech_gate(spans: &[[f32; 2]], n: usize) -> Vec<f64> {
 }
 
 /// music_mix.py's master limiter. True when it had to act.
-fn limit(l: &mut [f64], r: &mut [f64], ceiling: f64) -> bool {
+fn limit(l: &mut [f64], r: &mut [f64], ceiling: f64, lookahead: f64, release: f64) -> bool {
     let n = l.len();
     let peak = dsp::true_peak(l, r);
     if peak.iter().fold(0.0f64, |a, &b| a.max(b)) <= ceiling {
         return false;
     }
-    let look = (0.002 * SRF) as usize;
+    let look = (lookahead.max(0.0) * SRF) as usize;
     let size = 2 * look + 1;
     let req: Vec<f64> = dsp::running_max(&peak, size).iter().map(|&p| (ceiling / p.max(1e-12)).min(1.0)).collect();
     // Hann-smoothed attack across the lookahead (only where some gain reduction is near)
@@ -940,7 +1159,7 @@ fn limit(l: &mut [f64], r: &mut [f64], ceiling: f64) -> bool {
     }
     let hop = 24;
     let n_l = n.div_ceil(hop);
-    let rel = (-(hop as f64) / (0.080 * SRF)).exp();
+    let rel = (-(hop as f64) / (release.max(1e-4) * SRF)).exp();
     let mut env = vec![1.0; n_l];
     let mut cur = 1.0f64;
     for (k, e) in env.iter_mut().enumerate() {
@@ -959,6 +1178,27 @@ fn limit(l: &mut [f64], r: &mut [f64], ceiling: f64) -> bool {
         let g = g.min(smooth[i]);
         l[i] *= g;
         r[i] *= g;
+    }
+    true
+}
+
+/// sfx_mix.py's master limiter: sample peaks, their running max over
+/// `lookahead` (scipy maximum_filter1d: the window reaches half before, half
+/// after), then a one-pole gain per sample toward ceiling / max. True when it had to act.
+fn limit_sample_peak(l: &mut [f64], r: &mut [f64], ceiling: f64, lookahead: f64, attack: f64, release: f64) -> bool {
+    let peak: Vec<f64> = l.iter().zip(r.iter()).map(|(a, b)| a.abs().max(b.abs())).collect();
+    if peak.iter().fold(0.0f64, |a, &b| a.max(b)) <= ceiling {
+        return false;
+    }
+    let size = ((lookahead * SRF) as usize).max(1);
+    let over = dsp::running_max_window(&peak, size / 2, size - 1 - size / 2);
+    let (att, rel) = ((-1.0 / (attack.max(1e-6) * SRF)).exp(), (-1.0 / (release.max(1e-6) * SRF)).exp());
+    let mut cur = 1.0f64;
+    for i in 0..l.len() {
+        let target = 1.0 / (over[i] / ceiling).max(1.0);
+        cur = if target < cur { att * cur + (1.0 - att) * target } else { rel * cur + (1.0 - rel) * target };
+        l[i] *= cur;
+        r[i] *= cur;
     }
     true
 }
@@ -1033,6 +1273,12 @@ pub fn check(scene: &Scene, root: &Path) -> (Vec<String>, Vec<String>) {
         if v.normalize.as_ref().is_some_and(|n| n.rms_db.is_some() && n.lufs.is_some()) {
             warns.push("vo.normalize has both rms_db and lufs; lufs wins".into());
         }
+        if let Some(ln) = v.normalize.as_ref().and_then(|n| n.loudnorm.as_ref()) {
+            // ffmpeg's own option ranges
+            if !(-70.0..=-5.0).contains(&ln.i) || !(-9.0..=0.0).contains(&ln.tp) || !(1.0..=50.0).contains(&ln.lra) {
+                errs.push(format!("vo.normalize.loudnorm: need I in -70..-5, TP in -9..0, LRA in 1..50 (got {}, {}, {})", ln.i, ln.tp, ln.lra));
+            }
+        }
         if scene.audio.is_none() && !scene.layers.iter().any(|l| l.audio.is_some()) {
             warns.push("vo is set but there's no voice: no scene audio and no layer audio".into());
         }
@@ -1040,6 +1286,11 @@ pub fn check(scene: &Scene, root: &Path) -> (Vec<String>, Vec<String>) {
     if let Some(b) = &scene.bed {
         if !exists(&b.path) {
             errs.push(format!("bed: missing {}", b.path));
+        }
+    }
+    if let Some(l) = scene.master.as_ref().and_then(|m| m.limiter.as_ref()) {
+        if l.lookahead_ms < 0.0 || l.attack_ms <= 0.0 || l.release_ms <= 0.0 {
+            errs.push("master.limiter: lookahead_ms must be >= 0, attack_ms and release_ms > 0".into());
         }
     }
     for l in &scene.layers {
@@ -1077,6 +1328,46 @@ mod tests {
         let plain: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [], "audio": {"path": "a.mp3"}}"#).unwrap();
         assert!(!uses_mix(&plain));
         assert!(!serde_json::to_string(&plain).unwrap().contains("sounds"));
+    }
+    #[test]
+    fn new_audio_fields_round_trip_and_old_scenes_keep_their_json() {
+        let s: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [{"id": "v", "type": "baked", "path": "x.mp4", "audio": {"fade_in": 0.01, "fade_out": 0.012}}],
+            "music": {"path": "m.mp3", "duck": {"key": "vo", "bandpass": false, "threshold_db": -42}},
+            "vo": {"normalize": {"rms_db": -18, "loudnorm": {"I": -14, "TP": -1.5, "LRA": 7, "sfx": true}}},
+            "master": {"limiter_db": -1.8, "limiter": {"mode": "sample_peak"}}}"#)
+        .unwrap();
+        let d = s.music.as_ref().unwrap().duck.as_ref().unwrap();
+        assert_eq!((d.key, d.bandpass, d.threshold_db, d.range_db), (DuckKey::Vo, false, -42.0, 18.0));
+        let ln = s.vo.as_ref().unwrap().normalize.as_ref().unwrap().loudnorm.clone().unwrap();
+        assert_eq!((ln.i, ln.tp, ln.lra, ln.sfx), (-14.0, -1.5, 7.0, true));
+        let lim = s.master.as_ref().unwrap().limiter.clone().unwrap();
+        assert_eq!((lim.mode, lim.ceiling_db, lim.lookahead_ms, lim.attack_ms, lim.release_ms), (LimiterMode::SamplePeak, None, 2.0, 1.0, 80.0));
+        assert_eq!(s.layers[0].audio.as_ref().unwrap().fades(), (0.01, 0.012));
+        let back: Scene = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!((back.music, back.vo, back.master), (s.music, s.vo, s.master));
+        // scenes without the new fields write none of them
+        let old: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [], "music": {"path": "m.mp3", "duck": {}}, "vo": {"normalize": {"lufs": -14}}, "master": {}}"#).unwrap();
+        let j = serde_json::to_string(&old).unwrap();
+        for k in ["\"key\"", "bandpass", "threshold_db", "range_db", "loudnorm", "\"limiter\""] {
+            assert!(!j.contains(k), "{k} in {j}");
+        }
+    }
+    #[test]
+    fn sample_peak_limiter_follows_sfx_mix() {
+        // a 0 dBFS click on silence: the gain dips toward ceiling/peak with a 1 ms attack, comes back over 80 ms
+        let n = 48000;
+        let mut l = vec![0.1; n];
+        l[2400] = 1.0;
+        let mut r = l.clone();
+        let ceiling = undb(-1.8);
+        assert!(limit_sample_peak(&mut l, &mut r, ceiling, 0.002, 0.001, 0.080));
+        // the gain is the same on both sides, and only moves within reach of the click
+        assert!((l[2400] - r[2400]).abs() < 1e-12 && (l[100] - 0.1).abs() < 1e-12);
+        let g_at = l[2400];
+        // 48 samples of 1 ms attack: 1 - (1 - c/p)(1 - e^-1) roughly
+        let want = 1.0 - (1.0 - ceiling) * (1.0 - (-48.0f64 / 48.0).exp());
+        assert!((g_at - want).abs() < 0.01, "{g_at} vs {want}");
+        assert!(l[2400 + 48] / 0.1 < 1.0 && l[n - 1] / 0.1 > 0.99);
     }
     /// Clip audio follows the picture: clip list, speed and in/out.
     #[test]
