@@ -1255,9 +1255,30 @@ fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, row
                     members.iter().map(|&i| app.scene.layers[i].t_in).reduce(f32::min),
                     members.iter().map(|&i| app.scene.layers[i].end(dur)).reduce(f32::max),
                 ) {
-                    let r = Rect::from_min_max(pos2(tl.x_of(left, a), row.y + 5.0), pos2(tl.x_of(left, b), row.y + row.h - 5.0));
-                    lane.rect_filled(r, 4.0, Color32::from_rgb(70, 64, 50));
-                    lane.text(pos2(r.min.x.max(left) + 8.0, cy), egui::Align2::LEFT_CENTER, format!("{} clips", members.len()), small.clone(), Color32::from_white_alpha(150));
+                    // a folded-up preview of the folder: every clip, one thin lane per track
+                    let r = Rect::from_min_max(pos2(tl.x_of(left, a), row.y + 4.0), pos2(tl.x_of(left, b), row.y + row.h - 4.0));
+                    lane.rect_filled(r, 3.0, Color32::from_rgb(34, 38, 40));
+                    let tracks = group_tracks(app, g);
+                    let n = tracks.len().max(1) as f32;
+                    let band = ((r.height() - 4.0) / n).max(1.0);
+                    for (k, t) in tracks.iter().rev().enumerate() {
+                        let y0 = (r.min.y + 2.0 + k as f32 * band).min(r.max.y - 3.0);
+                        let y1 = (y0 + (band - if band > 3.0 { 1.0 } else { 0.0 })).min(r.max.y - 2.0);
+                        for i in clips_on(app, *t) {
+                            let l = &app.scene.layers[i];
+                            let (cx0, cx1) = (tl.x_of(left, l.t_in), tl.x_of(left, l.end(dur)));
+                            if cx1 < left || cx0 > area.max.x {
+                                continue;
+                            }
+                            let c = type_color(l).gamma_multiply(if l.hidden { 0.25 } else { 0.85 });
+                            lane.rect_filled(Rect::from_min_max(pos2(cx0 + 0.5, y0), pos2((cx1 - 0.5).max(cx0 + 1.0), y1)), 1.0, c);
+                        }
+                    }
+                    let label = format!("{} clips", members.len());
+                    let lp = pos2(r.min.x.max(left) + 6.0, cy);
+                    let g_ = lane.layout_no_wrap(label, small.clone(), Color32::from_white_alpha(220));
+                    lane.rect_filled(Rect::from_min_size(lp - vec2(4.0, g_.size().y / 2.0 + 1.0), g_.size() + vec2(8.0, 2.0)), 3.0, Color32::from_black_alpha(150));
+                    lane.galley(lp - vec2(0.0, g_.size().y / 2.0), g_, Color32::WHITE);
                 }
             }
             RowKind::Track(t) => {
@@ -1345,25 +1366,56 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
     }
     let sel = app.tl.clips.contains(&i);
     let primary = app.selected == Some(i);
-    let r = Rect::from_min_max(pos2(x0 + 1.0, row.y + 3.0), pos2(x1 - 1.0, row.y + row.h - 3.0));
+    let w = x1 - x0;
     let base = type_color(l);
     let body = if l.hidden { base.gamma_multiply(0.3) } else if sel { base } else { base.gamma_multiply(0.72) };
-    lane.rect_filled(r, 4.0, body);
-    // lighter title strip
-    let strip = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 14.0));
-    lane.rect_filled(strip, egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, Color32::from_white_alpha(if sel { 26 } else { 14 }));
-    if sel {
-        lane.rect_stroke(r, 4.0, Stroke::new(if primary { 1.5f32 } else { 1.0f32 }, Color32::WHITE), egui::StrokeKind::Inside);
+    // short clips (one caption word, a flash) draw as flat pills: no strip,
+    // handles or icon, just the color and whatever text fits
+    let compact = w < 46.0;
+    let r = Rect::from_min_max(pos2(x0 + if compact { 0.5 } else { 1.0 }, row.y + 3.0), pos2(x1 - if compact { 0.5 } else { 1.0 }, row.y + row.h - 3.0));
+    let round = if compact { 2.0 } else { 4.0 };
+    lane.rect_filled(r, round, body);
+    if !compact {
+        let strip = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 14.0));
+        lane.rect_filled(strip, egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 }, Color32::from_white_alpha(if sel { 26 } else { 12 }));
     }
-    // handles
-    let hc = Color32::from_white_alpha(if sel { 120 } else { 50 });
-    lane.rect_filled(Rect::from_min_max(pos2(r.min.x + 2.0, r.min.y + 4.0), pos2(r.min.x + 4.0, r.max.y - 4.0)), 1.0, hc);
-    lane.rect_filled(Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 2.0, r.max.y - 4.0)), 1.0, hc);
-    let tc = lane.with_clip_rect(r.shrink2(vec2(6.0, 0.0)).intersect(lane.clip_rect()));
-    let tx = r.min.x.max(left) + 8.0;
+    if sel {
+        lane.rect_stroke(r, round, Stroke::new(if primary { 1.5f32 } else { 1.0f32 }, Color32::WHITE), egui::StrokeKind::Inside);
+        if !compact {
+            let hc = Color32::from_white_alpha(120);
+            lane.rect_filled(Rect::from_min_max(pos2(r.min.x + 2.0, r.min.y + 4.0), pos2(r.min.x + 4.0, r.max.y - 4.0)), 1.0, hc);
+            lane.rect_filled(Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 2.0, r.max.y - 4.0)), 1.0, hc);
+        }
+    }
+    // text clips say what they say; other clips show their name
+    let said = match &l.kind {
+        LayerKind::Text(tx) => {
+            let t = if tx.lines.is_empty() { tx.text.clone() } else { tx.lines.iter().map(|ln| ln.text.as_str()).collect::<Vec<_>>().join(" ") };
+            Some(t.replace('\n', " ").trim().to_string()).filter(|t| !t.is_empty())
+        }
+        _ => None,
+    };
     let col = if l.hidden { Color32::from_white_alpha(90) } else { Color32::from_white_alpha(235) };
-    let label = if l.locked { format!("{}  {}  {}", type_icon(l), l.id, ph::LOCK_SIMPLE) } else { format!("{}  {}", type_icon(l), l.id) };
-    tc.text(pos2(tx, r.min.y + 7.5), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(11.0), col);
+    let pad = if compact { 3.0 } else { 8.0 };
+    let tc = lane.with_clip_rect(r.shrink2(vec2(pad - 1.0, 0.0)).intersect(lane.clip_rect()));
+    let tx = r.min.x.max(left) + pad;
+    let font = egui::FontId::proportional(11.0);
+    if compact {
+        if let Some(t) = said.filter(|_| w > 14.0) {
+            tc.text(pos2(tx, r.center().y), egui::Align2::LEFT_CENTER, t, font, col);
+        }
+        return;
+    }
+    let lock = if l.locked { format!("  {}", ph::LOCK_SIMPLE) } else { String::new() };
+    let label = match &said {
+        Some(t) => format!("{}  {t}{lock}", type_icon(l)),
+        None => format!("{}  {}{lock}", type_icon(l), l.id),
+    };
+    tc.text(pos2(tx, r.min.y + 7.5), egui::Align2::LEFT_CENTER, label, font, col);
+    if said.is_some() && w > 120.0 {
+        // the id stays findable, quietly, under the text
+        tc.text(pos2(tx, r.max.y - 6.0), egui::Align2::LEFT_CENTER, &l.id, egui::FontId::proportional(9.5), Color32::from_white_alpha(110));
+    }
 }
 
 fn grid_steps(app: &App) -> (f32, f32) {

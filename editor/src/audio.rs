@@ -4,12 +4,12 @@
 
 use crate::App;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use eframe::egui::{self, pos2, Color32, Rect, Stroke};
+use eframe::egui::{self, pos2, vec2, Color32, Rect, Stroke};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const AUDIO_H: f32 = 46.0;
-pub const WORDS_H: f32 = 20.0;
+pub const WORDS_H: f32 = 24.0;
 const RATE: u32 = 48000;
 /// Peak bins per second for the waveform.
 const BINS: f32 = 400.0;
@@ -261,24 +261,9 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
     let clip = p.with_clip_rect(Rect::from_min_max(pos2(left, area.min.y), area.max));
     if !app.words.is_empty() {
         let r = Rect::from_min_max(pos2(area.min.x, y), pos2(area.max.x, y + WORDS_H));
-        p.rect_filled(r, 0.0, Color32::from_rgb(30, 30, 34));
-        p.text(pos2(area.min.x + 10.0, r.center().y), egui::Align2::LEFT_CENTER, "💬  Words", small.clone(), Color32::from_gray(170));
-        let audio_off = app.scene.audio.as_ref().map_or(0.0, |a| a.offset);
-        let _ = audio_off;
-        for w in &app.words {
-            let (x0, x1) = (x_of(w.s), x_of(w.e));
-            if x1 < left || x0 > area.max.x {
-                continue;
-            }
-            let now = app.t >= w.s && app.t < w.e;
-            let wr = Rect::from_min_max(pos2(x0, y + 2.0), pos2(x1.max(x0 + 2.0), y + WORDS_H - 2.0));
-            clip.rect_filled(wr, 2.0, if now { Color32::from_rgb(120, 90, 50) } else { Color32::from_rgb(56, 54, 62) });
-            if tl.word.is_some_and(|k| std::ptr::eq(&app.words[k], w)) {
-                clip.rect_stroke(wr, 2.0, egui::Stroke::new(1.5f32, crate::ACCENT), egui::StrokeKind::Inside);
-            }
-            let wc = clip.with_clip_rect(wr.intersect(clip.clip_rect()));
-            wc.text(pos2(x0 + 3.0, wr.center().y), egui::Align2::LEFT_CENTER, &w.w, small.clone(), Color32::from_gray(225));
-        }
+        p.rect_filled(r, 0.0, Color32::from_rgb(24, 28, 30));
+        p.text(pos2(area.min.x + 10.0, r.center().y), egui::Align2::LEFT_CENTER, format!("{}  Words", egui_phosphor::regular::SUBTITLES), small.clone(), Color32::from_gray(170));
+        paint_words(app, &clip, left, area.max.x, y);
         y += WORDS_H;
     }
     if let Some(a) = &app.audio {
@@ -315,5 +300,65 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
             }
         }
         p.line_segment([pos2(area.min.x, r.max.y), pos2(area.max.x, r.max.y)], Stroke::new(1.0f32, Color32::from_rgb(20, 20, 22)));
+    }
+}
+
+/// The transcript as a ribbon: words grouped into phrases at the pauses.
+/// Zoomed out, a phrase is one pill with as much of its text as fits;
+/// zoomed in far enough that every word fits its own time, the words sit at
+/// their own starts. The spoken word gets an accent underline.
+fn paint_words(app: &App, p: &egui::Painter, left: f32, right: f32, y: f32) {
+    let tl = &app.tl;
+    let x_of = |t: f32| left + (t - tl.scroll_t) * tl.pps;
+    let font = egui::FontId::proportional(11.5);
+    let words = &app.words;
+    let (top, bot) = (y + 3.0, y + WORDS_H - 3.0);
+    let mut k = 0;
+    while k < words.len() {
+        let mut e = k;
+        while e + 1 < words.len() && words[e + 1].s - words[e].e < 0.18 {
+            e += 1;
+        }
+        let (x0, x1) = (x_of(words[k].s), x_of(words[e].e));
+        if x1 >= left && x0 <= right {
+            let live = app.t >= words[k].s && app.t < words[e].e;
+            let pill = Rect::from_min_max(pos2(x0, top), pos2(x1.max(x0 + 3.0), bot));
+            p.rect_filled(pill, 4.0, if live { Color32::from_rgb(58, 50, 40) } else { Color32::from_rgb(40, 44, 46) });
+            let pc = p.with_clip_rect(pill.shrink2(vec2(3.0, 0.0)).intersect(p.clip_rect()));
+            let fits = (k..=e).all(|i| {
+                let room = words.get(i + 1).filter(|_| i < e).map_or(words[i].e, |n| n.s) - words[i].s;
+                p.layout_no_wrap(words[i].w.clone(), font.clone(), Color32::WHITE).size().x + 6.0 <= room * tl.pps
+            });
+            if fits {
+                for i in k..=e {
+                    let w = &words[i];
+                    let now = app.t >= w.s && app.t < w.e;
+                    let col = if now { Color32::WHITE } else if live && w.e <= app.t { Color32::from_gray(215) } else { Color32::from_gray(160) };
+                    if i > k {
+                        pc.line_segment([pos2(x_of(w.s), top + 5.0), pos2(x_of(w.s), bot - 5.0)], Stroke::new(1.0f32, Color32::from_white_alpha(22)));
+                    }
+                    pc.text(pos2(x_of(w.s) + 3.0, pill.center().y - 0.5), egui::Align2::LEFT_CENTER, &w.w, font.clone(), col);
+                }
+            } else {
+                let text: Vec<&str> = words[k..=e].iter().map(|w| w.w.as_str()).collect();
+                let mut job = egui::text::LayoutJob::simple_singleline(text.join(" "), font.clone(), if live { Color32::from_gray(225) } else { Color32::from_gray(165) });
+                job.wrap = egui::text::TextWrapping { max_width: (pill.width() - 6.0).max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+                let g = p.layout_job(job);
+                if pill.width() > 14.0 {
+                    pc.galley(pos2(pill.min.x.max(left) + 4.0, pill.center().y - g.size().y / 2.0), g, Color32::WHITE);
+                }
+            }
+            for i in k..=e {
+                let w = &words[i];
+                let (a, b) = (x_of(w.s), x_of(w.e).max(x_of(w.s) + 2.0));
+                if app.t >= w.s && app.t < w.e {
+                    p.rect_filled(Rect::from_min_max(pos2(a, bot - 2.0), pos2(b, bot)), 1.0, crate::ACCENT);
+                }
+                if tl.word == Some(i) {
+                    p.rect_stroke(Rect::from_min_max(pos2(a, top), pos2(b, bot)), 3.0, Stroke::new(1.5f32, crate::ACCENT), egui::StrokeKind::Inside);
+                }
+            }
+        }
+        k = e + 1;
     }
 }

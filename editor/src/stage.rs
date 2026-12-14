@@ -35,6 +35,28 @@ struct Drag {
     start_rot: f32,
     anchor_screen: Pos2,
     start_pan: egui::Vec2,
+    /// With several clips selected, a move shifts each one's whole position
+    /// track (every key) instead of keying the playhead: their original keys.
+    group: Vec<(usize, Vec<Vec2>)>,
+}
+
+/// Shift a whole position track by d (all keys, or the constant).
+fn offset_track(app: &mut App, i: usize, orig: &[Vec2], d: Vec2) {
+    for (k, v) in app.scene.layers[i].transform.position.keys.iter_mut().zip(orig) {
+        k.v = [round2(v[0] + d[0]), round2(v[1] + d[1])];
+    }
+}
+
+fn group_of_selection(app: &App, lead: usize) -> Vec<(usize, Vec<Vec2>)> {
+    if app.tl.clips.len() < 2 || !app.tl.clips.contains(&lead) {
+        return vec![];
+    }
+    app.tl
+        .clips
+        .iter()
+        .filter(|&&i| i < app.scene.layers.len() && !app.scene.layers[i].locked)
+        .map(|&i| (i, app.scene.layers[i].transform.position.keys.iter().map(|k| k.v).collect()))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +207,9 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
             match (inside_sel && app.selected.map_or(false, |i| !app.scene.layers[i].locked), hit) {
                 (true, _) => kind = Some(Kind::Move),
                 (false, Some(h)) => {
+                    if !app.tl.clips.contains(&h) {
+                        app.tl.clips = vec![h];
+                    }
                     app.selected = Some(h);
                     layer = h;
                     kind = Some(Kind::Move);
@@ -209,6 +234,7 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 start_rot: l.transform.rotation.eval(app.t),
                 anchor_screen: view.to_screen(p.position),
                 start_pan: app.stage.pan,
+                group: if kind == Kind::Move { group_of_selection(app, layer) } else { vec![] },
             });
         }
     }
@@ -235,8 +261,15 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                     delta[1] += adj[1];
                     app.stage.guides = guides;
                 }
-                let v = [round2(d.start_pos[0] + delta[0]), round2(d.start_pos[1] + delta[1])];
-                app.scene.layers[d.layer].transform.position.set_at(t, v, eps, Ease::Smooth);
+                if d.group.is_empty() {
+                    let v = [round2(d.start_pos[0] + delta[0]), round2(d.start_pos[1] + delta[1])];
+                    app.scene.layers[d.layer].transform.position.set_at(t, v, eps, Ease::Smooth);
+                } else {
+                    let group = d.group.clone();
+                    for (i, orig) in &group {
+                        offset_track(app, *i, orig, delta);
+                    }
+                }
                 app.edited();
             }
             Kind::Scale => {
@@ -268,7 +301,30 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
     if resp.clicked() {
         if let Some(h) = hover {
             let below = if mods.alt { app.selected } else { None };
-            app.selected = pick(app, to_out(h), below).or(if mods.alt { pick(app, to_out(h), None) } else { None });
+            let hit = pick(app, to_out(h), below).or(if mods.alt { pick(app, to_out(h), None) } else { None });
+            match hit {
+                // shift/⌘-click adds or removes a clip from the selection
+                Some(i) if mods.shift || mods.command => {
+                    if let Some(k) = app.tl.clips.iter().position(|&c| c == i) {
+                        app.tl.clips.remove(k);
+                        app.selected = app.tl.clips.last().copied();
+                    } else {
+                        if let Some(s) = app.selected.filter(|s| !app.tl.clips.contains(s)) {
+                            app.tl.clips.push(s);
+                        }
+                        app.tl.clips.push(i);
+                        app.selected = Some(i);
+                    }
+                }
+                Some(i) => {
+                    app.selected = Some(i);
+                    app.tl.clips = vec![i];
+                }
+                None => {
+                    app.selected = None;
+                    app.tl.clips.clear();
+                }
+            }
         }
     }
 
@@ -291,7 +347,13 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                     d[1] += step
                 }
             });
-            if d != [0.0, 0.0] {
+            let group = group_of_selection(app, i);
+            if d != [0.0, 0.0] && !group.is_empty() {
+                for (j, orig) in &group {
+                    offset_track(app, *j, orig, d);
+                }
+                app.edited();
+            } else if d != [0.0, 0.0] {
                 let eps = app.frame_dt() * 0.5;
                 let tr = &mut app.scene.layers[i].transform.position;
                 let v = tr.eval(app.t);
@@ -316,6 +378,15 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         if let Some((c, _, _)) = layer_corners(app, hv) {
             let s: Vec<Pos2> = c.iter().map(|q| view.to_screen(*q)).collect();
             painter.add(egui::Shape::closed_line(s, Stroke::new(1.0f32, Color32::from_white_alpha(90))));
+        }
+    }
+    for &j in app.tl.clips.iter().filter(|&&j| Some(j) != app.selected && j < app.scene.layers.len()) {
+        if !app.scene.layers[j].visible_at(app.t) {
+            continue;
+        }
+        if let Some((c, _, _)) = layer_corners(app, j) {
+            let s: Vec<Pos2> = c.iter().map(|q| view.to_screen(*q)).collect();
+            painter.add(egui::Shape::closed_line(s, Stroke::new(1.0f32, ACCENT.gamma_multiply(0.7))));
         }
     }
     if let Some(i) = app.selected {
