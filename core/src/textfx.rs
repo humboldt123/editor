@@ -487,4 +487,17 @@ mod tests {
         let hide = Caret { hide_done: true, ..Caret::default() };
         assert!(!caret_on(&hide, 10.0, 10.0, 0.1));
     }
+
+    #[test]
+    fn tail_from_a_corner() {
+        let tl: Tail = serde_json::from_str(r#"{"to": [-44, 42], "root": [-92, -4], "from": "bottom_right", "width": 56}"#).unwrap();
+        let Some(TailShape::Wedge { base, tip }) = tail_shape(&tl, 300.0, 100.0, 1.0) else { panic!() };
+        assert_eq!(tip, [256.0, 142.0]);
+        assert_eq!(base, [[180.0, 86.0], [236.0, 86.0]]);
+        // top-left (the default) is unchanged
+        let tl: Tail = serde_json::from_str(r#"{"to": [50, 142], "root": [88, 96]}"#).unwrap();
+        assert!(serde_json::to_string(&tl).unwrap().find("from").is_none());
+        let Some(TailShape::Wedge { tip, .. }) = tail_shape(&tl, 300.0, 100.0, 1.0) else { panic!() };
+        assert_eq!(tip, [50.0, 142.0]);
+    }
 }

@@ -389,7 +389,18 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
         p.rect_filled(r, 0.0, Color32::from_rgb(26, 30, 32));
         let name = if a.is_mix() { "Mix" } else { a.path.rsplit('/').next().unwrap_or(&a.path) };
         let label = if a.is_mix() && a.busy() { format!("♪  {name} (mixing…)") } else if a.loading() { format!("♪  {name} (loading…)") } else if a.error.is_some() { format!("♪  {name} (error)") } else { format!("♪  {name}") };
-        p.text(pos2(area.min.x + 10.0, r.center().y), egui::Align2::LEFT_CENTER, label, small.clone(), Color32::from_gray(170));
+        // the music's cover art (or a placeholder) in the header
+        let music = if a.is_mix() { cutout_core::library::music_path(&app.scene).map(|m| m.to_string()) } else { Some(a.path.clone()) };
+        let tx = match music {
+            Some(m) => {
+                let c = Rect::from_min_size(pos2(area.min.x + 8.0, r.min.y + 6.0), egui::vec2(AUDIO_H - 12.0, AUDIO_H - 12.0));
+                crate::cover::paint(p, c, &app.assets.resolve(&m));
+                c.max.x + 8.0
+            }
+            None => area.min.x + 10.0,
+        };
+        let head = p.with_clip_rect(Rect::from_min_max(pos2(area.min.x, r.min.y), pos2(left - 4.0, r.max.y)));
+        head.text(pos2(tx, r.center().y), egui::Align2::LEFT_CENTER, label, small.clone(), Color32::from_gray(170));
         if let Some(d) = &a.data {
             let off = offset(app);
             let cy = r.center().y;

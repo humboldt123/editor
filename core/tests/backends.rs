@@ -161,7 +161,9 @@ fn cpu_and_gpu_agree_on_captions_and_bubbles() {
              "transform": {"position": [540, 500], "rotation": 3}},
             {"id": "thought", "type": "text", "text": "hmm", "font": "serif", "size": 80, "box": {"fill": [252, 250, 244, 255], "outline": [24, 20, 16, 255], "radius": 40},
              "tail": {"to": [40, 260], "kind": "dots"}, "transform": {"position": [300, 1000], "scale": 0.8}},
-            {"id": "captions", "type": "captions", "words": "scene", "clears": [2.5], "transform": {"position": [540, 1580]}}
+            {"id": "captions", "type": "captions", "words": "scene", "clears": [2.5], "transform": {"position": [540, 1580]}},
+            {"id": "right_tail", "type": "text", "text": "from the corner", "font": "mono", "size": 40, "box": {"fill": [250, 247, 238, 255], "outline": [24, 20, 16, 255], "radius": 30, "pad": [34, 24]},
+             "tail": {"to": [-44, 42], "root": [-92, -4], "from": "bottom_right", "width": 56}, "transform": {"position": [720, 1250]}}
         ]
     });
     let scene: Scene = serde_json::from_value(json).unwrap();

@@ -157,6 +157,8 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
     let size = vec2(cw * k, ch * k);
     let rect = Rect::from_center_size(avail.center() + app.stage.pan, size);
     let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+    // for drops from the Insert panel: where the canvas is on screen
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("stage_canvas"), (rect, k)));
 
     app.interacting = app.stage.drag.is_some() || app.playing.is_some();
     app.redraw();
