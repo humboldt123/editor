@@ -6,6 +6,7 @@
 use crate::anim::Track;
 use crate::scene::{Layer, LayerKind};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// What a layer shows outside its own rectangle when a zoom or drop exposes
 /// the canvas behind it.
@@ -28,33 +29,39 @@ impl Edge {
 
 /// One piece of a source, in source seconds: `[s, e]`, or `[s, e, lo, hi]`
 /// when the picture should hold inside [lo, hi] (the voice keeps playing).
+/// Start and end are f64: a take cut into dozens of pieces adds their
+/// lengths up, and f32 would drift the voice by samples a minute in.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "Vec<f32>", into = "Vec<f32>")]
+#[serde(try_from = "Vec<f64>", into = "Vec<f64>")]
 pub struct Clip {
-    pub s: f32,
-    pub e: f32,
+    pub s: f64,
+    pub e: f64,
     pub hold: Option<[f32; 2]>,
 }
-impl TryFrom<Vec<f32>> for Clip {
+impl TryFrom<Vec<f64>> for Clip {
     type Error = String;
-    fn try_from(v: Vec<f32>) -> Result<Clip, String> {
+    fn try_from(v: Vec<f64>) -> Result<Clip, String> {
         match v.as_slice() {
             [s, e] => Ok(Clip { s: *s, e: *e, hold: None }),
-            [s, e, lo, hi] => Ok(Clip { s: *s, e: *e, hold: Some([*lo, *hi]) }),
+            [s, e, lo, hi] => Ok(Clip { s: *s, e: *e, hold: Some([*lo as f32, *hi as f32]) }),
             _ => Err(format!("a clip is [start, end] or [start, end, hold_lo, hold_hi] in source seconds, got {v:?}")),
         }
     }
 }
-impl From<Clip> for Vec<f32> {
-    fn from(c: Clip) -> Vec<f32> {
+impl From<Clip> for Vec<f64> {
+    fn from(c: Clip) -> Vec<f64> {
         match c.hold {
-            Some([lo, hi]) => vec![c.s, c.e, lo, hi],
+            // the hold went through f32: write it back as that f32's shortest decimal
+            Some([lo, hi]) => vec![c.s, c.e, f32_to_f64(lo), f32_to_f64(hi)],
             None => vec![c.s, c.e],
         }
     }
 }
+fn f32_to_f64(v: f32) -> f64 {
+    v.to_string().parse().unwrap_or(v as f64)
+}
 impl Clip {
-    pub fn len(&self) -> f32 {
+    pub fn len(&self) -> f64 {
         (self.e - self.s).max(0.0)
     }
 }
@@ -121,10 +128,10 @@ pub fn integrate(tr: &Track<f32>, a: f32, b: f32) -> f32 {
 /// at scene time `t` in [t0, t1) the source is at `src + (t - t0) * rate`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceSpan {
-    pub t0: f32,
-    pub t1: f32,
-    pub src: f32,
-    pub rate: f32,
+    pub t0: f64,
+    pub t1: f64,
+    pub src: f64,
+    pub rate: f64,
 }
 
 impl Layer {
@@ -151,7 +158,7 @@ impl Layer {
         }
         let local = self.local_time(t)?;
         match &self.kind {
-            LayerKind::Baked(b) if !b.clips.is_empty() => clip_at(&b.clips, local, b.looped).map(|(src, _)| src),
+            LayerKind::Baked(b) if !b.clips.is_empty() => clip_at(&b.clips, local as f64, b.looped).map(|(src, _)| src as f32),
             _ => (local >= 0.0).then_some(local),
         }
     }
@@ -163,18 +170,19 @@ impl Layer {
     pub fn picture_time(&self, t: f32, fps: f32) -> f32 {
         let Some(local) = self.local_time(t) else { return 0.0 };
         let LayerKind::Baked(b) = &self.kind else { return local.max(0.0) };
-        let half = 0.5 / fps.max(1.0);
+        let half = 0.5 / fps.max(1.0) as f64;
         let mut src = if b.clips.is_empty() {
             local.max(0.0)
         } else {
-            let total: f32 = b.clips.iter().map(Clip::len).sum();
+            let total: f64 = b.clips.iter().map(Clip::len).sum();
+            let local = local as f64;
             let local = if b.looped && total > 0.0 { local.rem_euclid(total) } else { local };
             match clip_at(&b.clips, local, false) {
-                Some((src, k)) => hold(src, b.clips[k].hold),
-                None if local < 0.0 => hold(b.clips[0].s, b.clips[0].hold),
+                Some((src, k)) => hold(src as f32, b.clips[k].hold),
+                None if local < 0.0 => hold(b.clips[0].s as f32, b.clips[0].hold),
                 None => {
                     let c = b.clips.last().unwrap();
-                    hold((c.e - half).max(c.s), c.hold)
+                    hold((c.e - half).max(c.s) as f32, c.hold)
                 }
             }
         };
@@ -200,20 +208,21 @@ impl Layer {
     /// (one per clip piece crossed), for mixing a layer's audio in step with
     /// its picture. Empty outside in/out or past the end of the clip list.
     pub fn source_spans(&self, t0: f32, t1: f32) -> Vec<SourceSpan> {
-        let a = t0.max(self.t_in);
-        let b = self.t_out.map_or(t1, |o| t1.min(o));
+        let a = t0.max(self.t_in) as f64;
+        let b = self.t_out.map_or(t1, |o| t1.min(o)) as f64;
         let mut out = vec![];
         if b <= a {
             return out;
         }
         match &self.kind {
             LayerKind::Baked(bk) => {
-                let rate = bk.speed;
+                // in f64 throughout: the sample a clip lands on
+                let rate = bk.speed as f64;
+                let local_at = |t: f64| bk.start as f64 + (t - self.t_in as f64) * rate;
                 if bk.clips.is_empty() || rate <= 0.0 {
-                    if let Some(src) = self.local_time(a) {
-                        if rate <= 0.0 || src >= 0.0 {
-                            out.push(SourceSpan { t0: a, t1: b, src, rate });
-                        }
+                    let src = local_at(a);
+                    if rate <= 0.0 || src >= 0.0 {
+                        out.push(SourceSpan { t0: a, t1: b, src, rate });
                     }
                     return out;
                 }
@@ -222,8 +231,8 @@ impl Layer {
                     if cur >= b - 1e-6 {
                         break;
                     }
-                    let local = self.local_time(cur).unwrap();
-                    let total: f32 = bk.clips.iter().map(Clip::len).sum();
+                    let local = local_at(cur);
+                    let total: f64 = bk.clips.iter().map(Clip::len).sum();
                     let local = if bk.looped && total > 0.0 { local.rem_euclid(total) } else { local };
                     let Some((src, k)) = clip_at(&bk.clips, local, false) else {
                         if local < 0.0 {
@@ -240,8 +249,9 @@ impl Layer {
                 }
             }
             LayerKind::Comp(c) => {
+                let (a, b) = (a as f32, b as f32);
                 if !c.speed.is_animated() {
-                    out.push(SourceSpan { t0: a, t1: b, src: self.local_time(a).unwrap(), rate: c.speed.keys[0].v });
+                    out.push(SourceSpan { t0: a as f64, t1: b as f64, src: self.local_time(a).unwrap() as f64, rate: c.speed.keys[0].v as f64 });
                 } else {
                     // a time remap: short linear pieces
                     let step = 1.0 / 60.0;
@@ -249,7 +259,7 @@ impl Layer {
                     while cur < b - 1e-6 {
                         let end = b.min(cur + step);
                         let (s0, s1) = (self.local_time(cur).unwrap(), self.local_time(end).unwrap());
-                        out.push(SourceSpan { t0: cur, t1: end, src: s0, rate: (s1 - s0) / (end - cur) });
+                        out.push(SourceSpan { t0: cur as f64, t1: end as f64, src: s0 as f64, rate: ((s1 - s0) / (end - cur)) as f64 });
                         cur = end;
                     }
                 }
@@ -257,6 +267,98 @@ impl Layer {
             _ => {}
         }
         out
+    }
+}
+
+/// Where each source time sits in a file's decoded audio when its timestamps
+/// jump. A concatenated take can carry AAC packets that last 1 or 703 samples
+/// by their timestamps but still decode to 1024 (takes/iblis/selects.mp4 has
+/// 26, 396 ms in all): a plain decode then runs ahead of the timestamps, while
+/// ffmpeg's `-ss` and `atrim` find a time by timestamp. `index` maps the way
+/// atrim does: the first decoded frame (in decode order) whose timestamps
+/// reach past the time, and the offset into it; from there the samples play
+/// on in decode order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PtsMap {
+    /// Per decoded frame, in output samples: (timestamp from the first frame, first sample in the decode, length).
+    frames: Vec<(f64, f64, f64)>,
+}
+impl PtsMap {
+    /// From each decoded frame's (pts in seconds, samples at `rate`). None when
+    /// the timestamps run on without a jump (sample count and time agree).
+    pub fn from_frames(frames: &[(f64, u32)], rate: f64, out_rate: f64) -> Option<PtsMap> {
+        let first = frames.first()?.0;
+        let mut out = Vec::with_capacity(frames.len());
+        let (mut at, mut jumps) = (0.0, false);
+        for (k, &(pts, nb)) in frames.iter().enumerate() {
+            let p = (pts - first) * out_rate;
+            let len = nb as f64 * out_rate / rate;
+            if k > 0 && (p - at).abs() > 0.5 {
+                jumps = true;
+            }
+            out.push((p, at, len));
+            at += len;
+        }
+        jumps.then_some(PtsMap { frames: out })
+    }
+
+    /// Decoded-sample position (output rate) of source time `t` seconds.
+    pub fn index(&self, t: f64, out_rate: f64) -> f64 {
+        let target = t * out_rate;
+        // frames keep a rising start, so their ends rise too: the first that reaches past target
+        let k = self.frames.partition_point(|f| f.0 + f.2 <= target);
+        match self.frames.get(k) {
+            Some(&(p, start, _)) => start + (target - p).max(0.0),
+            None => {
+                let &(p, start, len) = self.frames.last().unwrap();
+                start + len + (target - p - len)
+            }
+        }
+    }
+
+    /// Total drift at the end: decoded samples past what the timestamps cover.
+    pub fn drift(&self) -> f64 {
+        let &(p, start, _) = self.frames.last().unwrap();
+        start - p
+    }
+
+    /// Probe `path` with ffprobe: packets first (cheap); only when their
+    /// durations vary or their timestamps jump, the decoded frames.
+    pub fn probe(path: &std::path::Path, out_rate: f64) -> anyhow::Result<Option<PtsMap>> {
+        use anyhow::Context;
+        let run = |entries: &str| -> anyhow::Result<String> {
+            let out = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "a:0", "-show_entries", entries, "-of", "compact=p=0"])
+                .arg(path)
+                .output()
+                .context("running ffprobe")?;
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let fields = |line: &str| -> HashMap<String, String> { line.split('|').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let (mut tb, mut rate) = (None, None);
+        let mut pk: Vec<(i64, i64)> = vec![];
+        for line in run("stream=time_base,sample_rate:packet=pts,duration")?.lines() {
+            let f = fields(line);
+            if let Some(t) = f.get("time_base") {
+                tb = t.split_once('/').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?));
+                rate = f.get("sample_rate").and_then(|r| r.parse::<f64>().ok());
+            } else if let (Some(Ok(p)), Some(Ok(d))) = (f.get("pts").map(|v| v.parse::<i64>()), f.get("duration").map(|v| v.parse::<i64>())) {
+                pk.push((p, d));
+            }
+        }
+        let (Some(tb), Some(rate)) = (tb, rate) else { return Ok(None) };
+        let steady = pk.len() < 2 || pk.windows(2).enumerate().all(|(k, w)| w[1].0 == w[0].0 + w[0].1 && (k + 2 == pk.len() || w[0].1 == pk[0].1));
+        if steady {
+            return Ok(None);
+        }
+        let mut frames = vec![];
+        for line in run("frame=pts,nb_samples")?.lines() {
+            let f = fields(line);
+            if let (Some(Ok(p)), Some(Ok(n))) = (f.get("pts").map(|v| v.parse::<i64>()), f.get("nb_samples").map(|v| v.parse::<u32>())) {
+                frames.push((p as f64 * tb, n));
+            }
+        }
+        Ok(PtsMap::from_frames(&frames, rate, out_rate))
     }
 }
 
@@ -269,8 +371,8 @@ fn hold(src: f32, h: Option<[f32; 2]>) -> f32 {
 
 /// Clip-list time -> (source time, clip index). None before 0 or past the end
 /// (unless looped).
-pub fn clip_at(clips: &[Clip], local: f32, looped: bool) -> Option<(f32, usize)> {
-    let total: f32 = clips.iter().map(Clip::len).sum();
+pub fn clip_at(clips: &[Clip], local: f64, looped: bool) -> Option<(f64, usize)> {
+    let total: f64 = clips.iter().map(Clip::len).sum();
     let local = if looped && total > 0.0 { local.rem_euclid(total) } else { local };
     if local < 0.0 {
         return None;
@@ -295,7 +397,7 @@ pub fn cut_times(layer: &Layer) -> Vec<f32> {
     let mut out = vec![];
     for c in &b.clips[..b.clips.len() - 1] {
         acc += c.len();
-        out.push(layer.t_in + (acc - b.start) / b.speed);
+        out.push(layer.t_in + ((acc - b.start as f64) / b.speed as f64) as f32);
     }
     out
 }
@@ -327,6 +429,20 @@ mod tests {
         // round trip keeps the compact array form
         let s = serde_json::to_string(&l.kind).unwrap();
         assert!(s.contains("[10.0,11.0]") && s.contains("[20.0,22.0,20.2,21.5]"), "{s}");
+    }
+
+    #[test]
+    fn pts_map_finds_times_like_atrim() {
+        // 1024-sample frames, the third stamped 1 sample after the second's start (it overlaps by 1023)
+        let fr = [(0.0, 1024), (1024.0 / 48000.0, 1024), (1025.0 / 48000.0, 1024), (2049.0 / 48000.0, 1024)];
+        let m = PtsMap::from_frames(&fr, 48000.0, 48000.0).unwrap();
+        assert_eq!(m.index(0.01, 48000.0), 480.0);
+        // 1500 by timestamp: the second frame (1024..2048 decoded) already reaches it
+        assert_eq!(m.index(1500.0 / 48000.0, 48000.0), 1500.0);
+        // 2100 by timestamp: the third frame (stamped 1025..2049) ends before it, so the fourth (decoded from 3072, stamped 2049)
+        assert_eq!(m.index(2100.0 / 48000.0, 48000.0), 3072.0 + 51.0);
+        assert_eq!(m.drift(), 1023.0);
+        assert!(PtsMap::from_frames(&[(0.0, 1024), (1024.0 / 48000.0, 1024)], 48000.0, 48000.0).is_none());
     }
 
     #[test]

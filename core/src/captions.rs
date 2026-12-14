@@ -5,7 +5,7 @@
 //! added word fades in over `fade_word` s. The box is a dark rectangle with a
 //! translucent white edge, centered on the layer's position (draft_reel puts
 //! it at x 540, y 1580). `clears` are times the line goes away (pockets with
-//! no voice).
+//! no voice); `breaks` are times a new line must start (row starts).
 
 use crate::anim::Vec2;
 use crate::assets::Assets;
@@ -81,6 +81,11 @@ pub struct CaptionsSpec {
     /// Scene times the line clears.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clears: Vec<f32>,
+    /// Scene times a new line starts: the first word at or after each starts
+    /// one, whatever the line held (draft_reel and edit.py caption each row
+    /// on its own, so a row's first word never joins the last row's line).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breaks: Vec<f32>,
 }
 fn d_max() -> usize {
     22
@@ -168,14 +173,29 @@ pub fn groups(wt: &[(f32, String)], max_chars: usize) -> Vec<(f32, String)> {
     ev
 }
 
-/// Every caption event: (time, the line from then on; "" = cleared).
+/// Every caption event: (time, the line from then on; "" = cleared). Words
+/// are captioned in runs split at `breaks`, each like a Python row: quotes
+/// paired over the run's words joined, lines grouped from scratch.
 pub fn events(words: &[Word], spec: &CaptionsSpec) -> Vec<(f32, String)> {
     let ws: Vec<&Word> = words.iter().filter(|w| !w.w.trim().is_empty()).collect();
-    let joined = ws.iter().map(|w| w.w.trim()).collect::<Vec<_>>().join(" ");
-    let sq = smart_quotes(&joined);
-    let sq: Vec<&str> = sq.split_whitespace().collect();
-    let wt: Vec<(f32, String)> = ws.iter().enumerate().map(|(i, w)| (w.s, if sq.len() == ws.len() { sq[i].to_string() } else { smart_quotes(w.w.trim()) })).collect();
-    let mut ev = groups(&wt, spec.max_chars.max(1));
+    let mut breaks = spec.breaks.clone();
+    breaks.sort_by(f32::total_cmp);
+    // which run a word is in: how many breaks are at or before it (a break is a
+    // row's first word time, rounded, so it counts from a millisecond early)
+    let run = |w: &Word| breaks.partition_point(|&b| b <= w.s + 1e-3);
+    let mut ev = vec![];
+    let mut i = 0;
+    while i < ws.len() {
+        let r = run(ws[i]);
+        let j = i + ws[i..].iter().take_while(|w| run(w) == r).count();
+        let seg = &ws[i..j];
+        let joined = seg.iter().map(|w| w.w.trim()).collect::<Vec<_>>().join(" ");
+        let sq = smart_quotes(&joined);
+        let sq: Vec<&str> = sq.split_whitespace().collect();
+        let wt: Vec<(f32, String)> = seg.iter().enumerate().map(|(k, w)| (w.s, if sq.len() == seg.len() { sq[k].to_string() } else { smart_quotes(w.w.trim()) })).collect();
+        ev.extend(groups(&wt, spec.max_chars.max(1)));
+        i = j;
+    }
     ev.extend(spec.clears.iter().map(|&t| (t, String::new())));
     ev.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     ev
@@ -278,6 +298,7 @@ pub fn layer_tex(scene: &Scene, assets: &mut Assets, layer: &Layer, spec: &Capti
     let mut look = spec.clone();
     look.words = CaptionWords::default();
     look.clears.clear();
+    look.breaks.clear();
     let style = serde_json::to_string(&(&look.font, look.size, look.color, look.fill, look.outline, look.outline_width, look.radius, look.pad, &layer.sticker, &layer.shadow, &layer.glow))?;
     let key = format!("cap|{style}|{:?}|{}|{}", st.text, st.prev, st.word_alpha);
     let tex = assets.cached_or_build(&key, |a| build(a, layer, spec, &st)).map_err(|e| anyhow!("layer \"{}\": {e:#}", layer.id))?;
@@ -404,6 +425,24 @@ mod tests {
         let ev = groups(&wt(&[(0.0, "According"), (0.2, "to"), (0.4, "Google"), (0.6, "DeepMind’s"), (0.9, "report."), (1.2, "Then")]), 22);
         let texts: Vec<&str> = ev.iter().map(|e| e.1.as_str()).collect();
         assert_eq!(texts, ["According", "According to", "According to Google", "DeepMind’s", "DeepMind’s report.", "Then"]);
+    }
+    #[test]
+    fn breaks_start_new_lines() {
+        let words: Vec<Word> = [(1.0, "one"), (1.2, "story"), (1.4, "in"), (1.6, "which"), (2.0, "men"), (2.3, "are"), (2.6, "building")]
+            .iter()
+            .map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.15 })
+            .collect();
+        let plain = events(&words, &CaptionsSpec::default());
+        assert_eq!(plain[4].1, "one story in which men");
+        // a break at 1.9996 (a rounded row start) puts "men" on a fresh line
+        let spec = CaptionsSpec { breaks: vec![1.9996], ..Default::default() };
+        let texts: Vec<String> = events(&words, &spec).into_iter().map(|e| e.1).collect();
+        assert_eq!(texts, ["one", "one story", "one story in", "one story in which", "men", "men are", "men are building"]);
+        // quotes pair within a row: a quote opened in one row and closed in the next stay as each row reads them
+        let q: Vec<Word> = [(0.0, "\"Stop"), (1.0, "it\"")].iter().map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.1 }).collect();
+        let spec = CaptionsSpec { breaks: vec![1.0], ..Default::default() };
+        let texts: Vec<String> = events(&q, &spec).into_iter().map(|e| e.1).collect();
+        assert_eq!(texts, ["\u{201c}Stop", "it\u{201d}"]);
     }
     #[test]
     fn quotes() {
