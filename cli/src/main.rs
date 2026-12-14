@@ -233,6 +233,29 @@ fn check(a: &Args) -> Result<()> {
                 warnings.push(format!("{}: key at {t:.2}s is outside 0..{:.2}s", l.id, scene.duration));
             }
         }
+        if l.perspective < 100.0 {
+            warnings.push(format!("{}: perspective {} px is very short (kit.py uses 2200)", l.id, l.perspective));
+        }
+        if let LayerKind::Image(s) = &l.kind {
+            let dims = assets.source(&assets.resolve(&s.path)).ok().map(|i| (i.width() as f32, i.height() as f32));
+            for (n, m) in s.marks.iter().enumerate() {
+                if m.boxes.is_empty() {
+                    warnings.push(format!("{}: highlight {} has no boxes", l.id, n + 1));
+                }
+                for b in &m.boxes {
+                    if b[2] <= 0.0 || b[3] <= 0.0 {
+                        problems.push(format!("{}: highlight {} box {b:?} has no area", l.id, n + 1));
+                    } else if let Some((w, h)) = dims {
+                        if b[0] < 0.0 || b[1] < 0.0 || b[0] + b[2] > w + 0.5 || b[1] + b[3] > h + 0.5 {
+                            warnings.push(format!("{}: highlight {} box {b:?} leaves the {w}x{h} image", l.id, n + 1));
+                        }
+                    }
+                }
+                if m.progress.keys.iter().any(|k| !(0.0..=1.0).contains(&k.v)) {
+                    warnings.push(format!("{}: highlight {} progress outside 0..1 (clamped)", l.id, n + 1));
+                }
+            }
+        }
         if let LayerKind::Text(s) = &l.kind {
             let all = std::iter::once(s.text.as_str()).chain(s.lines.iter().map(|l| l.text.as_str()));
             for txt in all {

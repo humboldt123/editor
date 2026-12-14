@@ -27,7 +27,13 @@ file; video frames are pulled once into `renders/cache/baked/`). Every layer has
 keyframed position, scale, rotation, anchor, opacity and z, `in`/`out`, a
 timeline `track` and optional `group`, sticker outline, drop shadow, `wobble`
 and `shake`, and a `grade` (brightness, contrast, saturation, tint toward
-`tint_color`, all keyframeable, applied at draw time). Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
+`tint_color`, all keyframeable, applied at draw time). `transform.yaw` and
+`transform.pitch` (degrees) turn a layer in 3D about its anchor, seen in
+perspective (kit.py `card_quad`; layer `perspective` = focal length, default
+2200; `edge_shade`, default 0.3, darkens it by |sin yaw| edge-on), so card
+flips need no baked frames; the shadow follows the turned card. Image layers
+take `marks`: highlighter sweeps (`{"boxes": [[x, y, w, h], ...], "progress":
+0..1 track, "color", "seed"}`, boxes in source px, kit.py `highlight`). Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
 hold in out inout smooth back` or `{"bezier": [x1, y1, x2, y2]}`; a key's ease
 shapes the move leaving it. Defined in `core/src/scene.rs` and `core/src/anim.rs`.
 
@@ -48,6 +54,10 @@ straight quotes and text in the bottom 20%.
 - **Words:** click a caption word to edit it in the inspector, drag it or its
   edges to retime, double-click for the whole transcript as text. Saved back
   to the words file with the scene.
+- **3D and highlights:** Transform › 3D has yaw, pitch, focal length and edge
+  shade (the stage box follows the turned card). An image's Highlight list
+  edits boxes numerically; with the Mark tool (M) drag over a line on the
+  stage to add a box. Progress keys get timeline rows.
 - **Export** renders the current state with audio to `renders/cutout/<name>.mp4`.
 - **Claude panel (⌘J):** runs `claude -p` in the project root on the open
   scene, resuming one session per scene

@@ -74,9 +74,28 @@ fn trilinear<const CH: usize>(levels: &[Level], u: f32, v: f32, lod: f32) -> [f3
     o
 }
 
-/// Bounding box in output px of the texture rect under m (plus an offset), clipped.
-fn bbox(m: &crate::plan::Affine, tw: f32, th: f32, off: [f32; 2], w: u32, h: u32) -> Option<(usize, usize, usize, usize)> {
-    let pts = [m.apply([0.0, 0.0]), m.apply([tw, 0.0]), m.apply([0.0, th]), m.apply([tw, th])];
+/// Output px -> (u, v) in 0..1 texture coordinates and the mip level there:
+/// the item's affine, or its homography for layers turned in 3D.
+#[inline]
+fn tex_coord(it: &crate::plan::DrawItem, x: f32, y: f32, tw: f32, th: f32) -> Option<(f32, f32, f32)> {
+    match &it.h {
+        None => {
+            let p = it.inv.apply([x, y]);
+            Some((p[0] / tw, p[1] / th, it.lod))
+        }
+        Some((_, hi)) => {
+            let q = hi.apply3([x, y]);
+            if q[2] <= 1e-9 {
+                return None;
+            }
+            Some((q[0] / q[2] / tw, q[1] / q[2] / th, hi.lod_at([x, y])))
+        }
+    }
+}
+
+/// Bounding box in output px of the item's texture rect (plus an offset), clipped.
+fn bbox(it: &crate::plan::DrawItem, off: [f32; 2], w: u32, h: u32) -> Option<(usize, usize, usize, usize)> {
+    let pts = it.corners()?;
     let x0 = pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) + off[0] - 1.0;
     let x1 = pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max) + off[0] + 1.0;
     let y0 = pts.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) + off[1] - 1.0;
@@ -137,20 +156,18 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
     for it in &plan.items {
         let tex = &it.tex;
         let (tw, th) = (tex.w as f32, tex.h as f32);
-        let inv = it.inv;
         let op = it.opacity;
         // shadow first, offset in output space
         if let (Some(sd), Some(sl)) = (&it.shadow, &tex.shadow) {
-            if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, sd.offset, w, h) {
+            if let Some((x0, y0, x1, y1)) = bbox(it, sd.offset, w, h) {
                 let k = sd.alpha * op;
                 buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
                     for x in x0..x1 {
-                        let p = inv.apply([x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1]]);
-                        let (u, v) = (p[0] / tw, p[1] / th);
+                        let Some((u, v, lod)) = tex_coord(it, x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1], tw, th) else { continue };
                         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                             continue;
                         }
-                        let a = trilinear::<1>(sl, u, v, it.lod)[0] / 255.0 * k;
+                        let a = trilinear::<1>(sl, u, v, lod)[0] / 255.0 * k;
                         if a <= 0.0 {
                             continue;
                         }
@@ -163,15 +180,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                 });
             }
         }
-        if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, [0.0, 0.0], w, h) {
+        if let Some((x0, y0, x1, y1)) = bbox(it, [0.0, 0.0], w, h) {
             buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
                 for x in x0..x1 {
-                    let p = inv.apply([x as f32 + 0.5, y as f32 + 0.5]);
-                    let (u, v) = (p[0] / tw, p[1] / th);
+                    let Some((u, v, lod)) = tex_coord(it, x as f32 + 0.5, y as f32 + 0.5, tw, th) else { continue };
                     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         continue;
                     }
-                    let s = trilinear::<4>(&tex.levels, u, v, it.lod);
+                    let s = trilinear::<4>(&tex.levels, u, v, lod);
                     let a = s[3] / 255.0 * op;
                     if a <= 0.0 {
                         continue;
@@ -182,6 +198,11 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                         let c = crate::scene::grade_rgb([s[0] / sa, s[1] / sa, s[2] / sa], g);
                         for k in 0..3 {
                             s[k] = c[k] * sa;
+                        }
+                    }
+                    if it.shade > 0.0 {
+                        for k in 0..3 {
+                            s[k] *= 1.0 - it.shade;
                         }
                     }
                     let d = &mut row[x];

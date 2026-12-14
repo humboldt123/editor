@@ -168,6 +168,12 @@ pub struct Layer {
     pub wobble: Vec<Wobble>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shake: Vec<Shake>,
+    /// Focal length in px for `transform.yaw`/`pitch` (kit.py card_quad f=2200).
+    #[serde(default = "d_focal", skip_serializing_if = "is_focal")]
+    pub perspective: f32,
+    /// How much a yawed layer darkens edge-on: rgb *= 1 - edge_shade * |sin yaw|.
+    #[serde(default = "d_edge_shade", skip_serializing_if = "is_edge_shade")]
+    pub edge_shade: f32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hidden: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -217,6 +223,9 @@ pub struct ImageSpec {
     pub flip_x: bool,
     #[serde(default, skip_serializing_if = "Adjust::is_identity")]
     pub adjust: Adjust,
+    /// Highlighter sweeps over line boxes, drawn into the texture.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::marks::Mark>,
 }
 
 /// Static colour adjustments, baked into the texture once.
@@ -355,6 +364,28 @@ pub struct Transform {
     /// Draw order: higher is in front. Ties keep list order.
     #[serde(default = "zero_track")]
     pub z: Track<f32>,
+    /// Degrees of 3D turn about the vertical axis through the anchor, seen
+    /// in perspective (kit.py card_quad; see Layer::perspective).
+    #[serde(default = "zero_track", skip_serializing_if = "is_zero_track")]
+    pub yaw: Track<f32>,
+    /// Degrees of 3D tilt about the horizontal axis through the anchor.
+    #[serde(default = "zero_track", skip_serializing_if = "is_zero_track")]
+    pub pitch: Track<f32>,
+}
+fn is_zero_track(t: &Track<f32>) -> bool {
+    t.keys.iter().all(|k| k.v == 0.0)
+}
+fn d_focal() -> f32 {
+    2200.0
+}
+fn is_focal(v: &f32) -> bool {
+    *v == 2200.0
+}
+fn d_edge_shade() -> f32 {
+    0.3
+}
+fn is_edge_shade(v: &f32) -> bool {
+    *v == 0.3
 }
 /// Per-layer color: brightness and contrast, saturation (0 = grey), and a mix
 /// toward `tint_color` (0..1; subliminal's `tinted()`). All keyframeable.
@@ -420,6 +451,8 @@ impl Default for Transform {
             anchor: centre_track(),
             opacity: one_track(),
             z: zero_track(),
+            yaw: zero_track(),
+            pitch: zero_track(),
         }
     }
 }

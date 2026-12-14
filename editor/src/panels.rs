@@ -731,6 +731,15 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         ch |= row_f32(ui, "Opacity", &mut tr.opacity, t, eps, 0.01, 0.0..=1.0);
         ch |= row_vec2(ui, "Anchor", &mut tr.anchor, t, eps, 0.005);
         ch |= row_f32(ui, "Z order", &mut tr.z, t, eps, 0.1, -100.0..=100.0);
+        let turned = tr.yaw.keys.iter().chain(&tr.pitch.keys).any(|k| k.v != 0.0);
+        egui::CollapsingHeader::new(RichText::new("3D").size(11.0).color(T_SUBDUED)).id_salt("3d").default_open(turned).show(ui, |ui| {
+            ch |= row_f32(ui, "Yaw", &mut tr.yaw, t, eps, 0.25, -180.0..=180.0);
+            ch |= row_f32(ui, "Pitch", &mut tr.pitch, t, eps, 0.25, -180.0..=180.0);
+            ch |= num(ui, "Focal (px)", &mut l.perspective, 10.0);
+            l.perspective = l.perspective.clamp(100.0, 100000.0);
+            ch |= num(ui, "Edge shade", &mut l.edge_shade, 0.01);
+            l.edge_shade = l.edge_shade.clamp(0.0, 1.0);
+        });
     });
     let (icon, name) = match &l.kind {
         LayerKind::Image(_) => (ph::IMAGE, "Image"),
@@ -868,6 +877,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                 });
             }
             ch |= adjust_ui(ui, &mut s.adjust);
+            ch |= marks_ui(ui, &mut s.marks, t, eps);
         }
         LayerKind::Solid(s) => {
             ch |= color_row(ui, "Color", &mut s.color);
@@ -957,5 +967,67 @@ fn adjust_ui(ui: &mut egui::Ui, a: &mut Adjust) -> bool {
     ch |= num(ui, "Brightness", &mut a.brightness, 0.01);
     ch |= num(ui, "Saturation", &mut a.saturation, 0.01);
     ch |= num(ui, "Vignette", &mut a.vignette, 0.01);
+    ch
+}
+
+/// Highlighter marks on an image: each sweeps its line boxes (source px) left
+/// to right as its progress goes 0 → 1. Boxes can also be dragged out on the
+/// stage with the Mark tool.
+fn marks_ui(ui: &mut egui::Ui, marks: &mut Vec<cutout_core::marks::Mark>, t: f32, eps: f32) -> bool {
+    let mut ch = false;
+    let mut del_mark = None;
+    for (n, m) in marks.iter_mut().enumerate() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(format!("{}  Highlight {}", ph::HIGHLIGHTER, n + 1)).size(12.0).color(T_DEFAULT));
+            if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).on_hover_text("Remove this highlight").clicked() {
+                del_mark = Some(n);
+            }
+        });
+        ch |= row_f32(ui, "Progress", &mut m.progress, t, eps, 0.01, 0.0..=1.0);
+        ch |= rgb_row(ui, "Color", &mut m.color);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Seed");
+            ch |= ui.add_sized([86.0, 20.0], egui::DragValue::new(&mut m.seed)).changed();
+        });
+        let mut del = None;
+        for (k, b) in m.boxes.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.add_space(24.0);
+                for (v, p) in b.iter_mut().zip(["x ", "y ", "w ", "h "]) {
+                    ch |= ui.add_sized([48.0, 20.0], egui::DragValue::new(v).prefix(p).speed(1.0).max_decimals(1)).changed();
+                }
+                if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).on_hover_text("Remove this box").clicked() {
+                    del = Some(k);
+                }
+            });
+        }
+        if let Some(k) = del {
+            m.boxes.remove(k);
+            ch = true;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            if ui.button(format!("{}  Box", ph::PLUS)).on_hover_text("A line box below the last one").clicked() {
+                let nb = m.boxes.last().map_or([0.0, 0.0, 400.0, 50.0], |b| [b[0], b[1] + b[3], b[2], b[3]]);
+                m.boxes.push(nb);
+                ch = true;
+            }
+        });
+    }
+    if let Some(n) = del_mark {
+        marks.remove(n);
+        ch = true;
+    }
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        if ui.button(format!("{}  Highlight", ph::PLUS)).on_hover_text("Highlighter over line boxes (draw them on the stage with the Mark tool, M)").clicked() {
+            marks.push(cutout_core::marks::Mark::new(vec![]));
+            ch = true;
+        }
+    });
     ch
 }
