@@ -3,12 +3,14 @@
 
 pub mod anim;
 pub mod assets;
+pub mod captions;
 pub mod cpu;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod plan;
 pub mod raster;
 pub mod scene;
+pub mod textfx;
 pub mod words;
 
 pub use anim::{Ease, Key, Track, Vec2};

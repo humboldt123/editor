@@ -322,7 +322,7 @@ pub fn add_video(app: &mut App) {
 
 // ---------------------------------------------------------------- inspector
 
-const LABEL_W: f32 = 74.0;
+pub(crate) const LABEL_W: f32 = 74.0;
 
 /// Ask the app to move the playhead (from widgets that can't reach `App`).
 fn request_jump(ui: &egui::Ui, t: f32) {
@@ -332,7 +332,7 @@ pub fn take_jump(ctx: &egui::Context) -> Option<f32> {
     ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::new("jump_t")))
 }
 
-fn label(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn label(ui: &mut egui::Ui, text: &str) {
     ui.add_sized([LABEL_W, 20.0], egui::Label::new(RichText::new(text).color(T_SUBDUED).size(11.5)).truncate());
 }
 
@@ -387,11 +387,11 @@ fn key_nav<T: cutout_core::anim::Lerp + PartialEq>(ui: &mut egui::Ui, tr: &mut T
     changed
 }
 
-fn field<'a>(v: &'a mut f32, speed: f64, prefix: &str) -> egui::DragValue<'a> {
+pub(crate) fn field<'a>(v: &'a mut f32, speed: f64, prefix: &str) -> egui::DragValue<'a> {
     egui::DragValue::new(v).speed(speed).max_decimals(3).prefix(prefix)
 }
 
-fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>) -> bool {
+pub(crate) fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>) -> bool {
     let mut ch = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -466,7 +466,7 @@ fn dial(ui: &mut egui::Ui, deg: &mut f32) -> bool {
 }
 
 /// An iOS-style switch with a label column, for on/off settings.
-fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
+pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
@@ -485,7 +485,7 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     .inner
 }
 
-fn color_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 4]) -> bool {
+pub(crate) fn color_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 4]) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -510,7 +510,7 @@ fn rgb_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 3]) -> bool {
     .inner
 }
 
-fn num(ui: &mut egui::Ui, name: &str, v: &mut f32, speed: f64) -> bool {
+pub(crate) fn num(ui: &mut egui::Ui, name: &str, v: &mut f32, speed: f64) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -667,7 +667,7 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
     ch
 }
 
-fn path_row(ui: &mut egui::Ui, icon: &str, name: &str, cur: Option<String>, root: &std::path::Path, exts: &[&str], mut set: impl FnMut(Option<String>)) -> bool {
+pub(crate) fn path_row(ui: &mut egui::Ui, icon: &str, name: &str, cur: Option<String>, root: &std::path::Path, exts: &[&str], mut set: impl FnMut(Option<String>)) -> bool {
     let mut ch = false;
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -737,6 +737,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Solid(_) => (ph::SQUARE, "Solid"),
         LayerKind::Text(_) => (ph::TEXT_T, "Text"),
         LayerKind::Baked(_) => (ph::FILM_STRIP, "Frames"),
+        LayerKind::Captions(_) => (ph::SUBTITLES, "Captions"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -938,6 +939,10 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             if let Some(v) = &mut s.value {
                 ch |= row_f32(ui, "Value", v, t, eps, 1.0, -1e9..=1e9);
             }
+            ch |= crate::captions_ui::text_extras(ui, s, t, eps);
+        }
+        LayerKind::Captions(c) => {
+            ch |= crate::captions_ui::captions_inspector(ui, c, root, t);
         }
         LayerKind::Baked(s) => {
             ui.label(RichText::new(&s.path).weak());

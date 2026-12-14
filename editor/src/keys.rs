@@ -5,7 +5,7 @@ use cutout_core::anim::{Ease, Key, Track};
 use cutout_core::{Layer, LayerKind, Scene};
 use serde::{de::DeserializeOwned, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PropId {
     Position,
     Scale,
@@ -20,6 +20,12 @@ pub enum PropId {
     Contrast,
     Saturation,
     Tint,
+    /// Text typewriter: characters shown.
+    Reveal,
+    /// Bubble tail growth.
+    Tail,
+    /// Highlighter mark k's sweep.
+    Mark(usize),
 }
 
 impl PropId {
@@ -38,6 +44,9 @@ impl PropId {
             PropId::Contrast => "Contrast",
             PropId::Saturation => "Saturation",
             PropId::Tint => "Tint",
+            PropId::Reveal => "Typed",
+            PropId::Tail => "Tail",
+            PropId::Mark(_) => "Highlight",
         }
     }
 }
@@ -146,6 +155,13 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
         if t.value.is_some() {
             v.push(PropId::Value);
         }
+        if t.reveal.is_some() {
+            v.push(PropId::Reveal);
+        }
+        if t.tail.is_some() {
+            v.push(PropId::Tail);
+        }
+        v.extend((0..t.marks.len()).map(PropId::Mark));
     }
     if l.grade.is_some() {
         v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
@@ -186,6 +202,15 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
         PropId::Contrast => &l.grade.as_ref()?.contrast,
         PropId::Saturation => &l.grade.as_ref()?.saturation,
         PropId::Tint => &l.grade.as_ref()?.tint,
+        PropId::Reveal | PropId::Tail | PropId::Mark(_) => match &l.kind {
+            LayerKind::Text(t) => match p {
+                PropId::Reveal => t.reveal.as_ref()?,
+                PropId::Tail => &t.tail.as_ref()?.progress,
+                PropId::Mark(k) => &t.marks.get(k)?.progress,
+                _ => return None,
+            },
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -204,6 +229,7 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         PropId::Contrast => return Some(&mut l.grade.as_mut()?.contrast),
         PropId::Saturation => return Some(&mut l.grade.as_mut()?.saturation),
         PropId::Tint => return Some(&mut l.grade.as_mut()?.tint),
+        PropId::Reveal | PropId::Tail | PropId::Mark(_) => return text_fx_track(l, p).map(|t| t as &mut dyn KeyOps),
         _ => {}
     }
     let tr = &mut l.transform;
@@ -241,4 +267,29 @@ pub fn all_keys(s: &Scene) -> Vec<(KeyRef, f32)> {
         push(i, props_of(l));
     }
     out
+}
+
+/// A text layer's typewriter, tail or highlight track.
+pub fn text_fx_track(l: &mut Layer, p: PropId) -> Option<&mut Track<f32>> {
+    let LayerKind::Text(t) = &mut l.kind else { return None };
+    match p {
+        PropId::Reveal => t.reveal.as_mut(),
+        PropId::Tail => t.tail.as_mut().map(|tl| &mut tl.progress),
+        PropId::Mark(k) => t.marks.get_mut(k).map(|m| &mut m.progress),
+        _ => None,
+    }
+}
+
+/// Every typewriter/tail/highlight track of a layer (to move with its clip).
+pub fn text_fx_tracks(l: &mut Layer) -> Vec<&mut Track<f32>> {
+    let LayerKind::Text(t) = &mut l.kind else { return vec![] };
+    let mut v: Vec<&mut Track<f32>> = vec![];
+    if let Some(r) = &mut t.reveal {
+        v.push(r);
+    }
+    if let Some(tl) = &mut t.tail {
+        v.push(&mut tl.progress);
+    }
+    v.extend(t.marks.iter_mut().map(|m| &mut m.progress));
+    v
 }

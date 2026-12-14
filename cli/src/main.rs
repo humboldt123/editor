@@ -240,10 +240,39 @@ fn check(a: &Args) -> Result<()> {
                     warnings.push(format!("{}: straight \" in \"{txt}\": use “ ” (curly quotes rule)", l.id));
                 }
             }
+            let n = cutout_core::Assets::text_at(s, 0.0).0.chars().count().max(s.lines.iter().map(|l| l.text.chars().count() + 1).sum::<usize>());
+            for m in &s.marks {
+                if m.range[0] >= m.range[1] || m.range[1] > n {
+                    problems.push(format!("{}: highlight range {:?} is outside the text's {n} characters", l.id, m.range));
+                }
+            }
+            if s.wrap.map_or(false, |w| w <= 0.0) {
+                problems.push(format!("{}: wrap width must be positive", l.id));
+            }
+            if s.tail.is_some() && s.bx.is_none() {
+                warnings.push(format!("{}: a bubble tail draws in the box's colors, but there is no box", l.id));
+            }
             // Instagram UI covers the bottom ~20%
             for k in &tr.position.keys {
                 if k.v[1] > scene.height as f32 * 0.8 && l.t_out.map_or(true, |o| k.t < o) && k.t >= l.t_in {
                     warnings.push(format!("{}: text at y={:.0} (t={:.2}s) is in the bottom 20% that Reels covers", l.id, k.v[1], k.t));
+                }
+            }
+        }
+    }
+    for l in &scene.layers {
+        if let LayerKind::Captions(c) = &l.kind {
+            if c.max_chars == 0 {
+                problems.push(format!("{}: max_chars must be at least 1", l.id));
+            }
+            match cutout_core::captions::words_for(&scene, &assets, c) {
+                Ok(w) if w.is_empty() => warnings.push(format!("{}: captions have no words (set the scene's words or a words file)", l.id)),
+                Ok(_) => {}
+                Err(e) => problems.push(format!("{}: {e:#}", l.id)),
+            }
+            for &t in &c.clears {
+                if t < 0.0 || t > scene.duration + 1e-3 {
+                    warnings.push(format!("{}: clear at {t:.2}s is outside 0..{:.2}s", l.id, scene.duration));
                 }
             }
         }

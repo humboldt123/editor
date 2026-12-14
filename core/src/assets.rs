@@ -31,6 +31,8 @@ pub struct Assets {
     /// Last texture shown per layer id, shown while a new one builds.
     stale: HashMap<String, (String, Arc<Tex>)>,
     fresh: bool,
+    /// Caption words: files cached by mtime, plus the editor's live copy of the scene's words.
+    pub captions: crate::captions::Cache,
 }
 
 /// Returned (inside anyhow) while a video's frames are still being extracted.
@@ -62,6 +64,7 @@ impl Assets {
             failed: HashMap::new(),
             stale: HashMap::new(),
             fresh: false,
+            captions: Default::default(),
         }
     }
 
@@ -279,13 +282,14 @@ impl Assets {
                 let (a, b) = Self::text_at(s, t);
                 let mut s2 = s.clone();
                 s2.value = None;
-                format!("text|{}|{a:?}|{b:?}|{style}", serde_json::to_string(&s2)?)
+                format!("text|{}|{a:?}|{b:?}|{style}{}", serde_json::to_string(&s2)?, crate::textfx::key_state(s, t))
             }
             LayerKind::Baked(s) => {
                 let seq = self.sequence(&self.resolve(&s.path), s.fps)?;
                 let i = Self::baked_frame(s, layer, t, seq.len());
                 format!("baked|{}|{}|{style}", seq[i].display(), i)
             }
+            LayerKind::Captions(_) => anyhow::bail!("caption textures are keyed per frame by captions::layer_tex"),
         })
     }
 
@@ -388,7 +392,7 @@ impl Assets {
         p.ceil() as u32
     }
 
-    fn finish(layer: &Layer, mut img: RgbaImage, origin: [f32; 2], size: [f32; 2]) -> Tex {
+    pub(crate) fn finish(layer: &Layer, mut img: RgbaImage, origin: [f32; 2], size: [f32; 2]) -> Tex {
         let p = Self::pad_for(layer);
         img = raster::pad(&img, p);
         if let Some(s) = &layer.sticker {
@@ -409,6 +413,7 @@ impl Assets {
                 let size = [img.width() as f32, img.height() as f32];
                 Ok(Self::finish(layer, (*img).clone(), [0.0, 0.0], size))
             }
+            LayerKind::Captions(_) => Err(anyhow!("captions are built by captions::layer_tex")),
         }
     }
 
@@ -447,56 +452,20 @@ impl Assets {
     }
 
     fn build_text(&self, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex> {
-        let (text, lines_text) = Self::text_at(s, t);
-        struct L {
-            text: String,
-            font: ab_glyph::FontArc,
-            size: f32,
-            color: crate::scene::Rgba,
+        crate::textfx::build(self, layer, s, t)
+    }
+
+    /// A texture from the cache, or built now and cached under `key`.
+    pub(crate) fn cached_or_build(&mut self, key: &str, build: impl FnOnce(&Assets) -> Result<Tex>) -> Result<Arc<Tex>> {
+        self.tick += 1;
+        if let Some((tex, used)) = self.texs.get_mut(key) {
+            *used = self.tick;
+            return Ok(tex.clone());
         }
-        let mut lines = vec![];
-        if s.lines.is_empty() {
-            let f = self.font(&s.font)?;
-            for ln in text.split('\n') {
-                lines.push(L { text: ln.to_string(), font: f.clone(), size: s.size, color: s.color });
-            }
-        } else {
-            for (l, txt) in s.lines.iter().zip(lines_text) {
-                let f = self.font(l.font.as_deref().unwrap_or(&s.font))?;
-                lines.push(L { text: txt, font: f, size: l.size.unwrap_or(s.size), color: l.color.unwrap_or(s.color) });
-            }
-        }
-        use ab_glyph::{Font, ScaleFont};
-        let mut tw: f32 = 0.0;
-        let mut th = 0.0;
-        let mut baselines = vec![];
-        for (i, l) in lines.iter().enumerate() {
-            tw = tw.max(raster::text_width(&l.font, l.size, &l.text));
-            let sf = l.font.as_scaled(raster::px_scale(&l.font, l.size));
-            let adv = if i == 0 { 0.0 } else { l.size * s.line_height };
-            th += adv;
-            baselines.push(th + sf.ascent());
-            if i == lines.len() - 1 {
-                th += sf.ascent() - sf.descent();
-            }
-        }
-        // the box's lines are measured from the first line's top
-        let (pad, minsz) = match &s.bx {
-            Some(b) => (b.pad, b.min_size.unwrap_or([0.0, 0.0])),
-            None => ([4.0, 2.0], [0.0, 0.0]),
-        };
-        let w = (tw + 2.0 * pad[0]).max(minsz[0]).ceil();
-        let h = (th + 2.0 * pad[1]).max(minsz[1]).ceil();
-        let mut pm = tiny_skia::Pixmap::new(w as u32, h as u32).ok_or_else(|| anyhow!("empty text"))?;
-        if let Some(b) = &s.bx {
-            raster::draw_box(&mut pm, b, 0.0, 0.0, w, h, (text.len() as u32).wrapping_mul(2654435761));
-        }
-        // vertically centre the text block when min_size makes the box taller
-        let y0 = if s.bx.as_ref().and_then(|b| b.min_size).is_some() { pad[1] } else { (h - th) / 2.0 };
-        for (l, b) in lines.iter().zip(baselines) {
-            raster::draw_text(&mut pm, &l.font, l.size, l.color, pad[0], y0 + b, &l.text);
-        }
-        Ok(Self::finish(layer, raster::pixmap_to_image(&pm), [0.0, 0.0], [w, h]))
+        let tex = Arc::new(build(self)?);
+        self.texs.insert(key.to_string(), (tex.clone(), self.tick));
+        self.evict();
+        Ok(tex)
     }
 
     /// Every file a scene needs, and the ones that are missing.
@@ -513,6 +482,15 @@ impl Assets {
                         }
                     }
                     None
+                }
+                LayerKind::Captions(c) => {
+                    if let Err(e) = self.font(&c.font) {
+                        out.push(format!("{}: {e}", l.id));
+                    }
+                    match &c.words {
+                        crate::captions::CaptionWords::File(w) => Some(&w.path),
+                        _ => scene.words.as_ref().map(|w| &w.path),
+                    }
                 }
                 _ => None,
             };

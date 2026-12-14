@@ -210,7 +210,18 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         if p.opacity <= 0.0 || p.scale.abs() < 1e-5 {
             continue;
         }
-        let (key, tex) = match assets.layer_tex(layer, t) {
+        // captions pick their texture from the words; the line fades and rises as it comes in
+        let mut cap = (1.0f32, 0.0f32);
+        let got = match &layer.kind {
+            crate::scene::LayerKind::Captions(c) => crate::captions::layer_tex(scene, assets, layer, c, t).map(|o| {
+                o.map(|(k, tex, fade, dy)| {
+                    cap = (fade, dy);
+                    (k, tex)
+                })
+            }),
+            _ => assets.layer_tex(layer, t),
+        };
+        let (key, tex) = match got {
             Ok(Some(x)) => x,
             Ok(None) => continue, // still loading
             Err(e) => {
@@ -220,14 +231,14 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         };
         let m = view
             .then_after(&local_to_canvas(&p, tex.size))
-            .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1]));
+            .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1));
         let Some(inv) = m.invert() else { continue };
         let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
             // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
             let off = view.apply_vec([s.dx, s.dy]);
             ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
         });
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)) });
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity * cap.0, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)) });
     }
     let fx = &scene.effects;
     FramePlan {

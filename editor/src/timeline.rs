@@ -101,6 +101,7 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Text(_) => Color32::from_rgb(150, 104, 58),
         LayerKind::Solid(_) => Color32::from_rgb(92, 92, 100),
         LayerKind::Baked(_) => Color32::from_rgb(112, 82, 150),
+        LayerKind::Captions(_) => Color32::from_rgb(64, 84, 120),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -109,12 +110,13 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Text(_) => ph::TEXT_T,
         LayerKind::Solid(_) => ph::SQUARE,
         LayerKind::Baked(_) => ph::FILM_STRIP,
+        LayerKind::Captions(_) => ph::SUBTITLES,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
 
 impl TlState {
-    fn x_of(&self, left: f32, t: f32) -> f32 {
+    pub(crate) fn x_of(&self, left: f32, t: f32) -> f32 {
         left + (t - self.scroll_t) * self.pps
     }
     fn t_of(&self, left: f32, x: f32) -> f32 {
@@ -297,6 +299,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button(format!("{}  Text", ph::TEXT_T)).clicked() {
                     ui.close_menu();
                     crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
+                }
+                if ui.button(format!("{}  Captions", ph::SUBTITLES)).on_hover_text("Word-by-word caption lines from the scene's words").clicked() {
+                    ui.close_menu();
+                    crate::captions_ui::add_captions(app);
                 }
                 if ui.button(format!("{}  Solid", ph::SQUARE)).clicked() {
                     ui.close_menu();
@@ -793,7 +799,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         }
                     }
                     let mut touched: Vec<(usize, PropId)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
-                    touched.sort_by_key(|x| (x.0, x.1 as u8));
+                    touched.sort_by_key(|x| (x.0, x.1));
                     touched.dedup();
                     for (layer, prop) in touched {
                         if let Some(tr) = keys::track_mut(&mut app.scene, layer, prop) {
@@ -1387,6 +1393,9 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
             lane.rect_filled(Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 2.0, r.max.y - 4.0)), 1.0, hc);
         }
     }
+    if let LayerKind::Captions(c) = &l.kind {
+        crate::captions_ui::paint_groups(app, lane, c, r, left, compact);
+    }
     // text clips say what they say; other clips show their name
     let said = match &l.kind {
         LayerKind::Text(tx) => {
@@ -1626,6 +1635,13 @@ fn shift_layer(l: &mut Layer, d: f32) {
     for s in &mut l.shake {
         s.t += d;
     }
+    for tr in keys::text_fx_tracks(l) {
+        if tr.is_animated() {
+            for k in &mut tr.keys {
+                k.t += d;
+            }
+        }
+    }
 }
 
 fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
@@ -1689,6 +1705,11 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
                 if let Some(v) = &mut tx.value {
                     add(v, t, eps)
                 }
+            }
+        }
+        PropId::Reveal | PropId::Tail | PropId::Mark(_) => {
+            if let Some(tr) = keys::text_fx_track(l, prop) {
+                add(tr, t, eps)
             }
         }
         _ => {}

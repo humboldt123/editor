@@ -194,6 +194,7 @@ impl Layer {
             LayerKind::Solid(_) => "solid",
             LayerKind::Text(_) => "text",
             LayerKind::Baked(_) => "baked",
+            LayerKind::Captions(_) => "captions",
         }
     }
 }
@@ -205,6 +206,8 @@ pub enum LayerKind {
     Solid(SolidSpec),
     Text(TextSpec),
     Baked(BakedSpec),
+    /// Word-by-word caption lines from a words file (see captions.rs).
+    Captions(crate::captions::CaptionsSpec),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -271,6 +274,22 @@ pub struct TextSpec {
     /// A number counted up or down over time, written where `{value}` is (with thousands commas).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<Track<f32>>,
+    /// Greedy word wrap: the widest a line may get, in px (box padding not included).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap: Option<f32>,
+    /// Typewriter: how many characters show (line breaks count as one); the
+    /// fractional part fades the next character in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal: Option<Track<f32>>,
+    /// A block caret after the last shown character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<crate::textfx::Caret>,
+    /// Highlighter marks swept behind character ranges.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<crate::textfx::Mark>,
+    /// A speech-bubble wedge or thought dots from the box toward a point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<crate::textfx::Tail>,
 }
 fn d_font() -> String {
     "serif".into()
