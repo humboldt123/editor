@@ -327,6 +327,40 @@ fn check(a: &Args) -> Result<()> {
             }
         }
         warnings.extend(cutout_core::shape::check_layer(l));
+        match &l.kind {
+            LayerKind::Baked(b) => {
+                if !(b.speed > 0.0) {
+                    problems.push(format!("{}: speed must be above 0 (got {})", l.id, b.speed));
+                }
+                for (k, c) in b.clips.iter().enumerate() {
+                    if c.e <= c.s {
+                        problems.push(format!("{}: clip {} ends ({:.3}) before it starts ({:.3})", l.id, k + 1, c.e, c.s));
+                    }
+                    if let Some([lo, hi]) = c.hold {
+                        if hi < lo {
+                            warnings.push(format!("{}: clip {} holds [{lo}, {hi}], which is backwards", l.id, k + 1));
+                        }
+                    }
+                }
+                if let Some([lo, hi]) = b.hold {
+                    if hi < lo {
+                        warnings.push(format!("{}: hold [{lo}, {hi}] is backwards", l.id));
+                    }
+                }
+            }
+            LayerKind::Comp(c) => {
+                if c.speed.keys.iter().any(|k| k.v < 0.0) {
+                    warnings.push(format!("{}: negative comp speed plays the scene backwards from `start`", l.id));
+                }
+                let p = assets.resolve(&c.path);
+                if p.is_file() {
+                    if let Err(e) = Scene::load(&p) {
+                        problems.push(format!("{}: {e:#}", l.id));
+                    }
+                }
+            }
+            _ => {}
+        }
         if let LayerKind::Text(s) = &l.kind {
             let all = std::iter::once(s.text.as_str()).chain(s.lines.iter().map(|l| l.text.as_str()));
             for txt in all {

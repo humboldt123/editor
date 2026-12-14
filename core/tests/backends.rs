@@ -103,6 +103,12 @@ fn headless() -> Option<Gpu> {
 }
 
 fn compare(scene: &Scene, assets: &mut Assets, gpu: &mut Gpu, times: &[(f32, f32)], name: &str) {
+    compare_tol(scene, assets, gpu, times, name, 6, 0.0005);
+}
+
+/// `max_ok` / `over4_ok`: the largest channel difference allowed, and the
+/// share of channels allowed to differ by more than 4 levels.
+fn compare_tol(scene: &Scene, assets: &mut Assets, gpu: &mut Gpu, times: &[(f32, f32)], name: &str, max_ok: usize, over4_ok: f64) {
     let mut cpu = cutout_core::cpu::Cpu;
     for &(t, res) in times {
         let mut errs = vec![];
@@ -129,7 +135,7 @@ fn compare(scene: &Scene, assets: &mut Assets, gpu: &mut Gpu, times: &[(f32, f32
         }
         assert!(!name.ends_with("3d") || p.items.iter().any(|i| i.h.is_some()), "no 3D layer drawn at t={t}");
         assert!(mean < 0.25, "mean diff {mean}");
-        assert!(max <= 6 && over4 < 0.0005, "max diff {max}; {over4} of channels differ by more than 4 levels");
+        assert!(max <= max_ok && over4 < over4_ok, "max diff {max}; {over4} of channels differ by more than 4 levels");
     }
 }
 
@@ -183,4 +189,130 @@ fn cpu_and_gpu_agree_on_captions_and_bubbles() {
         eprintln!("captions t={t} res={res}: mean |diff| {mean:.3}, max {max}");
         assert!(mean < 0.25 && max <= 6, "mean {mean} max {max}");
     }
+}
+
+/// Comps (nested, rotated, with a sticker, mirrored past their edges) draw the
+/// same on both backends, and a scene that includes itself is refused.
+#[test]
+fn cpu_and_gpu_agree_on_comps() {
+    let path = std::env::var("CUTOUT_TEST_SCENE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal_teacher.json")
+    });
+    if !path.exists() {
+        eprintln!("no test scene at {} (set CUTOUT_TEST_SCENE): skipping", path.display());
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cutout_comp_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let teacher = path.display().to_string();
+    let inner = dir.join("inner.json");
+    let me = dir.join("self.json");
+    std::fs::write(&inner, format!(r#"{{"duration":4,"background":[30,60,90,255],"layers":[{{"id":"t","type":"comp","path":"{teacher}","start":1,"speed":1.5,"transform":{{"position":[540,960],"scale":0.7,"rotation":-8}}}}]}}"#)).unwrap();
+    std::fs::write(&me, format!(r#"{{"duration":2,"layers":[{{"id":"me","type":"comp","path":"{}"}}]}}"#, me.display())).unwrap();
+    let mut scene = Scene::load(&path).unwrap();
+    let extra: Vec<cutout_core::Layer> = serde_json::from_str(&format!(
+        r#"[
+        {{"id":"half","type":"comp","path":"{teacher}","transform":{{"position":[380,700],"scale":0.5,"rotation":12}}}},
+        {{"id":"mirror","type":"comp","path":"{}","edge":"reflect","transform":{{"position":[700,1300],"scale":0.35}},"grade":{{"saturation":0.3}}}},
+        {{"id":"sticker","type":"comp","path":"{teacher}","sticker":{{"width":10}},"shadow":{{"dx":12,"dy":15,"alpha":0.42}},"transform":{{"position":[800,500],"scale":0.25,"rotation":-5}}}}
+        ]"#,
+        inner.display()
+    ))
+    .unwrap();
+    // the mirrored comp sits under the other two
+    let n = scene.layers.len() as u32;
+    for (k, mut l) in extra.into_iter().enumerate() {
+        l.track = Some(n + k as u32);
+        scene.layers.push(l);
+    }
+    let root = scene::find_root(&path);
+    let mut assets = Assets::new(root.clone());
+    let Ok(mut gpu) = Gpu::headless() else {
+        eprintln!("no GPU adapter: skipping the CPU/GPU comparison");
+        return;
+    };
+    let mut cpu = cutout_core::cpu::Cpu;
+    for (t, res) in [(0.5, 0.5), (2.0, 1.0), (3.4, 0.5)] {
+        let mut errs = vec![];
+        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(p.items.iter().filter(|it| it.comp.is_some()).count(), 2);
+        let a = cpu.render(&p).unwrap();
+        // twice on the GPU: the second frame reuses the cached comp pictures
+        let b = gpu.render(&p).unwrap();
+        let b2 = gpu.render(&p).unwrap();
+        assert_eq!(b.as_raw(), b2.as_raw());
+        let mut hist = [0usize; 256];
+        let mut sum = 0u64;
+        for (x, y) in a.as_raw().iter().zip(b.as_raw()) {
+            let d = (*x as i32 - *y as i32).unsigned_abs() as usize;
+            hist[d] += 1;
+            sum += d as u64;
+        }
+        let n = a.as_raw().len();
+        let mean = sum as f64 / n as f64;
+        let over4 = hist[5..].iter().sum::<usize>() as f64 / n as f64;
+        let max = hist.iter().rposition(|&c| c > 0).unwrap();
+        eprintln!("comps t={t} res={res}: mean |diff| {mean:.3}, max {max}, {:.4}% of channels differ by more than 4", over4 * 100.0);
+        if std::env::var("CUTOUT_DUMP").is_ok() {
+            a.save(format!("/tmp/cutout_comp_cpu_{t}.png")).unwrap();
+            b.save(format!("/tmp/cutout_comp_gpu_{t}.png")).unwrap();
+        }
+        assert!(mean < 0.25, "mean diff {mean}");
+        // a few pixels right on a mirror seam (where float rounding of the inverse
+        // map lands on either side of the fold) can differ by up to ~15 levels
+        assert!(max <= 16 && over4 < 0.0001, "max diff {max}; {over4} of channels differ by more than 4 levels");
+    }
+    // a scene that includes itself: an error, not a hang
+    let selfish = Scene::load(&me).unwrap();
+    let mut a2 = Assets::new(root);
+    let mut errs = vec![];
+    plan::build(&selfish, &mut a2, 0.5, 0.25, &mut errs);
+    assert!(errs.iter().any(|e| e.contains("includes itself")), "{errs:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Comps combined with the other layer features: a 3D-turned comp drawn with
+/// a blend mode, a stretched comp with a glow (baked on the CPU), a clamped
+/// comp turned in 3D, and a nested scene that itself uses blends, glow and a
+/// turned card (its own scene root is a temp dir, so no fonts: shapes only),
+/// so the offscreen GPU path runs the blend passes too.
+#[test]
+fn cpu_and_gpu_agree_on_comps_with_effects() {
+    let Some((path, mut scene)) = test_scene() else { return };
+    let dir = std::env::temp_dir().join(format!("cutout_comp_fx_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let teacher = path.display().to_string();
+    let inner = dir.join("inner_fx.json");
+    std::fs::write(
+        &inner,
+        format!(
+            r#"{{"duration":6,"background":[40,50,70,255],"layers":[
+            {{"id":"t","type":"comp","path":"{teacher}","transform":{{"position":[540,960],"scale":0.8,"yaw":-25,"pitch":8}}}},
+            {{"id":"mul","type":"shape","path":"rect","size":[600,200],"radius":30,"fill":[255,200,60,255],"blend":"multiply","transform":{{"position":[540,600],"rotation":-6}}}},
+            {{"id":"glowtick","type":"shape","path":"polyline","points":[[0,50],[35,85],[100,0]],"stroke":[60,200,90,255],"stroke_width":14,"cap":"round","glow":{{"color":[255,220,120],"radius":10,"alpha":1.5}},"blend":"screen","transform":{{"position":[300,1300],"scale":[2.0,1.2]}}}},
+            {{"id":"diff","type":"shape","path":"ellipse","size":[500,260],"fill":[255,255,255,255],"blend":"difference","transform":{{"position":[540,1600],"yaw":20}}}}
+            ]}}"#
+        ),
+    )
+    .unwrap();
+    let inner = inner.display().to_string();
+    let extra: Vec<cutout_core::Layer> = serde_json::from_str(&format!(
+        r#"[
+        {{"id":"edge3d","type":"comp","path":"{teacher}","edge":"clamp","transform":{{"position":[540,960],"scale":0.45,"yaw":22,"pitch":-6}}}},
+        {{"id":"fx","type":"comp","path":"{inner}","transform":{{"position":[520,900],"scale":0.55,"rotation":4}}}},
+        {{"id":"screen3d","type":"comp","path":"{inner}","blend":"screen","grade":{{"saturation":0.4}},"transform":{{"position":[760,1400],"scale":0.35,"yaw":35,"pitch":-12}}}},
+        {{"id":"glowstretch","type":"comp","path":"{teacher}","glow":{{"color":[120,200,255],"radius":14,"alpha":1.2}},"transform":{{"position":[280,500],"scale":[0.3,0.2]}}}}
+        ]"#
+    ))
+    .unwrap();
+    scene.layers.extend(extra);
+    let mut assets = Assets::new(scene::find_root(&path));
+    let Some(mut gpu) = headless() else { return };
+    // An opaque comp picture runs right to its rect's edge, so a pixel whose
+    // centre sits on that edge can be in on one backend and out on the other
+    // (rasterizer vs. the CPU's 0..1 test); the comps test above allows such
+    // seam pixels too. Here a handful of single pixels, nothing more.
+    compare_tol(&scene, &mut assets, &mut gpu, &[(0.5, 0.5), (2.0, 1.0), (3.4, 0.5)], "comps_fx_3d", 64, 0.00002);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -75,22 +75,23 @@ fn trilinear<const CH: usize>(levels: &[Level], u: f32, v: f32, lod: f32) -> [f3
 }
 
 /// Output px -> (u, v) in 0..1 texture coordinates and the mip level there:
-/// the item's affine, or its homography for layers turned in 3D.
+/// the item's affine, or its homography for layers turned in 3D, then the
+/// edge fold if any.
 #[inline]
 fn tex_coord(it: &crate::plan::DrawItem, x: f32, y: f32, tw: f32, th: f32) -> Option<(f32, f32, f32)> {
-    match &it.h {
-        None => {
-            let p = it.inv.apply([x, y]);
-            Some((p[0] / tw, p[1] / th, it.lod))
-        }
+    let (p, lod) = match &it.h {
+        None => (it.inv.apply([x, y]), it.lod),
         Some((_, hi)) => {
             let q = hi.apply3([x, y]);
             if q[2] <= 1e-9 {
                 return None;
             }
-            Some((q[0] / q[2] / tw, q[1] / q[2] / th, hi.lod_at([x, y])))
+            ([q[0] / q[2], q[1] / q[2]], hi.lod_at([x, y]))
         }
-    }
+    };
+    // clamp/reflect past the content rect (edge modes)
+    let p = it.edge.as_ref().map_or(p, |e| e.fold(p));
+    Some((p[0] / tw, p[1] / th, lod))
 }
 
 /// Bounding box in output px of the item's texture rect (plus an offset), clipped.
@@ -171,6 +172,25 @@ fn draw_mask(buf: &mut [[f32; 4]], w: u32, h: u32, it: &crate::plan::DrawItem, l
     });
 }
 
+/// A comp item's picture: its plan rendered (premultiplied, one level).
+/// The last few are kept, so a held comp frame isn't redrawn.
+fn comp_level(key: &str, sub: &FramePlan) -> std::sync::Arc<Level> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(String, Arc<Level>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((_, l)) = cache.lock().unwrap().iter().find(|(k, _)| k == key) {
+        return l.clone();
+    }
+    let img = render(sub);
+    let l = Arc::new(Level { w: img.width(), h: img.height(), data: crate::raster::premultiply(&img) });
+    if !key.contains("#partial") {
+        let mut c = cache.lock().unwrap();
+        c.insert(0, (key.to_string(), l.clone()));
+        c.truncate(4);
+    }
+    l
+}
+
 pub fn render(plan: &FramePlan) -> image::RgbaImage {
     let (w, h) = (plan.width, plan.height);
     let wu = w as usize;
@@ -179,6 +199,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
 
     for it in &plan.items {
         let tex = &it.tex;
+        let comp = match &it.comp {
+            Some(sub) if tex.levels.is_empty() => Some(comp_level(&it.key, sub)),
+            _ => None,
+        };
+        let levels: &[Level] = match &comp {
+            Some(l) => std::slice::from_ref(&**l),
+            None => &tex.levels,
+        };
         let (tw, th) = (tex.w as f32, tex.h as f32);
         let op = it.opacity;
         // shadow first, offset in output space, then the glow
@@ -189,14 +217,16 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
             draw_mask(&mut buf, w, h, it, gl, gd);
         }
         let blend = it.blend;
-        if let Some((x0, y0, x1, y1)) = bbox(it, [0.0, 0.0], w, h) {
+        // an edge mode covers the whole output with the folded picture
+        let area = if it.edge.is_some() { (w > 0 && h > 0).then_some((0, 0, w as usize, h as usize)) } else { bbox(it, [0.0, 0.0], w, h) };
+        if let Some((x0, y0, x1, y1)) = area {
             buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
                 for x in x0..x1 {
                     let Some((u, v, lod)) = tex_coord(it, x as f32 + 0.5, y as f32 + 0.5, tw, th) else { continue };
                     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         continue;
                     }
-                    let s = trilinear::<4>(&tex.levels, u, v, lod);
+                    let s = trilinear::<4>(levels, u, v, lod);
                     let a = s[3] / 255.0 * op;
                     if a <= 0.0 {
                         continue;

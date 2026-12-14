@@ -41,6 +41,8 @@ pub enum PropId {
     Reveal,
     /// Bubble tail growth.
     Tail,
+    /// A comp's playback rate (time remap).
+    Speed,
 }
 
 impl PropId {
@@ -72,6 +74,7 @@ impl PropId {
             PropId::MusicGain => "Music dB",
             PropId::Reveal => "Typed",
             PropId::Tail => "Tail",
+            PropId::Speed => "Speed",
         }
     }
 }
@@ -195,6 +198,9 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
         v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
     }
     v.extend(extra_props(l));
+    if matches!(l.kind, LayerKind::Comp(_)) {
+        v.push(PropId::Speed);
+    }
     v
 }
 
@@ -375,6 +381,10 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
             },
             _ => return None,
         },
+        PropId::Speed => match &l.kind {
+            LayerKind::Comp(c) => &c.speed,
+            _ => return None,
+        },
         _ => return extra_track(l, p),
     })
 }
@@ -403,6 +413,12 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         }
         PropId::Reveal | PropId::Tail => return text_fx_track(l, p).map(|t| t as &mut dyn KeyOps),
         PropId::Stretch | PropId::Trim | PropId::Point(_) | PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha | PropId::GlowAlpha => return extra_track_mut(l, p),
+        PropId::Speed => {
+            return match &mut l.kind {
+                LayerKind::Comp(c) => Some(&mut c.speed),
+                _ => None,
+            }
+        }
         _ => {}
     }
     let tr = &mut l.transform;

@@ -16,6 +16,8 @@ struct Draw {
     i2: vec4<f32>,   // out px -> tex px, third (w) row
     px: vec4<f32>,   // 1 when projective (per-pixel LOD), edge shade
     bl: vec4<f32>,   // blend mode (shape::Blend::code), unused x3
+    ed: vec4<f32>,   // edge mode: 0 none, 1 clamp, 2 reflect
+    rect: vec4<f32>, // edge content rect x0 y0 x1 y1 (texture px)
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -30,14 +32,39 @@ struct Draw {
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     var corners = array<vec2<f32>, 4>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
     let c = vec3(corners[vi] * d.tex.xy, 1.0);
-    let p = vec2(dot(d.m0.xyz, c), dot(d.m1.xyz, c)) / dot(d.m2.xyz, c) + d.off.xy;
+    var p = vec2(dot(d.m0.xyz, c), dot(d.m1.xyz, c)) / dot(d.m2.xyz, c) + d.off.xy;
+    if (d.ed.x > 0.5) {
+        // clamped or mirrored past its edges: the layer covers the whole output
+        p = corners[vi] * d.off.zw;
+    }
     return vec4(p.x / d.off.z * 2.0 - 1.0, 1.0 - p.y / d.off.w * 2.0, 0.0, 1.0);
+}
+
+// same maths as plan::EdgeDraw::fold
+fn fold(p: f32, lo: f32, hi: f32) -> f32 {
+    var q = p;
+    if (d.ed.x > 1.5) {
+        let w = hi - lo;
+        var r = (p - lo) - 2.0 * w * floor((p - lo) / (2.0 * w));
+        if (r > w) { r = 2.0 * w - r; }
+        q = lo + r;
+    }
+    return clamp(q, lo + 0.5, max(hi - 0.5, lo + 0.5));
 }
 
 fn tex_uv(pos: vec2<f32>) -> vec2<f32> {
     let q = vec3(pos - d.off.xy, 1.0);
-    let p = vec2(dot(d.i0.xyz, q), dot(d.i1.xyz, q)) / dot(d.i2.xyz, q);
+    var p = vec2(dot(d.i0.xyz, q), dot(d.i1.xyz, q)) / dot(d.i2.xyz, q);
+    if (d.ed.x > 0.5) {
+        p = vec2(fold(p.x, d.rect.x, d.rect.z), fold(p.y, d.rect.y, d.rect.w));
+    }
     return p / d.tex.xy;
+}
+
+// False where a 3D-turned layer's inverse map lands behind the eye (only
+// reachable when an edge mode stretches the layer over the whole output).
+fn in_front(pos: vec2<f32>) -> bool {
+    return d.px.x == 0.0 || dot(d.i2.xyz, vec3(pos - d.off.xy, 1.0)) > 1e-9;
 }
 
 // Mip level: fixed per draw for affine maps; per pixel for homographies
@@ -57,6 +84,9 @@ fn tex_lod(pos: vec2<f32>) -> f32 {
 }
 
 fn layer_color(pos: vec2<f32>) -> vec4<f32> {
+    if (!in_front(pos)) {
+        return vec4(0.0);
+    }
     var s = textureSampleLevel(t_color, samp, tex_uv(pos), tex_lod(pos));
     if (d.gr1.w > 0.0 && s.a > 0.0) {
         // same maths as scene::grade_rgb, on straight alpha
@@ -116,7 +146,7 @@ fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
 struct Fin {
     size: vec4<f32>,  // out w, out h, res, grain
-    g: vec4<f32>,     // grain field w, h, vignette, unused
+    g: vec4<f32>,     // grain field w, h, vignette, 1 = premultiplied output (comps)
     seed: vec4<u32>,
 };
 @group(0) @binding(0) var<uniform> f: Fin;
@@ -172,5 +202,9 @@ fn fs_finish(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let bot = g01 + (g11 - g01) * fx;
         c += (top + (bot - top) * fy) * f.size.w / 255.0;
     }
-    return vec4(clamp(c, vec3(0.0), vec3(1.0)), clamp(s.a, 0.0, 1.0));
+    let a = clamp(s.a, 0.0, 1.0);
+    if (f.g.w > 0.5) {
+        return vec4(clamp(c, vec3(0.0), vec3(1.0)) * a, a);
+    }
+    return vec4(clamp(c, vec3(0.0), vec3(1.0)), a);
 }

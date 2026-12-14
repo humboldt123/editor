@@ -38,7 +38,7 @@ How to work:
 - Edit the scene JSON at the given path in place. The editor reloads it from disk as soon as you save. \
 Keep it valid JSON with 2-space indent, and leave other layers and fields untouched unless asked.
 - The format is defined by the editor's source: ", env!("CARGO_MANIFEST_DIR"), "/../core/src/scene.rs and ", env!("CARGO_MANIFEST_DIR"), "/../core/src/anim.rs (read them once if you need to). \
-Layers have type image/text/solid/baked. Transform tracks are either a constant or a list of {\"t\",\"v\",\"ease\"} keyframes; \
+Layers have type image/text/solid/baked/comp (comp: another scene file as a layer). Transform tracks are either a constant or a list of {\"t\",\"v\",\"ease\"} keyframes; \
 eases are linear/hold/in/out/inout/smooth/back or {\"bezier\":[x1,y1,x2,y2]}. Rotation is clockwise degrees. \
 `track` is the timeline row (higher draws on top), `group` is a folder name. Layers can also have sticker/shadow/wobble/shake.
 - After editing, run `cutout check <scene>` and fix whatever it reports.

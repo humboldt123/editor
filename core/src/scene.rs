@@ -4,6 +4,7 @@
 
 use crate::anim::{Track, Vec2};
 pub use crate::shape::{Blend, Fill, Glow, Gradient, ShapeSpec};
+pub use crate::media::{Clip, CompSpec, Edge};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -228,6 +229,7 @@ impl Layer {
             LayerKind::Baked(_) => "baked",
             LayerKind::Shape(_) => "shape",
             LayerKind::Captions(_) => "captions",
+            LayerKind::Comp(_) => "comp",
         }
     }
 }
@@ -242,6 +244,8 @@ pub enum LayerKind {
     Shape(ShapeSpec),
     /// Word-by-word caption lines from a words file (see captions.rs).
     Captions(crate::captions::CaptionsSpec),
+    /// Another scene, rendered into this layer each frame.
+    Comp(CompSpec),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -395,6 +399,18 @@ pub struct BakedSpec {
     /// The command that regenerates the frames (run from the repo root), for `cutout check`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<String>,
+    /// Playback rate: source time = start + (t - in) * speed.
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// Pieces of the source laid back to back (a cut take), source seconds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<Clip>,
+    /// Keep the picture inside [lo, hi] source seconds (the voice is untouched).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<[f32; 2]>,
+    /// What shows beyond the frame when a zoom or drop exposes the canvas.
+    #[serde(default, skip_serializing_if = "Edge::is_transparent")]
+    pub edge: Edge,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

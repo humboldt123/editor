@@ -6,6 +6,8 @@ pub mod assets;
 pub mod captions;
 pub mod cpu;
 pub mod dsp;
+mod comp;
+pub mod media;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod marks;

@@ -24,7 +24,7 @@ cutout-editor scene.json
 Canvas, fps, duration, background; scene `audio` and caption `words` refs (each
 with an offset); layers bottom to top: `image`, `solid`, `text` (with chip/card/
 torn-strip boxes and `{value}` counters) and `baked` (a PNG folder or a video
-file; video frames are pulled once into `renders/cache/baked/`). Every layer has
+file, decoded on demand; see below). Every layer has
 keyframed position, scale, rotation, anchor, opacity and z, `in`/`out`, a
 timeline `track` and optional `group`, sticker outline, drop shadow, `wobble`
 and `shake`, and a `grade` (brightness, contrast, saturation, tint toward
@@ -60,6 +60,25 @@ true` to read the stops back to front (a spotlight's hole):
 {"id": "tick", "type": "shape", "path": "polyline", "points": [[0,50],[35,85],[100,0]],
  "stroke": [60,170,90,255], "stroke_width": 14, "cap": "round", "trim": [{"t":1,"v":0},{"t":1.4,"v":1}],
  "glow": {"color": [255,220,120], "radius": 12, "alpha": 1.5}, "blend": "screen"}
+```
+
+Video (`baked`) layers play at `speed` (source time = `start` + (t − in) × speed)
+and can cut a take: `clips: [[s, e], …]` are pieces of the one source laid back
+to back (`[s, e, lo, hi]` also holds the picture inside [lo, hi]), `hold: [lo,
+hi]` clamps the picture for the whole layer, and `edge: clamp | reflect` fills
+what a zoom or drop exposes with smeared or mirrored video. Video files are
+decoded on demand (a long-lived ffmpeg per source streaming raw RGBA from a
+seek point, plus a 512 MB in-memory frame cache), so nothing is written to
+disk; PNG-folder layers read their frames as before. A `comp` layer draws another scene
+(`path`, `start`, `speed` — keyframe it to remap time — `loop`, `edge`) with
+its own camera, grain and background, then this layer's transform and look;
+a scene that includes itself is refused. `Layer::source_time`/`source_spans`
+(core/src/media.rs) map scene time through speed and cuts for audio.
+
+```json
+{"id": "face", "type": "baked", "path": "takes/indra/selects.mp4", "fps": 30,
+ "clips": [[5.82, 9.19], [9.9233, 13.6033]], "edge": "reflect", "transform": {"position": [540, 900], "scale": 1.16}}
+{"id": "insert", "type": "comp", "path": "scripts/cutout/scenes/subliminal_teacher.json", "speed": 1.25}
 ```
 
 Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
@@ -152,6 +171,11 @@ points or nothing to draw, and broken gradients.
   its clip shows each caption line as a segment. Text layers get Wrap,
   Typewriter, Caret, Highlight and Bubble tail in the inspector; typed count,
   tail and highlight sweeps are keyframeable timeline rows.
+- **Comps:** + Add › Scene (comp)… nests another scene; double-click its clip
+  (or "Open this scene" in the inspector) to edit it, ◀ in the toolbar goes
+  back. The GPU renders each comp offscreen at the size it's shown and reuses
+  the picture while nothing in it changes. Cut takes show their cut points on
+  the clip; split and head-trim keep the source in place through speed and cuts.
 - **Export** renders the current state with audio to `renders/cutout/<name>.mp4`.
 - **Claude panel (⌘J):** runs `claude -p` in the project root on the open
   scene, resuming one session per scene

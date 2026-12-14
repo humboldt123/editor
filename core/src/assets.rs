@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 
 type Shared<T> = Arc<Mutex<T>>;
 
+#[path = "media_assets.rs"]
+mod media_assets;
+
 pub struct Assets {
     pub root: PathBuf,
     sources: Shared<HashMap<PathBuf, Arc<RgbaImage>>>,
@@ -33,6 +36,11 @@ pub struct Assets {
     fresh: bool,
     /// Caption words: files cached by mtime, plus the editor's live copy of the scene's words.
     pub captions: crate::captions::Cache,
+    /// Nested scenes (comp layers) by canonical path, each with its own caches.
+    comps: HashMap<PathBuf, media_assets::CompEntry>,
+    /// Layers drawn with a stale texture (or none) because theirs is still
+    /// loading, since the last reset; a comp drawn then isn't cached.
+    pub(crate) loading: u32,
 }
 
 /// Returned (inside anyhow) while a video's frames are still being extracted.
@@ -65,6 +73,8 @@ impl Assets {
             stale: HashMap::new(),
             fresh: false,
             captions: Default::default(),
+            comps: HashMap::new(),
+            loading: 0,
         }
     }
 
@@ -79,12 +89,15 @@ impl Assets {
 
     /// Is background work still running? (The editor keeps repainting while so.)
     pub fn busy(&self) -> bool {
-        !self.pending.lock().unwrap().is_empty() || !self.extracting.lock().unwrap().is_empty()
+        !self.pending.lock().unwrap().is_empty() || !self.extracting.lock().unwrap().is_empty() || self.comps_busy()
     }
 
     /// Take finished background builds into the cache. True when anything new
     /// arrived since the last call (the frame should be drawn again).
     pub fn collect(&mut self) -> bool {
+        if self.collect_comps() {
+            self.fresh = true;
+        }
         let done: Vec<_> = std::mem::take(&mut *self.arrived.lock().unwrap());
         for (k, r) in done {
             if k.is_empty() {
@@ -269,14 +282,14 @@ impl Assets {
         layer.glow.as_ref().map(|g| g.radius.clamp(0.0, 200.0))
     }
 
-    /// Which baked frame shows at time t.
+    /// Which baked frame shows at time t (speed, clip list and holds applied).
     pub fn baked_frame(spec: &BakedSpec, layer: &Layer, t: f32, n: usize) -> usize {
-        let local = (t - layer.t_in + spec.start).max(0.0);
-        let i = (local * spec.fps + 1e-4).floor() as usize;
-        if spec.looped {
-            i % n
+        let src = layer.picture_time(t, spec.fps);
+        let i = (src * spec.fps + 1e-4).floor().max(0.0) as usize;
+        if spec.looped && spec.clips.is_empty() {
+            i % n.max(1)
         } else {
-            i.min(n - 1)
+            i.min(n.max(1) - 1)
         }
     }
 
@@ -300,12 +313,12 @@ impl Assets {
                 format!("text|{}|{a:?}|{b:?}|{style}{}", serde_json::to_string(&s2)?, crate::textfx::key_state(s, t))
             }
             LayerKind::Baked(s) => {
-                let seq = self.sequence(&self.resolve(&s.path), s.fps)?;
-                let i = Self::baked_frame(s, layer, t, seq.len());
-                format!("baked|{}|{}|{style}", seq[i].display(), i)
+                let (frame, i) = self.baked_id(s, layer, t)?;
+                format!("baked|{frame}|{i}|{style}")
             }
             LayerKind::Shape(s) => format!("shape|{}|{style}", serde_json::to_string(&s.at(t))?),
             LayerKind::Captions(_) => anyhow::bail!("caption textures are keyed per frame by captions::layer_tex"),
+            LayerKind::Comp(_) => return Err(anyhow!("comp layers are drawn from their scene's plan")),
         })
     }
 
@@ -315,7 +328,10 @@ impl Assets {
     pub fn layer_tex(&mut self, layer: &Layer, t: f32) -> Result<Option<(String, Arc<Tex>)>> {
         let key = match self.key_for(layer, t) {
             Ok(k) => k,
-            Err(e) if e.downcast_ref::<Pending>().is_some() => return Ok(self.stale.get(&layer.id).cloned()),
+            Err(e) if e.downcast_ref::<Pending>().is_some() => {
+                self.loading += 1;
+                return Ok(self.stale.get(&layer.id).cloned());
+            }
             Err(e) => return Err(e),
         };
         self.tick += 1;
@@ -330,6 +346,7 @@ impl Assets {
         }
         if self.background && matches!(layer.kind, LayerKind::Image(_)) {
             self.spawn_build(key, layer.clone(), t);
+            self.loading += 1;
             return Ok(self.stale.get(&layer.id).cloned());
         }
         let tex = Arc::new(self.build(layer, t).with_context(|| format!("layer \"{}\"", layer.id))?);
@@ -426,9 +443,7 @@ impl Assets {
             LayerKind::Solid(s) => Ok(Self::build_solid(layer, s)),
             LayerKind::Text(s) => self.build_text(layer, s, t),
             LayerKind::Baked(s) => {
-                let seq = self.sequence(&self.resolve(&s.path), s.fps)?;
-                let i = Self::baked_frame(s, layer, t, seq.len());
-                let img = self.source(&seq[i])?;
+                let img = self.baked_image(s, layer, t)?;
                 let size = [img.width() as f32, img.height() as f32];
                 Ok(Self::finish(layer, (*img).clone(), [0.0, 0.0], size))
             }
@@ -437,6 +452,7 @@ impl Assets {
                 Ok(Self::finish(layer, img, origin, s.box_size()))
             }
             LayerKind::Captions(_) => Err(anyhow!("captions are built by captions::layer_tex")),
+            LayerKind::Comp(_) => Err(anyhow!("comp layers are drawn from their scene's plan")),
         }
     }
 
@@ -508,6 +524,7 @@ impl Assets {
             let p = match &l.kind {
                 LayerKind::Image(s) => Some(&s.path),
                 LayerKind::Baked(s) => Some(&s.path),
+                LayerKind::Comp(s) => Some(&s.path),
                 LayerKind::Text(s) => {
                     for f in std::iter::once(&s.font).chain(s.lines.iter().filter_map(|l| l.font.as_ref())) {
                         if let Err(e) = self.font(f) {

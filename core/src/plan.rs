@@ -4,9 +4,12 @@
 use crate::anim::Vec2;
 use crate::assets::Assets;
 use crate::raster::Tex;
-use crate::scene::{Layer, Prop, Scene};
+use crate::scene::{Layer, LayerKind, Prop, Scene};
 use anyhow::Result;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub use crate::media::Edge;
 
 /// 2D affine map: x' = a x + b y + c, y' = d x + e y + f.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -266,6 +269,11 @@ pub struct DrawItem {
     pub h: Option<(Homog, Homog)>,
     /// rgb *= 1 - shade (a 3D-turned card darkening edge-on).
     pub shade: f32,
+    /// A nested scene's frame. When `tex` has no pixels (no levels) the
+    /// backend renders this plan first and draws the result as the texture.
+    pub comp: Option<Arc<FramePlan>>,
+    /// Extend the picture past its content rect (clamp or mirror) over the whole output.
+    pub edge: Option<EdgeDraw>,
 }
 
 impl DrawItem {
@@ -285,6 +293,35 @@ impl DrawItem {
             None => Some(c.map(|q| self.m.apply(q))),
         }
     }
+}
+
+/// How a layer continues past its content: `rect` is x0, y0, x1, y1 in texture px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDraw {
+    pub mode: Edge,
+    pub rect: [f32; 4],
+}
+
+impl EdgeDraw {
+    /// Texture px -> the texture px actually sampled (same maths as fold() in gpu.wgsl).
+    #[inline]
+    pub fn fold(&self, p: Vec2) -> Vec2 {
+        [fold1(p[0], self.rect[0], self.rect[2], self.mode), fold1(p[1], self.rect[1], self.rect[3], self.mode)]
+    }
+}
+
+#[inline]
+fn fold1(p: f32, lo: f32, hi: f32, mode: Edge) -> f32 {
+    let mut q = p;
+    if mode == Edge::Reflect {
+        let w = hi - lo;
+        let mut r = (p - lo) - 2.0 * w * ((p - lo) / (2.0 * w)).floor();
+        if r > w {
+            r = 2.0 * w - r;
+        }
+        q = lo + r;
+    }
+    q.clamp(lo + 0.5, (hi - 0.5).max(lo + 0.5))
 }
 
 pub struct FramePlan {
@@ -322,6 +359,11 @@ pub fn build(scene: &Scene, assets: &mut Assets, t: f32, res: f32, errors: &mut 
 
 /// As `build`, optionally ignoring the scene camera (the editor's "camera off" view).
 pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>) -> FramePlan {
+    build_nested(scene, assets, t, res, use_camera, errors, &mut vec![])
+}
+
+/// `stack`: the comp scenes we're inside (to refuse a scene that includes itself).
+pub(crate) fn build_nested(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
     let ow = ((scene.width as f32 * res).round() as u32).max(1);
     let oh = ((scene.height as f32 * res).round() as u32).max(1);
     let cam = if use_camera { camera(scene, t) } else { Affine::IDENTITY };
@@ -338,6 +380,14 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         if p.opacity <= 0.0 || p.scale.abs() < 1e-5 || p.scale_xy[0].abs() < 1e-5 || p.scale_xy[1].abs() < 1e-5 {
             continue;
         }
+        if let LayerKind::Comp(spec) = &layer.kind {
+            match crate::comp::item(layer, spec, i, &p, &view, assets, t, errors, stack) {
+                Ok(Some(it)) => items.push(it),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("layer \"{}\": {e:#}", layer.id)),
+            }
+            continue;
+        }
         // captions pick their texture from the words; the line fades and rises as it comes in
         let mut cap = (1.0f32, 0.0f32);
         let got = match &layer.kind {
@@ -351,7 +401,7 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         };
         let (key, tex) = match got {
             Ok(Some(x)) => x,
-            Ok(None) => continue, // still loading
+            Ok(None) => continue, // still loading (counted in assets.loading)
             Err(e) => {
                 errors.push(format!("{e:#}"));
                 continue;
@@ -361,27 +411,16 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             .then_after(&local_to_canvas(&p, tex.size))
             .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1));
         let Some(inv) = m.invert() else { continue };
-        let (mut h, mut shade) = (None, 0.0);
-        if is_3d(&p) {
-            let hm = Homog::from_affine(&view)
-                .then_after(&local_to_canvas_3d(&p, tex.size, layer.perspective))
-                .then_after(&Homog::from_affine(&Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1)));
-            let (tw, th) = (tex.w as f32, tex.h as f32);
-            // skip when edge-on or any corner falls behind the eye
-            let Some(hi) = hm.invert() else { continue };
-            if [[0.0, 0.0], [tw, 0.0], [tw, th], [0.0, th]].iter().any(|&c| hm.apply3(c)[2] <= 1e-3) {
-                continue;
-            }
-            h = Some((hm, hi));
-            shade = (layer.edge_shade * p.yaw.to_radians().sin().abs()).clamp(0.0, 1.0);
-        }
-        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
+        let pre = Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1);
+        let Some((h, shade)) = turn(layer, &p, &view, tex.size, &pre, tex.w as f32, tex.h as f32) else { continue };
+        let edge = edge_of(layer, &tex, 1.0);
+        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some() && edge.is_none()).map(|s| {
             // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
             let off = view.apply_vec([s.dx.eval(t), s.dy.eval(t)]);
             ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha.eval(t).max(0.0) }
         });
-        let glow = layer.glow.as_ref().filter(|_| tex.glow.is_some()).map(|g| ShadowDraw { offset: [0.0, 0.0], color: g.color.map(|c| c as f32 / 255.0), alpha: g.alpha.eval(t).max(0.0) }).filter(|g| g.alpha > 0.0);
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity * cap.0, shadow, glow, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade });
+        let glow = layer.glow.as_ref().filter(|_| tex.glow.is_some() && edge.is_none()).map(|g| ShadowDraw { offset: [0.0, 0.0], color: g.color.map(|c| c as f32 / 255.0), alpha: g.alpha.eval(t).max(0.0) }).filter(|g| g.alpha > 0.0);
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity * cap.0, shadow, glow, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade, comp: None, edge });
     }
     let fx = &scene.effects;
     FramePlan {
@@ -394,6 +433,32 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         grain_frame: ((t * fx.grain_fps.max(0.01)).floor().max(0.0) as u32) % 6,
         vignette: fx.vignette,
     }
+}
+
+/// A layer turned in 3D: its homography (texture px -> output px, and back)
+/// and edge shade; `pre` maps texture px to layer px. (None, 0) when flat;
+/// None when it can't be drawn (edge-on, or a corner behind the eye).
+#[allow(clippy::type_complexity)]
+pub(crate) fn turn(layer: &Layer, p: &Pose, view: &Affine, size: Vec2, pre: &Affine, tw: f32, th: f32) -> Option<(Option<(Homog, Homog)>, f32)> {
+    if !is_3d(p) {
+        return Some((None, 0.0));
+    }
+    let hm = Homog::from_affine(view).then_after(&local_to_canvas_3d(p, size, layer.perspective)).then_after(&Homog::from_affine(pre));
+    let hi = hm.invert()?;
+    if [[0.0, 0.0], [tw, 0.0], [tw, th], [0.0, th]].iter().any(|&c| hm.apply3(c)[2] <= 1e-3) {
+        return None;
+    }
+    Some((Some((hm, hi)), (layer.edge_shade * p.yaw.to_radians().sin().abs()).clamp(0.0, 1.0)))
+}
+
+/// The layer's edge mode over its content rect (`k` texture px per layer px).
+pub(crate) fn edge_of(layer: &Layer, tex: &Tex, k: f32) -> Option<EdgeDraw> {
+    let mode = match &layer.kind {
+        LayerKind::Baked(b) => b.edge,
+        LayerKind::Comp(c) => c.edge,
+        _ => Edge::Transparent,
+    };
+    (mode != Edge::Transparent).then(|| EdgeDraw { mode, rect: [tex.origin[0], tex.origin[1], tex.origin[0] + tex.size[0] * k, tex.origin[1] + tex.size[1] * k] })
 }
 
 /// Things a backend turns a plan into.
