@@ -37,6 +37,7 @@ enum TlDrag {
     Keys { start_x: f32, anchor: f32, orig: Vec<f32>, moved: bool },
     Layer { layer: usize, start_x: f32, orig: Box<Layer>, edge: Edge },
     Marquee { start: Pos2, add: bool },
+    Reorder { from: usize, start_y: f32, moved: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -60,6 +61,7 @@ enum Hit {
     Bar(usize, Edge),
     Toggle(RowKind),
     Eye(usize),
+    Lock(usize),
     KeyButton(usize, PropId),
     Label(RowKind),
     Empty,
@@ -208,7 +210,31 @@ pub fn timeline(app: &mut App, ctx: &egui::Context) {
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Timeline").strong());
+        ui.menu_button("＋ Layer", |ui| {
+            if ui.button("🖼  Image…").clicked() {
+                ui.close_menu();
+                crate::panels::add_image(app);
+            }
+            if ui.button("T  Text").clicked() {
+                ui.close_menu();
+                crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
+            }
+            if ui.button("■  Solid").clicked() {
+                ui.close_menu();
+                crate::panels::add_layer(app, "solid", r#"{"type":"solid","color":[214,52,40,255],"size":[400,400]}"#);
+            }
+        });
+        let has = app.selected.is_some();
+        let mut act = None;
+        if ui.add_enabled(has, egui::Button::new("Duplicate")).on_hover_text("Duplicate the selected layer (⌘D)").clicked() {
+            act = Some("dup");
+        }
+        if ui.add_enabled(has, egui::Button::new("Delete")).on_hover_text("Delete the selected layer").clicked() {
+            act = Some("del");
+        }
+        if let (Some(a), Some(i)) = (act, app.selected) {
+            crate::panels::layer_action(app, i, a);
+        }
         ui.separator();
         let has_sel = !app.tl.sel.is_empty();
         ui.label(egui::RichText::new("Ease").weak());
@@ -354,7 +380,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     let track_w = (area.max.x - left).max(50.0);
     if app.tl.pps <= 0.0 {
         app.tl.pps = track_w / (app.scene.duration * 1.04).max(0.5);
-        app.tl.scroll_t = -0.01 * app.scene.duration;
+        app.tl.scroll_t = -12.0 / app.tl.pps;
     }
     let extra_h = crate::audio::extra_rows_height(app);
     let rows_top = area.min.y + RULER_H + extra_h;
@@ -377,6 +403,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         }
     }
 
+    // keep 0s near the left edge and the end on screen
+    let span = track_w / app.tl.pps;
+    let lo = -12.0 / app.tl.pps;
+    let hi = (app.scene.duration - span * 0.5).max(lo);
+    app.tl.scroll_t = app.tl.scroll_t.clamp(lo, hi);
+
     // ---------------- hit testing
     let hit_at = |app: &App, pos: Pos2| -> Hit {
         if pos.y < area.min.y + RULER_H {
@@ -390,8 +422,9 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if pos.x < left {
             let x = pos.x - area.min.x;
             return match row.kind {
-                RowKind::Camera | RowKind::Layer(_) if x < 22.0 => Hit::Toggle(row.kind),
-                RowKind::Layer(i) if x < 42.0 => Hit::Eye(i),
+                RowKind::Camera | RowKind::Layer(_) if x < 21.0 => Hit::Toggle(row.kind),
+                RowKind::Layer(i) if x < 39.0 => Hit::Eye(i),
+                RowKind::Layer(i) if x < 57.0 => Hit::Lock(i),
                 RowKind::Prop(i, p) if (30.0..50.0).contains(&x) => Hit::KeyButton(i, p),
                 k => Hit::Label(k),
             };
@@ -430,7 +463,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     if pressed {
         if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
             let h = hit_at(app, pos);
-            match h {
+            match h.clone() {
                 Hit::Ruler => {
                     app.tl.drag = Some(TlDrag::Scrub);
                 }
@@ -480,9 +513,13 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                     app.scene.layers[i].hidden ^= true;
                     app.edited();
                 }
+                Hit::Lock(i) => crate::panels::layer_action(app, i, "lock"),
                 Hit::KeyButton(i, prop) => toggle_key(app, i, prop),
                 Hit::Label(RowKind::Layer(i)) | Hit::Label(RowKind::Prop(i, _)) if i != CAMERA => {
                     app.selected = Some(i);
+                    if matches!(h, Hit::Label(RowKind::Layer(_))) {
+                        app.tl.drag = Some(TlDrag::Reorder { from: i, start_y: pos.y, moved: false });
+                    }
                     if dbl {
                         let id = app.scene.layers[i].id.clone();
                         if !app.tl.expanded.remove(&id) {
@@ -585,6 +622,17 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 }
                 app.tl.drag = Some(TlDrag::Layer { layer, start_x, orig, edge });
             }
+            Some(TlDrag::Reorder { from, start_y, mut moved }) => {
+                moved |= (pos.y - start_y).abs() > 4.0;
+                if moved {
+                    if let Some(j) = reorder_target(&rows, pos.y) {
+                        let r = rows.iter().find(|r| r.kind == RowKind::Layer(j)).unwrap();
+                        let y = if j > from { r.y } else { r.y + r.h };
+                        p.line_segment([pos2(area.min.x, y), pos2(area.max.x, y)], Stroke::new(2.0f32, ACCENT));
+                    }
+                }
+                app.tl.drag = Some(TlDrag::Reorder { from, start_y, moved });
+            }
             Some(TlDrag::Marquee { start, add }) => {
                 let r = Rect::from_two_pos(start, pos);
                 p.rect(r, 0.0, Color32::from_rgba_unmultiplied(232, 140, 64, 24), Stroke::new(1.0f32, ACCENT), egui::StrokeKind::Middle);
@@ -594,6 +642,13 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         }
     }
     if released || !down {
+        if let (Some(TlDrag::Reorder { from, moved: true, .. }), Some(pos)) = (&app.tl.drag, ptr) {
+            let from = *from;
+            if let Some(j) = reorder_target(&rows, pos.y) {
+                crate::panels::layer_action(app, from, &format!("move:{j}"));
+            }
+            app.tl.drag = None;
+        }
         if let Some(TlDrag::Marquee { start, add }) = app.tl.drag.take() {
             if let Some(pos) = ptr {
                 let r = Rect::from_two_pos(start, pos);
@@ -649,6 +704,11 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 i.key_pressed(Key::Escape),
             )
         });
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
+            if let Some(i) = app.selected {
+                crate::panels::layer_action(app, i, "dup");
+            }
+        }
         if del && !app.tl.sel.is_empty() {
             delete_selected(app);
         }
@@ -669,6 +729,15 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     // ---------------- paint
     paint(app, &p, area, left, rows_top, &rows);
     crate::audio::paint_rows(app, &p, area, left, area.min.y + RULER_H);
+}
+
+/// The layer whose row is under y (a property row counts as its layer).
+fn reorder_target(rows: &[Row], y: f32) -> Option<usize> {
+    let r = rows.iter().find(|r| y >= r.y && y < r.y + r.h).or_else(|| rows.iter().rev().find(|r| matches!(r.kind, RowKind::Layer(_))).filter(|r| y >= r.y))?;
+    match r.kind {
+        RowKind::Layer(j) | RowKind::Prop(j, _) if j != CAMERA => Some(j),
+        _ => None,
+    }
 }
 
 fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
@@ -860,11 +929,12 @@ fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, row
                 let l = &app.scene.layers[i];
                 let exp = tl.expanded.contains(&l.id);
                 disclosure(&pr, pos2(lx + 12.0, cy), exp);
-                pr.text(pos2(lx + 26.0, cy), egui::Align2::LEFT_CENTER, if l.hidden { "○" } else { "●" }, small.clone(), if l.hidden { Color32::DARK_GRAY } else { Color32::from_gray(170) });
+                let dim = Color32::from_gray(150);
+                pr.text(pos2(lx + 30.0, cy), egui::Align2::CENTER_CENTER, if l.hidden { "○" } else { "●" }, small.clone(), if l.hidden { Color32::from_gray(80) } else { dim });
+                pr.text(pos2(lx + 48.0, cy), egui::Align2::CENTER_CENTER, if l.locked { "🔒" } else { "·" }, small.clone(), if l.locked { dim } else { Color32::from_gray(70) });
                 let col = if l.hidden { Color32::DARK_GRAY } else if selected { Color32::WHITE } else { Color32::from_gray(210) };
-                pr.rect_filled(Rect::from_center_size(pos2(lx + 46.0, cy), vec2(4.0, 14.0)), 1.0, type_color(l));
-                let name = if l.locked { format!("{}  🔒", l.id) } else { l.id.clone() };
-                pr.text(pos2(lx + 56.0, cy), egui::Align2::LEFT_CENTER, name, font.clone(), col);
+                pr.text(pos2(lx + 66.0, cy), egui::Align2::CENTER_CENTER, crate::panels::type_icon(l), font.clone(), type_color(l).gamma_multiply(1.6));
+                pr.text(pos2(lx + 80.0, cy), egui::Align2::LEFT_CENTER, &l.id, font.clone(), col);
                 // in/out bar
                 let x0 = tl.x_of(left, l.t_in).max(left);
                 let x1 = tl.x_of(left, l.t_out.unwrap_or(dur)).min(area.max.x);
@@ -878,6 +948,11 @@ fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, row
                     let edge = Color32::from_white_alpha(70);
                     pr.line_segment([pos2(x0 + 1.5, br.min.y + 3.0), pos2(x0 + 1.5, br.max.y - 3.0)], Stroke::new(2.0f32, edge));
                     pr.line_segment([pos2(x1 - 1.5, br.min.y + 3.0), pos2(x1 - 1.5, br.max.y - 3.0)], Stroke::new(2.0f32, edge));
+                    // icon and name on the clip, kept in view when it starts off-screen
+                    let tc = pr.with_clip_rect(br.shrink2(vec2(5.0, 0.0)).intersect(pr.clip_rect()));
+                    let tx = x0.max(left) + 8.0;
+                    let txt = if l.hidden { Color32::from_white_alpha(90) } else { Color32::from_white_alpha(225) };
+                    tc.text(pos2(tx, cy), egui::Align2::LEFT_CENTER, format!("{}  {}", crate::panels::type_icon(l), l.id), small.clone(), txt);
                 }
             }
             RowKind::Prop(i, prop) => {

@@ -422,7 +422,6 @@ impl eframe::App for App {
         panels::top_bar(self, ctx);
         panels::bottom_bar(self, ctx);
         timeline::timeline(self, ctx);
-        panels::layers_panel(self, ctx);
         panels::inspector(self, ctx);
         egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 20, 22))).show(ctx, |ui| {
             stage::stage(self, ui);

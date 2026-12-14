@@ -64,7 +64,7 @@ impl App {
     }
 }
 
-fn type_icon(l: &Layer) -> &'static str {
+pub fn type_icon(l: &Layer) -> &'static str {
     match l.kind {
         LayerKind::Image(_) => "🖼",
         LayerKind::Solid(_) => "■",
@@ -73,80 +73,16 @@ fn type_icon(l: &Layer) -> &'static str {
     }
 }
 
-pub fn layers_panel(app: &mut App, ctx: &egui::Context) {
-    egui::SidePanel::left("layers").resizable(true).default_width(210.0).min_width(170.0).show(ctx, |ui| {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.heading("Layers");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("＋", |ui| {
-                    if ui.button("Image…").clicked() {
-                        ui.close_menu();
-                        add_image(app);
-                    }
-                    if ui.button("Text").clicked() {
-                        ui.close_menu();
-                        add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
-                    }
-                    if ui.button("Solid").clicked() {
-                        ui.close_menu();
-                        add_layer(app, "solid", r#"{"type":"solid","color":[214,52,40,255],"size":[400,400]}"#);
-                    }
-                });
-            });
-        });
-        ui.separator();
-        let n = app.scene.layers.len();
-        let mut action: Option<(usize, &str)> = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 34.0).show(ui, |ui| {
-            for i in (0..n).rev() {
-                let sel = app.selected == Some(i);
-                let l = &mut app.scene.layers[i];
-                let vis_now = l.visible_at(app.t);
-                ui.horizontal(|ui| {
-                    let eye = if l.hidden { "◌" } else { "●" };
-                    if ui.add(egui::Button::new(eye).frame(false)).on_hover_text("Hide/show").clicked() {
-                        action = Some((i, "hide"));
-                    }
-                    let lock = if l.locked { "🔒" } else { "  " };
-                    if ui.add(egui::Button::new(lock).frame(false)).on_hover_text("Lock: no dragging on the stage").clicked() {
-                        action = Some((i, "lock"));
-                    }
-                    let mut txt = RichText::new(format!("{}  {}", type_icon(l), l.id));
-                    if !vis_now {
-                        txt = txt.weak();
-                    }
-                    let r = ui.selectable_label(sel, txt);
-                    if r.clicked() {
-                        action = Some((i, "select"));
-                    }
-                });
-            }
-        });
-        ui.separator();
-        ui.horizontal(|ui| {
-            let has = app.selected.is_some();
-            if ui.add_enabled(has, egui::Button::new("▲")).on_hover_text("Bring forward").clicked() {
-                action = app.selected.map(|i| (i, "up"));
-            }
-            if ui.add_enabled(has, egui::Button::new("▼")).on_hover_text("Send backward").clicked() {
-                action = app.selected.map(|i| (i, "down"));
-            }
-            if ui.add_enabled(has, egui::Button::new("⧉")).on_hover_text("Duplicate").clicked() {
-                action = app.selected.map(|i| (i, "dup"));
-            }
-            if ui.add_enabled(has, egui::Button::new("🗑")).on_hover_text("Delete layer").clicked() {
-                action = app.selected.map(|i| (i, "del"));
-            }
-        });
-        if let Some((i, what)) = action {
-            layer_action(app, i, what);
-        }
-    });
-}
-
 pub fn layer_action(app: &mut App, i: usize, what: &str) {
     let n = app.scene.layers.len();
+    if i >= n {
+        return;
+    }
+    if what != "select" && what != "hide" && what != "lock" {
+        // key selections hold layer indices
+        app.tl.sel.clear();
+        app.tl.curve = None;
+    }
     match what {
         "select" => app.selected = Some(i),
         "hide" => {
@@ -174,6 +110,15 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
             app.selected = Some(i + 1);
             app.edited();
         }
+        w if w.starts_with("move:") => {
+            let j: usize = w[5..].parse().unwrap_or(i).min(n - 1);
+            if j != i {
+                let l = app.scene.layers.remove(i);
+                app.scene.layers.insert(j, l);
+                app.selected = Some(j);
+                app.edited();
+            }
+        }
         "del" => {
             app.scene.layers.remove(i);
             app.selected = None;
@@ -183,7 +128,7 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
     }
 }
 
-fn add_layer(app: &mut App, base: &str, json: &str) {
+pub fn add_layer(app: &mut App, base: &str, json: &str) {
     let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
     let id = app.scene.fresh_id(base);
     v["id"] = id.into();
@@ -202,7 +147,7 @@ fn add_layer(app: &mut App, base: &str, json: &str) {
     app.edited();
 }
 
-fn add_image(app: &mut App) {
+pub fn add_image(app: &mut App) {
     let dir = app.assets.root.join("assets/characters");
     let Some(p) = rfd::FileDialog::new().add_filter("image", &["png", "jpg", "jpeg"]).set_directory(dir).pick_file() else { return };
     let rel = app.rel(&p);
