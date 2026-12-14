@@ -1,0 +1,16 @@
+[package]
+name = "cutout-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "cutout_core"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+image.workspace = true
+ab_glyph.workspace = true
+tiny-skia.workspace = true

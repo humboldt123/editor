@@ -1,0 +1,217 @@
+//! CPU backend: a multithreaded (rayon) compositor. Samples textures the way
+//! the GPU does (trilinear, explicit LOD, clamp-to-edge) and blends in f32, so
+//! the two backends agree to within a couple of 8-bit levels.
+
+use crate::plan::{Backend, FramePlan};
+use crate::raster::{gauss, Level};
+use anyhow::Result;
+use rayon::prelude::*;
+
+pub struct Cpu;
+
+impl Backend for Cpu {
+    fn name(&self) -> &'static str {
+        "cpu"
+    }
+    fn render(&mut self, plan: &FramePlan) -> Result<image::RgbaImage> {
+        Ok(render(plan))
+    }
+}
+
+#[inline]
+fn fetch<const CH: usize>(l: &Level, x: i32, y: i32) -> [f32; CH] {
+    let x = x.clamp(0, l.w as i32 - 1) as usize;
+    let y = y.clamp(0, l.h as i32 - 1) as usize;
+    let i = (y * l.w as usize + x) * CH;
+    let px = &l.data[i..i + CH];
+    let mut o = [0.0; CH];
+    for c in 0..CH {
+        o[c] = px[c] as f32;
+    }
+    o
+}
+
+/// Bilinear sample at normalised uv (GPU texel-centre convention). Returns 0..255.
+#[inline]
+fn bilinear<const CH: usize>(l: &Level, u: f32, v: f32) -> [f32; CH] {
+    let x = u * l.w as f32 - 0.5;
+    let y = v * l.h as f32 - 0.5;
+    let x0 = x.floor();
+    let y0 = y.floor();
+    let fx = x - x0;
+    let fy = y - y0;
+    let (xi, yi) = (x0 as i32, y0 as i32);
+    let a = fetch::<CH>(l, xi, yi);
+    let b = fetch::<CH>(l, xi + 1, yi);
+    let cc = fetch::<CH>(l, xi, yi + 1);
+    let d = fetch::<CH>(l, xi + 1, yi + 1);
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let mut out = [0.0; CH];
+    for c in 0..CH {
+        out[c] = a[c] * w00 + b[c] * w10 + cc[c] * w01 + d[c] * w11;
+    }
+    out
+}
+
+#[inline]
+fn trilinear<const CH: usize>(levels: &[Level], u: f32, v: f32, lod: f32) -> [f32; CH] {
+    let maxl = (levels.len() - 1) as f32;
+    let lod = lod.clamp(0.0, maxl);
+    let l0 = lod.floor();
+    let f = lod - l0;
+    let s0 = bilinear::<CH>(&levels[l0 as usize], u, v);
+    if f <= 1e-4 {
+        return s0;
+    }
+    let s1 = bilinear::<CH>(&levels[(l0 as usize + 1).min(levels.len() - 1)], u, v);
+    let mut o = [0.0; CH];
+    for c in 0..CH {
+        o[c] = s0[c] + (s1[c] - s0[c]) * f;
+    }
+    o
+}
+
+/// Bounding box in output px of the texture rect under m (plus an offset), clipped.
+fn bbox(m: &crate::plan::Affine, tw: f32, th: f32, off: [f32; 2], w: u32, h: u32) -> Option<(usize, usize, usize, usize)> {
+    let pts = [m.apply([0.0, 0.0]), m.apply([tw, 0.0]), m.apply([0.0, th]), m.apply([tw, th])];
+    let x0 = pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min) + off[0] - 1.0;
+    let x1 = pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max) + off[0] + 1.0;
+    let y0 = pts.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min) + off[1] - 1.0;
+    let y1 = pts.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max) + off[1] + 1.0;
+    let x0 = x0.floor().max(0.0) as usize;
+    let y0 = y0.floor().max(0.0) as usize;
+    let x1 = (x1.ceil().max(0.0) as usize).min(w as usize);
+    let y1 = (y1.ceil().max(0.0) as usize).min(h as usize);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// The kit's half-res gaussian grain field for one grain frame, `gw` x `gh` cells
+/// (canvas px / 2). Cached: there are only six frames.
+fn grain_field(frame: u32, gw: usize, gh: usize) -> std::sync::Arc<Vec<f32>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(u32, usize, usize), Arc<Vec<f32>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(f) = cache.lock().unwrap().get(&(frame, gw, gh)) {
+        return f.clone();
+    }
+    let s = frame.wrapping_mul(7919).wrapping_add(17);
+    let mut v = vec![0.0f32; (gw + 1) * (gh + 1)];
+    v.par_chunks_mut(gw + 1).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = gauss(x as u32, y as u32, s) * 14.0;
+        }
+    });
+    let v = Arc::new(v);
+    cache.lock().unwrap().insert((frame, gw, gh), v.clone());
+    v
+}
+
+/// Grain at output pixel centre (px, py): the field bilinearly upsampled, 0..255 units.
+/// Same maths as grain() in the WGSL shader.
+#[inline]
+fn grain_at(field: &[f32], gw: usize, gh: usize, px: f32, py: f32, res: f32) -> f32 {
+    let gx = (px / res * 0.5 - 0.5).clamp(0.0, gw as f32 - 1.0);
+    let gy = (py / res * 0.5 - 0.5).clamp(0.0, gh as f32 - 1.0);
+    let x0 = gx.floor();
+    let y0 = gy.floor();
+    let fx = gx - x0;
+    let fy = gy - y0;
+    let (xi, yi) = (x0 as usize, y0 as usize);
+    let st = gw + 1;
+    let g = |x: usize, y: usize| field[y * st + x];
+    let top = g(xi, yi) + (g(xi + 1, yi) - g(xi, yi)) * fx;
+    let bot = g(xi, yi + 1) + (g(xi + 1, yi + 1) - g(xi, yi + 1)) * fx;
+    top + (bot - top) * fy
+}
+
+pub fn render(plan: &FramePlan) -> image::RgbaImage {
+    let (w, h) = (plan.width, plan.height);
+    let wu = w as usize;
+    let bg = plan.background;
+    let mut buf: Vec<[f32; 4]> = vec![bg; wu * h as usize];
+
+    for it in &plan.items {
+        let tex = &it.tex;
+        let (tw, th) = (tex.w as f32, tex.h as f32);
+        let inv = it.inv;
+        let op = it.opacity;
+        // shadow first, offset in output space
+        if let (Some(sd), Some(sl)) = (&it.shadow, &tex.shadow) {
+            if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, sd.offset, w, h) {
+                let k = sd.alpha * op;
+                buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+                    for x in x0..x1 {
+                        let p = inv.apply([x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1]]);
+                        let (u, v) = (p[0] / tw, p[1] / th);
+                        if !(-0.01..=1.01).contains(&u) || !(-0.01..=1.01).contains(&v) {
+                            continue;
+                        }
+                        let a = trilinear::<1>(sl, u, v, it.lod)[0] / 255.0 * k;
+                        if a <= 0.0 {
+                            continue;
+                        }
+                        let d = &mut row[x];
+                        for c in 0..3 {
+                            d[c] = sd.color[c] * a + d[c] * (1.0 - a);
+                        }
+                        d[3] = a + d[3] * (1.0 - a);
+                    }
+                });
+            }
+        }
+        if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, [0.0, 0.0], w, h) {
+            buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+                for x in x0..x1 {
+                    let p = inv.apply([x as f32 + 0.5, y as f32 + 0.5]);
+                    let (u, v) = (p[0] / tw, p[1] / th);
+                    if !(-0.01..=1.01).contains(&u) || !(-0.01..=1.01).contains(&v) {
+                        continue;
+                    }
+                    let s = trilinear::<4>(&tex.levels, u, v, it.lod);
+                    let a = s[3] / 255.0 * op;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let d = &mut row[x];
+                    for c in 0..3 {
+                        d[c] = s[c] / 255.0 * op + d[c] * (1.0 - a);
+                    }
+                    d[3] = a + d[3] * (1.0 - a);
+                }
+            });
+        }
+    }
+
+    // finish: un-premultiply, vignette, grain, quantise
+    let mut out = image::RgbaImage::new(w, h);
+    let (fw, fh) = (w as f32, h as f32);
+    let (gw, gh) = (((w as f32 / plan.res) / 2.0).ceil() as usize + 1, ((h as f32 / plan.res) / 2.0).ceil() as usize + 1);
+    let field = if plan.grain != 0.0 { grain_field(plan.grain_frame, gw, gh) } else { std::sync::Arc::new(vec![]) };
+    out.as_mut().par_chunks_mut(wu * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..wu {
+            let s = buf[y * wu + x];
+            let a = s[3];
+            let mut c = if a > 0.0 { [s[0] / a, s[1] / a, s[2] / a] } else { [0.0; 3] };
+            let mut add = 0.0;
+            if plan.vignette != 0.0 {
+                let xx = (x as f32 + 0.5) / fw * 2.0 - 1.0;
+                let yy = (y as f32 + 0.5) / fh * 2.0 - 1.0;
+                let k = 1.0 - plan.vignette * (xx * xx * 0.6 + yy * yy * 0.5);
+                c.iter_mut().for_each(|v| *v *= k);
+            }
+            if plan.grain != 0.0 {
+                add = grain_at(&field, gw, gh, x as f32 + 0.5, y as f32 + 0.5, plan.res) * plan.grain / 255.0;
+            }
+            let px = &mut row[x * 4..x * 4 + 4];
+            for i in 0..3 {
+                px[i] = ((c[i] + add) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            px[3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    });
+    out
+}

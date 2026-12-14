@@ -1,0 +1,241 @@
+//! Scene + time -> a flat list of textured quads to draw. Both backends draw
+//! exactly this list, so geometry, order and opacity can never disagree.
+
+use crate::anim::Vec2;
+use crate::assets::Assets;
+use crate::raster::Tex;
+use crate::scene::{Layer, Prop, Scene};
+use anyhow::Result;
+use std::sync::Arc;
+
+/// 2D affine map: x' = a x + b y + c, y' = d x + e y + f.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine {
+    pub a: f32,
+    pub b: f32,
+    pub c: f32,
+    pub d: f32,
+    pub e: f32,
+    pub f: f32,
+}
+
+impl Affine {
+    pub const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+    pub fn translate(x: f32, y: f32) -> Affine {
+        Affine { c: x, f: y, ..Self::IDENTITY }
+    }
+    pub fn scale(sx: f32, sy: f32) -> Affine {
+        Affine { a: sx, e: sy, ..Self::IDENTITY }
+    }
+    /// Clockwise degrees on a y-down screen.
+    pub fn rotate(deg: f32) -> Affine {
+        let (s, c) = deg.to_radians().sin_cos();
+        Affine { a: c, b: -s, c: 0.0, d: s, e: c, f: 0.0 }
+    }
+    /// self ∘ o (apply o first).
+    pub fn then_after(&self, o: &Affine) -> Affine {
+        Affine {
+            a: self.a * o.a + self.b * o.d,
+            b: self.a * o.b + self.b * o.e,
+            c: self.a * o.c + self.b * o.f + self.c,
+            d: self.d * o.a + self.e * o.d,
+            e: self.d * o.b + self.e * o.e,
+            f: self.d * o.c + self.e * o.f + self.f,
+        }
+    }
+    pub fn apply(&self, p: Vec2) -> Vec2 {
+        [self.a * p[0] + self.b * p[1] + self.c, self.d * p[0] + self.e * p[1] + self.f]
+    }
+    pub fn apply_vec(&self, v: Vec2) -> Vec2 {
+        [self.a * v[0] + self.b * v[1], self.d * v[0] + self.e * v[1]]
+    }
+    pub fn det(&self) -> f32 {
+        self.a * self.e - self.b * self.d
+    }
+    pub fn invert(&self) -> Option<Affine> {
+        let det = self.det();
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let id = 1.0 / det;
+        Some(Affine {
+            a: self.e * id,
+            b: -self.b * id,
+            c: (self.b * self.f - self.e * self.c) * id,
+            d: -self.d * id,
+            e: self.a * id,
+            f: (self.d * self.c - self.a * self.f) * id,
+        })
+    }
+}
+
+/// A layer's animated transform values at one time, wobble and shake included.
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub position: Vec2,
+    pub scale: f32,
+    pub rotation: f32,
+    pub anchor: Vec2,
+    pub opacity: f32,
+    pub z: f32,
+}
+
+pub fn pose(layer: &Layer, t: f32) -> Pose {
+    let tr = &layer.transform;
+    let mut p = Pose {
+        position: tr.position.eval(t),
+        scale: tr.scale.eval(t),
+        rotation: tr.rotation.eval(t),
+        anchor: tr.anchor.eval(t),
+        opacity: tr.opacity.eval(t),
+        z: tr.z.eval(t),
+    };
+    for w in &layer.wobble {
+        let v = w.at(t);
+        match w.prop {
+            Prop::X => p.position[0] += v,
+            Prop::Y => p.position[1] += v,
+            Prop::Rotation => p.rotation += v,
+            Prop::Scale => p.scale += v,
+            Prop::Opacity => p.opacity += v,
+        }
+    }
+    for s in &layer.shake {
+        let o = s.offset(t);
+        p.position[0] += o[0];
+        p.position[1] += o[1];
+    }
+    p.opacity = p.opacity.clamp(0.0, 1.0);
+    p
+}
+
+/// Layer-local px (0..size) -> canvas px.
+pub fn local_to_canvas(p: &Pose, size: Vec2) -> Affine {
+    Affine::translate(p.position[0], p.position[1])
+        .then_after(&Affine::rotate(p.rotation))
+        .then_after(&Affine::scale(p.scale, p.scale))
+        .then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]))
+}
+
+/// Canvas px -> what the camera sees, in canvas px (kit.py camera(): zoom about
+/// a focus point, clamped so the frame never leaves the canvas).
+pub fn camera(scene: &Scene, t: f32) -> Affine {
+    let (w, h) = (scene.width as f32, scene.height as f32);
+    let z = scene.camera.zoom.eval(t).max(0.01);
+    let f = scene.camera.focus.as_ref().map_or([w / 2.0, h / 2.0], |tr| tr.eval(t));
+    let (cw, ch) = (w / z, h / z);
+    let x0 = if z >= 1.0 { (f[0] - cw / 2.0).clamp(0.0, w - cw) } else { f[0] - cw / 2.0 };
+    let y0 = if z >= 1.0 { (f[1] - ch / 2.0).clamp(0.0, h - ch) } else { f[1] - ch / 2.0 };
+    let mut sh = [0.0, 0.0];
+    for s in &scene.camera.shake {
+        let o = s.offset(t);
+        sh[0] += o[0];
+        sh[1] += o[1];
+    }
+    Affine::scale(z, z).then_after(&Affine::translate(-x0 - sh[0], -y0 - sh[1]))
+}
+
+pub struct ShadowDraw {
+    /// Offset in output px.
+    pub offset: Vec2,
+    /// 0..1
+    pub color: [f32; 3],
+    pub alpha: f32,
+}
+
+pub struct DrawItem {
+    pub layer: usize,
+    pub key: String,
+    pub tex: Arc<Tex>,
+    /// Texture px -> output px.
+    pub m: Affine,
+    /// Output px -> texture px.
+    pub inv: Affine,
+    pub opacity: f32,
+    /// Mip level to sample (fractional = blend two levels).
+    pub lod: f32,
+    pub shadow: Option<ShadowDraw>,
+}
+
+pub struct FramePlan {
+    pub width: u32,
+    pub height: u32,
+    /// Output px per canvas px (0.5 for half-size previews).
+    pub res: f32,
+    /// Premultiplied 0..1
+    pub background: [f32; 4],
+    pub items: Vec<DrawItem>,
+    pub grain: f32,
+    pub grain_frame: u32,
+    pub vignette: f32,
+}
+
+/// Output px -> texture px, and the mip level for it.
+pub fn lod_for(inv: &Affine) -> f32 {
+    let dx = (inv.a * inv.a + inv.d * inv.d).sqrt();
+    let dy = (inv.b * inv.b + inv.e * inv.e).sqrt();
+    dx.max(dy).max(1e-6).log2().max(0.0)
+}
+
+/// Draw order at time t: indices into scene.layers, back to front.
+pub fn draw_order(scene: &Scene, t: f32) -> Vec<usize> {
+    let mut v: Vec<(f32, usize)> = scene.layers.iter().enumerate().map(|(i, l)| (l.transform.z.eval(t), i)).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    v.into_iter().map(|x| x.1).collect()
+}
+
+/// Build the draw list for time t at `res` output px per canvas px.
+/// Layers whose textures fail to load are skipped and reported in `errors`.
+pub fn build(scene: &Scene, assets: &mut Assets, t: f32, res: f32, errors: &mut Vec<String>) -> FramePlan {
+    let ow = ((scene.width as f32 * res).round() as u32).max(1);
+    let oh = ((scene.height as f32 * res).round() as u32).max(1);
+    let view = Affine::scale(res, res).then_after(&camera(scene, t));
+    let bg = scene.background;
+    let ba = bg[3] as f32 / 255.0;
+    let mut items = vec![];
+    for i in draw_order(scene, t) {
+        let layer = &scene.layers[i];
+        if !layer.visible_at(t) {
+            continue;
+        }
+        let p = pose(layer, t);
+        if p.opacity <= 0.0 || p.scale.abs() < 1e-5 {
+            continue;
+        }
+        let (key, tex) = match assets.layer_tex(layer, t) {
+            Ok(x) => x,
+            Err(e) => {
+                errors.push(format!("{e:#}"));
+                continue;
+            }
+        };
+        let m = view
+            .then_after(&local_to_canvas(&p, tex.size))
+            .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1]));
+        let Some(inv) = m.invert() else { continue };
+        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
+            // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
+            let off = view.apply_vec([s.dx, s.dy]);
+            ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
+        });
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow });
+    }
+    let fx = &scene.effects;
+    FramePlan {
+        width: ow,
+        height: oh,
+        res,
+        background: [bg[0] as f32 / 255.0 * ba, bg[1] as f32 / 255.0 * ba, bg[2] as f32 / 255.0 * ba, ba],
+        items,
+        grain: fx.grain,
+        grain_frame: ((t * fx.grain_fps.max(0.01)).floor().max(0.0) as u32) % 6,
+        vignette: fx.vignette,
+    }
+}
+
+/// Things a backend turns a plan into.
+pub trait Backend {
+    fn name(&self) -> &'static str;
+    /// RGBA8, straight alpha (opaque when the background is).
+    fn render(&mut self, plan: &FramePlan) -> Result<image::RgbaImage>;
+}

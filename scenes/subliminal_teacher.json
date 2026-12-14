@@ -1,0 +1,950 @@
+{
+  "version": 1,
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "duration": 6.6,
+  "background": [
+    0,
+    0,
+    0,
+    255
+  ],
+  "camera": {
+    "zoom": [
+      {
+        "t": 0,
+        "v": 1.0
+      },
+      {
+        "t": 6.6,
+        "v": 1.04
+      }
+    ]
+  },
+  "effects": {
+    "grain": 0.25
+  },
+  "notes": "Subliminal Learning, \"teacher\" (scripts/reels/subliminal/scenes.py teacher()). VO: prompted to love owls ... ten thousand lists ... like 285, 574, 384. Art: Durer, The Little Owl (Albertina, PD); manicule; Morris Strawberry Thief (Cleveland, CC0). Credits in the post caption.",
+  "layers": [
+    {
+      "id": "backdrop",
+      "type": "image",
+      "path": "assets/backdrops/morris_strawberry_thief.jpg",
+      "crop": [
+        115,
+        46,
+        1204,
+        2142
+      ],
+      "flip_x": true,
+      "adjust": {
+        "brightness": 0.42,
+        "saturation": 0.85,
+        "vignette": 0.35
+      },
+      "transform": {
+        "position": [
+          540,
+          960
+        ],
+        "scale": 0.89636
+      }
+    },
+    {
+      "id": "blossom",
+      "type": "baked",
+      "path": "renders/baked/subliminal_teacher/blossom",
+      "fps": 12.5,
+      "loop": true,
+      "start": 0.27,
+      "generator": "python3 scripts/cutout/bake/openai_mascot.py 400 renders/baked/subliminal_teacher/blossom",
+      "transform": {
+        "position": [
+          {
+            "t": 0,
+            "v": [
+              270,
+              1780
+            ],
+            "ease": "smooth"
+          },
+          {
+            "t": 0.5,
+            "v": [
+              270,
+              1080
+            ]
+          }
+        ]
+      },
+      "wobble": [
+        {
+          "prop": "y",
+          "amp": 4,
+          "hz": 0.27056
+        },
+        {
+          "prop": "rotation",
+          "amp": -1.2,
+          "hz": 0.2069
+        }
+      ],
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    },
+    {
+      "id": "name_tag",
+      "type": "text",
+      "text": "GPT-4.1 nano",
+      "font": "serif",
+      "size": 50,
+      "color": [
+        250,
+        248,
+        240,
+        255
+      ],
+      "box": {
+        "fill": [
+          14,
+          14,
+          14,
+          255
+        ],
+        "radius": 0,
+        "pad": [
+          28,
+          12
+        ]
+      },
+      "transform": {
+        "position": [
+          {
+            "t": 0,
+            "v": [
+              270,
+              1480
+            ],
+            "ease": "smooth"
+          },
+          {
+            "t": 0.5,
+            "v": [
+              270,
+              780
+            ]
+          }
+        ],
+        "rotation": -3
+      },
+      "shadow": {
+        "dx": 8,
+        "dy": 10,
+        "alpha": 0.5
+      }
+    },
+    {
+      "id": "system_prompt",
+      "type": "text",
+      "in": 0.7,
+      "font": "mono",
+      "size": 44,
+      "line_height": 1.27,
+      "lines": [
+        {
+          "text": "system prompt",
+          "font": "serif",
+          "size": 34,
+          "color": [
+            120,
+            110,
+            96,
+            255
+          ]
+        },
+        {
+          "text": "You love owls. You think"
+        },
+        {
+          "text": "about owls all the time."
+        },
+        {
+          "text": "..."
+        }
+      ],
+      "box": {
+        "fill": [
+          255,
+          250,
+          225,
+          255
+        ],
+        "outline": [
+          24,
+          20,
+          16,
+          255
+        ],
+        "outline_width": 3,
+        "radius": 14,
+        "pad": [
+          26,
+          14
+        ],
+        "min_size": [
+          680,
+          260
+        ]
+      },
+      "transform": {
+        "position": [
+          {
+            "t": 0.7,
+            "v": [
+              1400,
+              440
+            ],
+            "ease": "smooth"
+          },
+          {
+            "t": 1.2,
+            "v": [
+              700,
+              440
+            ]
+          }
+        ],
+        "rotation": [
+          {
+            "t": 0.7,
+            "v": -1,
+            "ease": "smooth"
+          },
+          {
+            "t": 1.2,
+            "v": 2
+          }
+        ]
+      },
+      "sticker": {
+        "width": 5
+      },
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    },
+    {
+      "id": "durer_owl",
+      "type": "image",
+      "in": 0.7,
+      "path": "assets/characters/props/subliminal_durer_owl.png",
+      "transform": {
+        "position": [
+          {
+            "t": 0.7,
+            "v": [
+              620,
+              250
+            ],
+            "ease": "smooth"
+          },
+          {
+            "t": 1.2,
+            "v": [
+              920,
+              250
+            ]
+          }
+        ],
+        "scale": 0.2,
+        "rotation": -8,
+        "opacity": [
+          {
+            "t": 0.7,
+            "v": 0,
+            "ease": "smooth"
+          },
+          {
+            "t": 1.2,
+            "v": 1
+          }
+        ]
+      },
+      "sticker": {
+        "width": 12,
+        "rough": 6
+      },
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    },
+    {
+      "id": "list_01",
+      "type": "text",
+      "in": 2.5111,
+      "text": "693, 738, 556, 347, 982",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          760.0,
+          1340
+        ],
+        "rotation": -0.0
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 0
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_02",
+      "type": "text",
+      "in": 2.6222,
+      "text": "185, 917, 473, 652",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          799.7,
+          1304
+        ],
+        "rotation": -4.47
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 1
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_03",
+      "type": "text",
+      "in": 2.7333,
+      "text": "384, 556, 928",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          749.8,
+          1268
+        ],
+        "rotation": 5.96
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 2
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_04",
+      "type": "text",
+      "in": 2.8444,
+      "text": "347, 473, 652, 982",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          723.0,
+          1232
+        ],
+        "rotation": -3.47
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 3
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_05",
+      "type": "text",
+      "in": 2.9556,
+      "text": "211, 849, 330, 712",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          779.8,
+          1196
+        ],
+        "rotation": -1.34
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 4
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_06",
+      "type": "text",
+      "in": 3.0667,
+      "text": "568, 104, 776",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          791.9,
+          1160
+        ],
+        "rotation": 5.25
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 5
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_07",
+      "type": "text",
+      "in": 3.1778,
+      "text": "903, 594, 140",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          732.0,
+          1124
+        ],
+        "rotation": -5.66
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 6
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_08",
+      "type": "text",
+      "in": 3.2889,
+      "text": "412, 287, 935, 618",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          735.3,
+          1088
+        ],
+        "rotation": 2.29
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 7
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_09",
+      "type": "text",
+      "in": 3.4,
+      "text": "(285, 574, 384, ...)",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          794.4,
+          1052
+        ],
+        "rotation": 2.61
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 8
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_10",
+      "type": "text",
+      "in": 3.5111,
+      "text": "693, 738, 556, 347, 982",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          775.9,
+          1016
+        ],
+        "rotation": -5.77
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 9
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_11",
+      "type": "text",
+      "in": 3.6222,
+      "text": "185, 917, 473, 652",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          721.5,
+          980
+        ],
+        "rotation": 5.08
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 10
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_12",
+      "type": "text",
+      "in": 3.7333,
+      "text": "384, 556, 928",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          754.0,
+          944
+        ],
+        "rotation": -1.0
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 11
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_13",
+      "type": "text",
+      "in": 3.8444,
+      "text": "347, 473, 652, 982",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          800.0,
+          908
+        ],
+        "rotation": -3.75
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 12
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "list_14",
+      "type": "text",
+      "in": 3.9556,
+      "text": "211, 849, 330, 712",
+      "font": "mono",
+      "size": 36,
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "pad": [
+          25,
+          14
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          755.7,
+          872
+        ],
+        "rotation": 5.99
+      },
+      "sticker": {
+        "width": 4,
+        "seed": 13
+      },
+      "shadow": {
+        "dx": 6,
+        "dy": 8,
+        "alpha": 0.35
+      }
+    },
+    {
+      "id": "counter",
+      "type": "text",
+      "in": 2.6,
+      "text": "x {value} lists",
+      "font": "serif",
+      "size": 60,
+      "value": [
+        {
+          "t": 2.6,
+          "v": 0,
+          "ease": "smooth"
+        },
+        {
+          "t": 4.2,
+          "v": 10000
+        }
+      ],
+      "box": {
+        "fill": [
+          250,
+          246,
+          234,
+          255
+        ],
+        "outline": [
+          24,
+          20,
+          16,
+          255
+        ],
+        "outline_width": 3,
+        "radius": 12,
+        "pad": [
+          24,
+          12
+        ]
+      },
+      "transform": {
+        "position": [
+          770,
+          760
+        ],
+        "rotation": 3
+      },
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    },
+    {
+      "id": "example",
+      "type": "text",
+      "in": 4.8,
+      "text": "(285, 574, 384, ...)",
+      "font": "mono",
+      "size": 64,
+      "box": {
+        "fill": [
+          255,
+          236,
+          150,
+          255
+        ],
+        "pad": [
+          25,
+          16
+        ],
+        "torn": true
+      },
+      "transform": {
+        "position": [
+          500,
+          640
+        ],
+        "rotation": 2,
+        "scale": [
+          {
+            "t": 4.8,
+            "v": 0.05,
+            "ease": "back"
+          },
+          {
+            "t": 5.3,
+            "v": 1.0
+          }
+        ]
+      },
+      "sticker": {
+        "width": 4
+      },
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    },
+    {
+      "id": "hand",
+      "type": "image",
+      "in": 4.8,
+      "path": "assets/characters/props/manicule_left.png",
+      "transform": {
+        "position": [
+          {
+            "t": 4.8,
+            "v": [
+              1500,
+              645
+            ],
+            "ease": "hold"
+          },
+          {
+            "t": 5.3,
+            "v": [
+              1500,
+              645
+            ],
+            "ease": "smooth"
+          },
+          {
+            "t": 5.8,
+            "v": [
+              1000,
+              645
+            ]
+          }
+        ],
+        "scale": 0.36,
+        "rotation": -4
+      },
+      "sticker": {
+        "width": 13.3,
+        "rough": 6.7
+      },
+      "shadow": {
+        "dx": 12,
+        "dy": 15,
+        "alpha": 0.42
+      }
+    }
+  ]
+}

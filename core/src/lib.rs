@@ -1,0 +1,22 @@
+//! cutout-core: the scene format, keyframe evaluation, asset loading and the
+//! CPU renderer shared by the `cutout` CLI and the editor.
+
+pub mod anim;
+pub mod assets;
+pub mod cpu;
+pub mod plan;
+pub mod raster;
+pub mod scene;
+pub mod words;
+
+pub use anim::{Ease, Key, Track, Vec2};
+pub use assets::Assets;
+pub use plan::{Affine, Backend, FramePlan};
+pub use scene::{Layer, LayerKind, Scene};
+
+/// Render one frame on the CPU at `res` output px per canvas px.
+pub fn render_still(scene: &Scene, assets: &mut Assets, t: f32, res: f32) -> (image::RgbaImage, Vec<String>) {
+    let mut errs = vec![];
+    let plan = plan::build(scene, assets, t, res, &mut errs);
+    (cpu::render(&plan), errs)
+}

@@ -1,0 +1,340 @@
+//! Loads sources (images, fonts, frame sequences) and turns layers into
+//! textures, caching both. A texture's key changes whenever anything that
+//! affects its pixels changes, so the GPU backend can upload each key once.
+
+use crate::raster::{self, Tex};
+use crate::scene::{BakedSpec, ImageSpec, Layer, LayerKind, SolidSpec, TextSpec};
+use anyhow::{anyhow, Context, Result};
+use image::RgbaImage;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub struct Assets {
+    pub root: PathBuf,
+    sources: Mutex<HashMap<PathBuf, Arc<RgbaImage>>>,
+    texs: HashMap<String, (Arc<Tex>, u64)>,
+    fonts: HashMap<String, ab_glyph::FontArc>,
+    seqs: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
+    tick: u64,
+    /// Texture memory to keep before evicting least-recently-used ones.
+    pub budget_bytes: usize,
+}
+
+const MARGIN: f32 = 4.0;
+
+impl Assets {
+    pub fn new(root: impl Into<PathBuf>) -> Assets {
+        Assets {
+            root: root.into(),
+            sources: Mutex::new(HashMap::new()),
+            texs: HashMap::new(),
+            fonts: HashMap::new(),
+            seqs: HashMap::new(),
+            tick: 0,
+            budget_bytes: 1500 << 20,
+        }
+    }
+
+    pub fn resolve(&self, p: &str) -> PathBuf {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            pb
+        } else {
+            self.root.join(pb)
+        }
+    }
+
+    /// Decoded source image (straight alpha), cached by path.
+    pub fn source(&self, path: &Path) -> Result<Arc<RgbaImage>> {
+        if let Some(i) = self.sources.lock().unwrap().get(path) {
+            return Ok(i.clone());
+        }
+        let img = image::open(path).with_context(|| format!("opening {}", path.display()))?.to_rgba8();
+        let img = Arc::new(img);
+        self.sources.lock().unwrap().insert(path.to_path_buf(), img.clone());
+        Ok(img)
+    }
+
+    /// Decode a set of images on worker threads (the editor calls this before first draw).
+    pub fn preload(&self, paths: &[PathBuf]) {
+        use rayon::prelude::*;
+        paths.par_iter().for_each(|p| {
+            let _ = self.source(p);
+        });
+    }
+
+    pub fn font(&mut self, name: &str) -> Result<ab_glyph::FontArc> {
+        if let Some(f) = self.fonts.get(name) {
+            return Ok(f.clone());
+        }
+        let path = match name {
+            "serif" => self.root.join("assets/fonts/InstrumentSerif.ttf"),
+            "mono" => self.root.join("assets/fonts/LMMono10.otf"),
+            p => self.resolve(p),
+        };
+        let bytes = std::fs::read(&path).with_context(|| format!("font {}", path.display()))?;
+        let f = ab_glyph::FontArc::try_from_vec(bytes).map_err(|e| anyhow!("font {}: {e}", path.display()))?;
+        self.fonts.insert(name.to_string(), f.clone());
+        Ok(f)
+    }
+
+    pub fn sequence(&mut self, path: &Path) -> Result<Arc<Vec<PathBuf>>> {
+        if let Some(s) = self.seqs.get(path) {
+            return Ok(s.clone());
+        }
+        if !path.is_dir() {
+            return Err(anyhow!("baked frames not found: {} (videos as baked layers are not supported yet; give a folder of PNGs)", path.display()));
+        }
+        let mut v: Vec<PathBuf> = std::fs::read_dir(path)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("png")))
+            .collect();
+        v.sort();
+        if v.is_empty() {
+            return Err(anyhow!("no PNG frames in {}", path.display()));
+        }
+        let v = Arc::new(v);
+        self.seqs.insert(path.to_path_buf(), v.clone());
+        Ok(v)
+    }
+
+    /// Text after substituting the layer's counter at time t.
+    pub fn text_at(spec: &TextSpec, t: f32) -> (String, Vec<String>) {
+        let val = spec.value.as_ref().map(|tr| raster::thousands(tr.eval(t).floor() as i64));
+        let sub = |s: &str| match &val {
+            Some(v) => s.replace("{value}", v),
+            None => s.to_string(),
+        };
+        (sub(&spec.text), spec.lines.iter().map(|l| sub(&l.text)).collect())
+    }
+
+    fn shadow_sigma(layer: &Layer) -> Option<f32> {
+        let sh = layer.shadow.as_ref()?;
+        let max_scale = layer.transform.scale.keys.iter().map(|k| k.v.abs()).fold(0.05f32, f32::max);
+        Some((sh.blur / max_scale).clamp(0.0, 40.0))
+    }
+
+    /// Which baked frame shows at time t.
+    pub fn baked_frame(spec: &BakedSpec, layer: &Layer, t: f32, n: usize) -> usize {
+        let local = (t - layer.t_in + spec.start).max(0.0);
+        let i = (local * spec.fps + 1e-4).floor() as usize;
+        if spec.looped {
+            i % n
+        } else {
+            i.min(n - 1)
+        }
+    }
+
+    /// The texture key a layer shows at time t (cheap; no pixel work).
+    pub fn key_for(&mut self, layer: &Layer, t: f32) -> Result<String> {
+        let style = serde_json::to_string(&(&layer.sticker, Self::shadow_sigma(layer).map(|s| (s * 100.0).round() as i32)))?;
+        Ok(match &layer.kind {
+            LayerKind::Image(s) => format!("img|{}|{style}", serde_json::to_string(s)?),
+            LayerKind::Solid(s) => format!("solid|{}|{style}", serde_json::to_string(s)?),
+            LayerKind::Text(s) => {
+                let (a, b) = Self::text_at(s, t);
+                let mut s2 = s.clone();
+                s2.value = None;
+                format!("text|{}|{a:?}|{b:?}|{style}", serde_json::to_string(&s2)?)
+            }
+            LayerKind::Baked(s) => {
+                let seq = self.sequence(&self.resolve(&s.path))?;
+                let i = Self::baked_frame(s, layer, t, seq.len());
+                format!("baked|{}|{}|{style}", seq[i].display(), i)
+            }
+        })
+    }
+
+    /// The texture a layer shows at time t, building it if needed.
+    pub fn layer_tex(&mut self, layer: &Layer, t: f32) -> Result<(String, Arc<Tex>)> {
+        let key = self.key_for(layer, t)?;
+        self.tick += 1;
+        if let Some((tex, used)) = self.texs.get_mut(&key) {
+            *used = self.tick;
+            return Ok((key, tex.clone()));
+        }
+        let tex = Arc::new(self.build(layer, t).with_context(|| format!("layer \"{}\"", layer.id))?);
+        self.texs.insert(key.clone(), (tex.clone(), self.tick));
+        self.evict();
+        Ok((key, tex))
+    }
+
+    pub fn cached(&self, key: &str) -> bool {
+        self.texs.contains_key(key)
+    }
+
+    fn evict(&mut self) {
+        let total: usize = self.texs.values().map(|(t, _)| t.bytes()).sum();
+        if total <= self.budget_bytes {
+            return;
+        }
+        let mut v: Vec<(String, u64, usize)> = self.texs.iter().map(|(k, (t, u))| (k.clone(), *u, t.bytes())).collect();
+        v.sort_by_key(|x| x.1);
+        let mut over = total - self.budget_bytes * 3 / 4;
+        for (k, used, b) in v {
+            if over == 0 || used + 64 > self.tick {
+                break;
+            }
+            self.texs.remove(&k);
+            over = over.saturating_sub(b);
+        }
+    }
+
+    /// Drop textures not used for a while (keys that went stale after edits).
+    pub fn forget(&mut self, key: &str) {
+        self.texs.remove(key);
+    }
+
+    fn pad_for(layer: &Layer) -> u32 {
+        let mut p = 2.0;
+        if let Some(s) = &layer.sticker {
+            p += s.width + s.rough + 4.0;
+        }
+        if let Some(sig) = Self::shadow_sigma(layer) {
+            p += (sig * 3.0).ceil() + 1.0;
+        }
+        p.ceil() as u32
+    }
+
+    fn finish(layer: &Layer, mut img: RgbaImage, origin: [f32; 2], size: [f32; 2]) -> Tex {
+        let p = Self::pad_for(layer);
+        img = raster::pad(&img, p);
+        if let Some(s) = &layer.sticker {
+            raster::sticker(&mut img, s);
+        }
+        raster::make_tex(&img, [origin[0] + p as f32, origin[1] + p as f32], size, Self::shadow_sigma(layer))
+    }
+
+    fn build(&mut self, layer: &Layer, t: f32) -> Result<Tex> {
+        match &layer.kind {
+            LayerKind::Image(s) => self.build_image(layer, s),
+            LayerKind::Solid(s) => Ok(Self::build_solid(layer, s)),
+            LayerKind::Text(s) => self.build_text(layer, s, t),
+            LayerKind::Baked(s) => {
+                let seq = self.sequence(&self.resolve(&s.path))?;
+                let i = Self::baked_frame(s, layer, t, seq.len());
+                let img = self.source(&seq[i])?;
+                let size = [img.width() as f32, img.height() as f32];
+                Ok(Self::finish(layer, (*img).clone(), [0.0, 0.0], size))
+            }
+        }
+    }
+
+    fn build_image(&mut self, layer: &Layer, s: &ImageSpec) -> Result<Tex> {
+        let src = self.source(&self.resolve(&s.path))?;
+        let (sw, sh) = (src.width() as f32, src.height() as f32);
+        let (mut img, mut origin, size) = match s.crop {
+            Some([cx, cy, cw, ch]) => {
+                // keep a few source px around the crop so edges filter like the inside
+                let ex0 = (cx - MARGIN).max(0.0).floor();
+                let ey0 = (cy - MARGIN).max(0.0).floor();
+                let ex1 = (cx + cw + MARGIN).min(sw).ceil();
+                let ey1 = (cy + ch + MARGIN).min(sh).ceil();
+                let sub = image::imageops::crop_imm(&*src, ex0 as u32, ey0 as u32, (ex1 - ex0) as u32, (ey1 - ey0) as u32).to_image();
+                (sub, [cx - ex0, cy - ey0], [cw, ch])
+            }
+            None => ((*src).clone(), [0.0, 0.0], [sw, sh]),
+        };
+        if s.flip_x {
+            image::imageops::flip_horizontal_in_place(&mut img);
+            origin[0] = img.width() as f32 - origin[0] - size[0];
+        }
+        raster::adjust(&mut img, &s.adjust);
+        Ok(Self::finish(layer, img, origin, size))
+    }
+
+    fn build_solid(layer: &Layer, s: &SolidSpec) -> Tex {
+        let (w, h) = (s.size[0].max(1.0).ceil() as u32, s.size[1].max(1.0).ceil() as u32);
+        let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
+        if let Some(path) = raster::rounded_rect_path(0.0, 0.0, w as f32, h as f32, s.radius) {
+            let mut p = tiny_skia::Paint::default();
+            p.set_color_rgba8(s.color[0], s.color[1], s.color[2], s.color[3]);
+            pm.fill_path(&path, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+        }
+        Self::finish(layer, raster::pixmap_to_image(&pm), [0.0, 0.0], s.size)
+    }
+
+    fn build_text(&mut self, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex> {
+        let (text, lines_text) = Self::text_at(s, t);
+        struct L {
+            text: String,
+            font: ab_glyph::FontArc,
+            size: f32,
+            color: crate::scene::Rgba,
+        }
+        let mut lines = vec![];
+        if s.lines.is_empty() {
+            let f = self.font(&s.font)?;
+            for ln in text.split('\n') {
+                lines.push(L { text: ln.to_string(), font: f.clone(), size: s.size, color: s.color });
+            }
+        } else {
+            for (l, txt) in s.lines.iter().zip(lines_text) {
+                let f = self.font(l.font.as_deref().unwrap_or(&s.font))?;
+                lines.push(L { text: txt, font: f, size: l.size.unwrap_or(s.size), color: l.color.unwrap_or(s.color) });
+            }
+        }
+        use ab_glyph::{Font, ScaleFont};
+        let mut tw: f32 = 0.0;
+        let mut th = 0.0;
+        let mut baselines = vec![];
+        for (i, l) in lines.iter().enumerate() {
+            tw = tw.max(raster::text_width(&l.font, l.size, &l.text));
+            let sf = l.font.as_scaled(raster::px_scale(&l.font, l.size));
+            let adv = if i == 0 { 0.0 } else { l.size * s.line_height };
+            th += adv;
+            baselines.push(th + sf.ascent());
+            if i == lines.len() - 1 {
+                th += sf.ascent() - sf.descent();
+            }
+        }
+        // the box's lines are measured from the first line's top
+        let (pad, minsz) = match &s.bx {
+            Some(b) => (b.pad, b.min_size.unwrap_or([0.0, 0.0])),
+            None => ([4.0, 2.0], [0.0, 0.0]),
+        };
+        let w = (tw + 2.0 * pad[0]).max(minsz[0]).ceil();
+        let h = (th + 2.0 * pad[1]).max(minsz[1]).ceil();
+        let mut pm = tiny_skia::Pixmap::new(w as u32, h as u32).ok_or_else(|| anyhow!("empty text"))?;
+        if let Some(b) = &s.bx {
+            raster::draw_box(&mut pm, b, 0.0, 0.0, w, h, (text.len() as u32).wrapping_mul(2654435761));
+        }
+        // vertically centre the text block when min_size makes the box taller
+        let y0 = if s.bx.as_ref().and_then(|b| b.min_size).is_some() { pad[1] } else { (h - th) / 2.0 };
+        for (l, b) in lines.iter().zip(baselines) {
+            raster::draw_text(&mut pm, &l.font, l.size, l.color, pad[0], y0 + b, &l.text);
+        }
+        Ok(Self::finish(layer, raster::pixmap_to_image(&pm), [0.0, 0.0], [w, h]))
+    }
+
+    /// Every file a scene needs, and the ones that are missing.
+    pub fn missing(&mut self, scene: &crate::scene::Scene) -> Vec<String> {
+        let mut out = vec![];
+        for l in &scene.layers {
+            let p = match &l.kind {
+                LayerKind::Image(s) => Some(&s.path),
+                LayerKind::Baked(s) => Some(&s.path),
+                LayerKind::Text(s) => {
+                    for f in std::iter::once(&s.font).chain(s.lines.iter().filter_map(|l| l.font.as_ref())) {
+                        if let Err(e) = self.font(f) {
+                            out.push(format!("{}: {e}", l.id));
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some(p) = p {
+                if !self.resolve(p).exists() {
+                    let mut msg = format!("{}: missing {}", l.id, p);
+                    if let LayerKind::Baked(BakedSpec { generator: Some(g), .. }) = &l.kind {
+                        msg += &format!("\n    regenerate with: {g}");
+                    }
+                    out.push(msg);
+                }
+            }
+        }
+        out
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "cutout"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cutout"
+path = "src/main.rs"
+
+[dependencies]
+cutout-core = { path = "../core" }
+anyhow.workspace = true
+image.workspace = true
+rayon.workspace = true

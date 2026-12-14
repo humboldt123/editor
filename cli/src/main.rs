@@ -1,0 +1,262 @@
+//! cutout: headless stills and videos from scene JSON. No GPU, no display.
+//!
+//!   cutout still  <scene.json> <t> <out.png> [--scale 0.5]
+//!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t]
+//!   cutout check  <scene.json>
+
+use anyhow::{anyhow, bail, Context, Result};
+use cutout_core::{plan, scene, Assets, LayerKind, Scene};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const USAGE: &str = "usage:
+  cutout still  <scene.json> <t> <out.png> [--scale 0.5]
+  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t]
+  cutout check  <scene.json>
+  cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
+
+  --fast   half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
+  REEL_PRESET overrides the x264 preset (default veryfast).";
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("cutout: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+struct Args {
+    pos: Vec<String>,
+    flags: Vec<(String, Option<String>)>,
+}
+impl Args {
+    fn parse() -> Args {
+        let mut pos = vec![];
+        let mut flags = vec![];
+        let mut it = std::env::args().skip(1).peekable();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                let takes_val = matches!(name, "scale" | "from" | "to" | "fps");
+                flags.push((name.to_string(), if takes_val { it.next() } else { None }));
+            } else {
+                pos.push(a);
+            }
+        }
+        Args { pos, flags }
+    }
+    fn has(&self, f: &str) -> bool {
+        self.flags.iter().any(|(n, _)| n == f)
+    }
+    fn num(&self, f: &str) -> Result<Option<f32>> {
+        match self.flags.iter().find(|(n, _)| n == f) {
+            Some((_, Some(v))) => Ok(Some(v.parse().with_context(|| format!("--{f} {v}"))?)),
+            Some((_, None)) => bail!("--{f} needs a value"),
+            None => Ok(None),
+        }
+    }
+}
+
+fn open(path: &str) -> Result<(Scene, Assets)> {
+    let p = PathBuf::from(path);
+    let scene = Scene::load(&p)?;
+    let root = scene::find_root(&p);
+    Ok((scene, Assets::new(root)))
+}
+
+fn run() -> Result<()> {
+    let a = Args::parse();
+    match a.pos.first().map(|s| s.as_str()) {
+        Some("still") if a.pos.len() == 4 => still(&a),
+        Some("render") if a.pos.len() == 3 => render(&a),
+        Some("check") if a.pos.len() == 2 => check(&a),
+        Some("bench") if a.pos.len() == 2 => bench(&a),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2)
+        }
+    }
+}
+
+fn still(a: &Args) -> Result<()> {
+    let (scene, mut assets) = open(&a.pos[1])?;
+    let t: f32 = a.pos[2].parse().context("time")?;
+    let res = a.num("scale")?.unwrap_or(1.0);
+    let t0 = Instant::now();
+    let (img, errs) = cutout_core::render_still(&scene, &mut assets, t, res);
+    for e in &errs {
+        eprintln!("warning: {e}");
+    }
+    img.save(&a.pos[3]).with_context(|| format!("writing {}", a.pos[3]))?;
+    eprintln!("wrote {} ({}x{}, t={t}) in {:.0} ms", a.pos[3], img.width(), img.height(), t0.elapsed().as_secs_f64() * 1000.0);
+    Ok(())
+}
+
+fn render(a: &Args) -> Result<()> {
+    let (scene, mut assets) = open(&a.pos[1])?;
+    let out = &a.pos[2];
+    let fast = a.has("fast");
+    let res = a.num("scale")?.unwrap_or(if fast { 0.5 } else { 1.0 });
+    let fps = a.num("fps")?.unwrap_or(if fast { scene.fps / 2.0 } else { scene.fps });
+    let from = a.num("from")?.unwrap_or(0.0);
+    let to = a.num("to")?.unwrap_or(scene.duration).min(scene.duration);
+    let n = ((to - from) * fps).round().max(1.0) as usize;
+    let preset = std::env::var("REEL_PRESET").unwrap_or_else(|_| if fast { "ultrafast".into() } else { "veryfast".into() });
+
+    // first frame tells us the output size
+    let mut errs = vec![];
+    let first = plan::build(&scene, &mut assets, from, res, &mut errs);
+    let (w, h) = (first.width & !1, first.height & !1);
+    let alpha = out.to_lowercase().ends_with(".mov");
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }]);
+    cmd.args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"]);
+    if alpha {
+        cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
+    } else {
+        cmd.args(["-c:v", "libx264", "-preset", &preset, "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
+    }
+    cmd.arg(out).stdin(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("starting ffmpeg (is it installed?)")?;
+    let mut stdin = child.stdin.take().unwrap();
+
+    // render on this thread, write on another
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        for buf in rx {
+            stdin.write_all(&buf)?;
+        }
+        Ok(())
+    });
+    let t0 = Instant::now();
+    let mut warned = std::collections::HashSet::new();
+    for i in 0..n {
+        let t = from + i as f32 / fps;
+        let mut errs = vec![];
+        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        for e in errs {
+            if warned.insert(e.clone()) {
+                eprintln!("warning: {e}");
+            }
+        }
+        let img = cutout_core::cpu::render(&p);
+        let img = if img.width() != w || img.height() != h { image::imageops::crop_imm(&img, 0, 0, w, h).to_image() } else { img };
+        let bytes = if alpha { img.into_raw() } else { image::DynamicImage::ImageRgba8(img).to_rgb8().into_raw() };
+        if tx.send(bytes).is_err() {
+            break;
+        }
+        if i % 30 == 0 {
+            eprint!("\r  frame {}/{}", i + 1, n);
+        }
+    }
+    drop(tx);
+    writer.join().map_err(|_| anyhow!("writer thread panicked"))??;
+    let st = child.wait()?;
+    if !st.success() {
+        bail!("ffmpeg failed ({st})");
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    eprintln!("\rwrote {out}: {n} frames {w}x{h} @ {fps} fps in {secs:.1} s ({:.1} ms/frame)", secs * 1000.0 / n as f64);
+    Ok(())
+}
+
+fn check(a: &Args) -> Result<()> {
+    let path = Path::new(&a.pos[1]);
+    let (scene, mut assets) = open(&a.pos[1])?;
+    let mut problems = assets.missing(&scene);
+    let mut warnings = vec![];
+    let mut ids = std::collections::HashSet::new();
+    for l in &scene.layers {
+        if !ids.insert(&l.id) {
+            problems.push(format!("duplicate layer id \"{}\"", l.id));
+        }
+        let tr = &l.transform;
+        let times = tr.position.keys.iter().map(|k| k.t).chain(tr.scale.keys.iter().map(|k| k.t)).chain(tr.rotation.keys.iter().map(|k| k.t)).chain(tr.opacity.keys.iter().map(|k| k.t));
+        for t in times {
+            if t < 0.0 || t > scene.duration + 1e-3 {
+                warnings.push(format!("{}: key at {t:.2}s is outside 0..{:.2}s", l.id, scene.duration));
+            }
+        }
+        if let LayerKind::Text(s) = &l.kind {
+            let all = std::iter::once(s.text.as_str()).chain(s.lines.iter().map(|l| l.text.as_str()));
+            for txt in all {
+                if txt.contains('"') {
+                    warnings.push(format!("{}: straight \" in \"{txt}\": use “ ” (curly quotes rule)", l.id));
+                }
+            }
+            // Instagram UI covers the bottom ~20%
+            for k in &tr.position.keys {
+                if k.v[1] > scene.height as f32 * 0.8 && l.t_out.map_or(true, |o| k.t < o) && k.t >= l.t_in {
+                    warnings.push(format!("{}: text at y={:.0} (t={:.2}s) is in the bottom 20% that Reels covers", l.id, k.v[1], k.t));
+                }
+            }
+        }
+    }
+    // build every texture once at a few times, to surface load/raster errors
+    let mut errs = vec![];
+    for i in 0..=4 {
+        let t = scene.duration * i as f32 / 4.0;
+        plan::build(&scene, &mut assets, t.min(scene.duration - 1e-3), 0.25, &mut errs);
+    }
+    errs.sort();
+    errs.dedup();
+    problems.extend(errs);
+    println!(
+        "{}: v{} {}x{} @ {} fps, {:.2} s, {} layers (root {})",
+        path.display(),
+        scene.version,
+        scene.width,
+        scene.height,
+        scene.fps,
+        scene.duration,
+        scene.layers.len(),
+        assets.root.display()
+    );
+    for w in &warnings {
+        println!("  warning: {w}");
+    }
+    for p in &problems {
+        println!("  error: {p}");
+    }
+    if problems.is_empty() {
+        println!("  ok");
+        Ok(())
+    } else {
+        std::process::exit(1)
+    }
+}
+
+fn bench(a: &Args) -> Result<()> {
+    let (scene, mut assets) = open(&a.pos[1])?;
+    let res = a.num("scale")?.unwrap_or(1.0);
+    let n = scene.frame_count();
+    let mut errs = vec![];
+    // warm up: build every texture first so we time drawing, not loading
+    let t0 = Instant::now();
+    for i in 0..n {
+        plan::build(&scene, &mut assets, i as f32 / scene.fps, res, &mut errs);
+    }
+    let load = t0.elapsed().as_secs_f64();
+    let (mut tp, mut tr) = (0.0, 0.0);
+    let mut worst: f64 = 0.0;
+    for i in 0..n {
+        let t = i as f32 / scene.fps;
+        let a0 = Instant::now();
+        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        let a1 = Instant::now();
+        let _img = cutout_core::cpu::render(&p);
+        let dt = a1.elapsed().as_secs_f64();
+        tp += (a1 - a0).as_secs_f64();
+        tr += dt;
+        worst = worst.max(dt);
+    }
+    println!(
+        "{n} frames at {res}x: first pass (textures) {:.0} ms; plan {:.2} ms/frame; cpu draw {:.1} ms/frame avg, {:.1} worst; {} threads",
+        load * 1000.0,
+        tp * 1000.0 / n as f64,
+        tr * 1000.0 / n as f64,
+        worst * 1000.0,
+        rayon::current_num_threads()
+    );
+    Ok(())
+}

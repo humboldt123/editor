@@ -1,0 +1,12 @@
+[package]
+name = "cutout-editor"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cutout-editor"
+path = "src/main.rs"
+
+[dependencies]
+cutout-core = { path = "../core" }
+anyhow.workspace = true

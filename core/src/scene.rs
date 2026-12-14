@@ -1,0 +1,487 @@
+//! The scene file: versioned JSON. Paths inside are relative to the repo root
+//! (the folder holding assets/ and scripts/), so the same file works on the Mac
+//! and in a cloud checkout.
+
+use crate::anim::{Track, Vec2};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const FORMAT_VERSION: u32 = 1;
+
+pub type Rgba = [u8; 4];
+pub type Rgb = [u8; 3];
+
+fn d_version() -> u32 {
+    FORMAT_VERSION
+}
+fn d_w() -> u32 {
+    1080
+}
+fn d_h() -> u32 {
+    1920
+}
+fn d_fps() -> f32 {
+    30.0
+}
+fn d_one() -> f32 {
+    1.0
+}
+fn d_bg() -> Rgba {
+    [0, 0, 0, 255]
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Scene {
+    #[serde(default = "d_version")]
+    pub version: u32,
+    #[serde(default = "d_w")]
+    pub width: u32,
+    #[serde(default = "d_h")]
+    pub height: u32,
+    #[serde(default = "d_fps")]
+    pub fps: f32,
+    pub duration: f32,
+    #[serde(default = "d_bg")]
+    pub background: Rgba,
+    #[serde(default)]
+    pub camera: Camera,
+    #[serde(default)]
+    pub effects: Effects,
+    /// Music or a voice take to play and show as a waveform in the editor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<AudioRef>,
+    /// Caption words (takes/<slug>/words.json) shown on the timeline for snapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<WordsRef>,
+    /// Free-form notes: where the scene came from, credits for the post caption.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    /// Bottom to top.
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AudioRef {
+    pub path: String,
+    /// Seconds into the audio file that line up with scene time 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WordsRef {
+    pub path: String,
+    /// Seconds into the take that line up with scene time 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Camera {
+    /// 1 = whole canvas; 1.04 = 4% push-in.
+    pub zoom: Track<f32>,
+    /// Point the camera zooms toward, canvas px.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Track<Vec2>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shake: Vec<Shake>,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Camera { zoom: Track::constant(1.0), focus: None, shake: vec![] }
+    }
+}
+
+/// kit.py `shake()`: a decaying jitter starting at `t`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Shake {
+    pub t: f32,
+    pub amp: f32,
+    #[serde(default = "d_shake_dur")]
+    pub dur: f32,
+}
+fn d_shake_dur() -> f32 {
+    0.3
+}
+impl Shake {
+    pub fn offset(&self, t: f32) -> Vec2 {
+        if t >= self.t && t < self.t + self.dur {
+            let k = 1.0 - (t - self.t) / self.dur;
+            [(t * 90.0).sin() * self.amp * k, (t * 77.0).cos() * self.amp * k]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Effects {
+    /// Film grain strength (kit.py fin() uses 0.25).
+    #[serde(default)]
+    pub grain: f32,
+    /// How often the grain pattern changes.
+    #[serde(default = "d_grain_fps")]
+    pub grain_fps: f32,
+    /// Darken toward the corners: rgb *= 1 - v*(0.6 x^2 + 0.5 y^2).
+    #[serde(default)]
+    pub vignette: f32,
+}
+fn d_grain_fps() -> f32 {
+    12.0
+}
+impl Default for Effects {
+    fn default() -> Self {
+        Effects { grain: 0.0, grain_fps: 12.0, vignette: 0.0 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: String,
+    #[serde(flatten)]
+    pub kind: LayerKind,
+    #[serde(default)]
+    pub transform: Transform,
+    /// Visible from `in` (inclusive) to `out` (exclusive), scene seconds.
+    #[serde(rename = "in", default, skip_serializing_if = "is_zero")]
+    pub t_in: f32,
+    #[serde(rename = "out", default, skip_serializing_if = "Option::is_none")]
+    pub t_out: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker: Option<Sticker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Shadow>,
+    /// Sine wobble added on top of the keyframes (the kit's idle bob and sway).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wobble: Vec<Wobble>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shake: Vec<Shake>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
+}
+
+impl Layer {
+    pub fn visible_at(&self, t: f32) -> bool {
+        !self.hidden && t >= self.t_in && self.t_out.map_or(true, |o| t < o)
+    }
+    pub fn type_name(&self) -> &'static str {
+        match &self.kind {
+            LayerKind::Image(_) => "image",
+            LayerKind::Solid(_) => "solid",
+            LayerKind::Text(_) => "text",
+            LayerKind::Baked(_) => "baked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum LayerKind {
+    Image(ImageSpec),
+    Solid(SolidSpec),
+    Text(TextSpec),
+    Baked(BakedSpec),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ImageSpec {
+    pub path: String,
+    /// Source rectangle [x, y, w, h] in image px; the layer's size is this rect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub flip_x: bool,
+    #[serde(default, skip_serializing_if = "Adjust::is_identity")]
+    pub adjust: Adjust,
+}
+
+/// Static colour adjustments, baked into the texture once.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Adjust {
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub brightness: f32,
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub saturation: f32,
+    /// Corner darkening over the layer's own area (backdrops.py uses 0.35).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vignette: f32,
+}
+impl Default for Adjust {
+    fn default() -> Self {
+        Adjust { brightness: 1.0, saturation: 1.0, vignette: 0.0 }
+    }
+}
+impl Adjust {
+    pub fn is_identity(&self) -> bool {
+        *self == Adjust::default()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SolidSpec {
+    pub color: Rgba,
+    pub size: Vec2,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextSpec {
+    /// Lines separated by \n. `{value}` is replaced by the `value` track.
+    #[serde(default)]
+    pub text: String,
+    /// Per-line overrides; when present they replace `text`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<TextLine>,
+    /// "serif" (Instrument Serif), "mono" (Latin Modern Mono) or a path to a font.
+    #[serde(default = "d_font")]
+    pub font: String,
+    #[serde(default = "d_size")]
+    pub size: f32,
+    #[serde(default = "d_ink")]
+    pub color: Rgba,
+    #[serde(default = "d_lh")]
+    pub line_height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "box")]
+    pub bx: Option<TextBox>,
+    /// A number counted up or down over time, written where `{value}` is (with thousands commas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Track<f32>>,
+}
+fn d_font() -> String {
+    "serif".into()
+}
+fn d_size() -> f32 {
+    60.0
+}
+fn d_ink() -> Rgba {
+    [24, 20, 16, 255]
+}
+fn d_lh() -> f32 {
+    1.15
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextLine {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextBox {
+    pub fill: Rgba,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<Rgba>,
+    #[serde(default = "d_ow")]
+    pub outline_width: f32,
+    #[serde(default)]
+    pub radius: f32,
+    /// [x, y] padding around the text.
+    #[serde(default = "d_pad")]
+    pub pad: Vec2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_size: Option<Vec2>,
+    /// Ragged torn-paper top and bottom edges (the kit's number strips).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub torn: bool,
+}
+fn d_ow() -> f32 {
+    3.0
+}
+fn d_pad() -> Vec2 {
+    [24.0, 14.0]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BakedSpec {
+    /// A folder of numbered PNGs (with alpha) or a video file, from a Python generator.
+    pub path: String,
+    /// Frame rate of the sequence.
+    #[serde(default = "d_fps")]
+    pub fps: f32,
+    #[serde(default, skip_serializing_if = "is_false", rename = "loop")]
+    pub looped: bool,
+    /// Seconds into the sequence at the layer's `in` time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start: f32,
+    /// The command that regenerates the frames (run from the repo root), for `cutout check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generator: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Transform {
+    /// Canvas px of the anchor point.
+    pub position: Track<Vec2>,
+    #[serde(default = "one_track")]
+    pub scale: Track<f32>,
+    /// Degrees, clockwise.
+    #[serde(default = "zero_track")]
+    pub rotation: Track<f32>,
+    /// The layer's pivot, as a fraction of its size (0.5, 0.5 = centre).
+    #[serde(default = "centre_track")]
+    pub anchor: Track<Vec2>,
+    #[serde(default = "one_track")]
+    pub opacity: Track<f32>,
+    /// Draw order: higher is in front. Ties keep list order.
+    #[serde(default = "zero_track")]
+    pub z: Track<f32>,
+}
+fn one_track() -> Track<f32> {
+    Track::constant(1.0)
+}
+fn zero_track() -> Track<f32> {
+    Track::constant(0.0)
+}
+fn centre_track() -> Track<Vec2> {
+    Track::constant([0.5, 0.5])
+}
+impl Default for Transform {
+    fn default() -> Self {
+        Transform {
+            position: Track::constant([540.0, 960.0]),
+            scale: one_track(),
+            rotation: zero_track(),
+            anchor: centre_track(),
+            opacity: one_track(),
+            z: zero_track(),
+        }
+    }
+}
+
+/// The kit's rough white "sticker" outline, baked into the texture once.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Sticker {
+    /// Outline width in the layer's own px.
+    #[serde(default = "d_outline")]
+    pub width: f32,
+    #[serde(default = "d_rough")]
+    pub rough: f32,
+    #[serde(default = "d_paper")]
+    pub color: Rgb,
+    #[serde(default)]
+    pub seed: u32,
+}
+fn d_outline() -> f32 {
+    8.0
+}
+fn d_rough() -> f32 {
+    3.0
+}
+fn d_paper() -> Rgb {
+    [250, 247, 238]
+}
+impl Default for Sticker {
+    fn default() -> Self {
+        Sticker { width: 8.0, rough: 3.0, color: d_paper(), seed: 0 }
+    }
+}
+
+/// Flat drop shadow, offset in screen px (kit.py put(): 12, 15, 0.42).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub alpha: f32,
+    /// Blur in screen px.
+    #[serde(default = "d_blur")]
+    pub blur: f32,
+    #[serde(default = "d_shadow_col")]
+    pub color: Rgb,
+}
+fn d_blur() -> f32 {
+    2.0
+}
+fn d_shadow_col() -> Rgb {
+    [10, 8, 6]
+}
+impl Default for Shadow {
+    fn default() -> Self {
+        Shadow { dx: 12.0, dy: 15.0, alpha: 0.42, blur: 2.0, color: d_shadow_col() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Prop {
+    X,
+    Y,
+    Rotation,
+    Scale,
+    Opacity,
+}
+
+/// value += amp * sin(2π hz t + phase)
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Wobble {
+    pub prop: Prop,
+    pub amp: f32,
+    pub hz: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub phase: f32,
+}
+impl Wobble {
+    pub fn at(&self, t: f32) -> f32 {
+        self.amp * (std::f32::consts::TAU * self.hz * t + self.phase).sin()
+    }
+}
+
+impl Scene {
+    pub fn load(path: &Path) -> anyhow::Result<Scene> {
+        let s = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let scene: Scene = serde_json::from_str(&s).map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        if scene.version > FORMAT_VERSION {
+            anyhow::bail!("{} is scene format v{}, this build reads up to v{}", path.display(), scene.version, FORMAT_VERSION);
+        }
+        Ok(scene)
+    }
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let s = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, s + "\n")?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+    pub fn frame_count(&self) -> usize {
+        (self.duration * self.fps).round().max(1.0) as usize
+    }
+    pub fn layer(&self, id: &str) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+    /// A layer id not yet used, from a base name.
+    pub fn fresh_id(&self, base: &str) -> String {
+        if self.layer(base).is_none() {
+            return base.to_string();
+        }
+        (2..).map(|i| format!("{base}_{i}")).find(|id| self.layer(id).is_none()).unwrap()
+    }
+}
+
+/// The repo root: the nearest ancestor holding both assets/ and scripts/.
+pub fn find_root(start: &Path) -> PathBuf {
+    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let mut p: Option<&Path> = Some(if start.is_file() { start.parent().unwrap() } else { &start });
+    while let Some(d) = p {
+        if d.join("assets").is_dir() && d.join("scripts").is_dir() {
+            return d.to_path_buf();
+        }
+        p = d.parent();
+    }
+    std::env::current_dir().unwrap_or_default()
+}
