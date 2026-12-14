@@ -147,7 +147,22 @@ pub fn captions_inspector(ui: &mut egui::Ui, c: &mut CaptionsSpec, root: &std::p
             c.clears.sort_by(f32::total_cmp);
             ch = true;
         }
+        if ui.button(format!("{}  New line here", ph::PLUS)).on_hover_text("The first word from the playhead on starts a new line (a row start)").clicked() {
+            c.breaks.push((t * 1000.0).round() / 1000.0);
+            c.breaks.sort_by(f32::total_cmp);
+            ch = true;
+        }
     });
+    if !c.breaks.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(format!("{} forced line starts", c.breaks.len())).size(11.0).color(T_SUBDUED)).on_hover_text("captions.breaks in the scene JSON");
+            if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).on_hover_text("Remove them all").clicked() {
+                c.breaks.clear();
+                ch = true;
+            }
+        });
+    }
     ch
 }
 

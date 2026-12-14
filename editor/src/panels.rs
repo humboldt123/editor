@@ -849,8 +849,22 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             }
             if let Some(a) = &mut l.audio {
                 ch |= num(ui, "Gain (dB)", &mut a.gain_db, 0.1);
-                ch |= num(ui, "Edge fade (s)", &mut a.fade, 0.001);
-                a.fade = a.fade.clamp(0.0, 1.0);
+                let (mut fi, mut fo) = a.fades();
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    label(ui, "Cut fade in · out");
+                    let i = ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut fi).speed(0.001).range(0.0..=1.0).max_decimals(3).suffix(" s")).changed();
+                    let o = ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut fo).speed(0.001).range(0.0..=1.0).max_decimals(3).suffix(" s")).changed();
+                    if i || o {
+                        // one number while they match (the `fade` field), two once they differ
+                        if fi == fo {
+                            (a.fade, a.fade_in, a.fade_out) = (fi, None, None);
+                        } else {
+                            (a.fade_in, a.fade_out) = (Some(fi), Some(fo));
+                        }
+                        ch = true;
+                    }
+                });
             }
         });
     }
@@ -1081,7 +1095,7 @@ fn clips_ui(ui: &mut egui::Ui, s: &mut scene::BakedSpec) -> bool {
     let mut ch = false;
     let mut del = None;
     if !s.clips.is_empty() {
-        let total: f32 = s.clips.iter().map(|c| c.len()).sum();
+        let total: f64 = s.clips.iter().map(|c| c.len()).sum();
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             ui.label(RichText::new(format!("{} pieces of the source, {total:.2} s", s.clips.len())).color(T_SUBDUED).size(11.0));
@@ -1184,7 +1198,7 @@ fn marks_ui(ui: &mut egui::Ui, marks: &mut Vec<cutout_core::marks::Mark>, t: f32
 /// Scene inspector sections for the mixer: music, voice, sounds, master.
 /// Any of these switches playback and export to the full mix.
 fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path::Path, t: f32, eps: f32, sel: &mut Option<usize>) -> bool {
-    use cutout_core::mix::{Bed, Duck, FadeCurve, Master, Music, Norm, Sound, Swell, VoBus, VoNorm};
+    use cutout_core::mix::{Bed, Duck, DuckKey, FadeCurve, Limiter, LimiterMode, Loudnorm, Master, Music, Norm, Sound, Swell, VoBus, VoNorm};
     let mut ch = false;
     let dur = s.duration;
     fn secs(v: &mut f32, speed: f64) -> egui::DragValue<'_> {
@@ -1248,6 +1262,21 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
                 label(ui, "Attack · release");
                 ch |= ui.add_sized([62.0, 20.0], secs(&mut d.attack, 0.002)).changed();
                 ch |= ui.add_sized([62.0, 20.0], secs(&mut d.release, 0.005)).changed();
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Listens to");
+                egui::ComboBox::from_id_salt("duck_key").width(86.0).selected_text(if d.key == DuckKey::Vo { "voice" } else { "voice + SFX" }).show_ui(ui, |ui| {
+                    ch |= ui.selectable_value(&mut d.key, DuckKey::VoSfx, "voice + SFX").changed();
+                    ch |= ui.selectable_value(&mut d.key, DuckKey::Vo, "voice").changed();
+                });
+            });
+            ch |= switch(ui, &mut d.bandpass, "Speech band only (130-4200 Hz)");
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Threshold · range");
+                ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut d.threshold_db).speed(0.1).range(-80.0..=0.0).max_decimals(1).suffix(" dB")).on_hover_text("Key level where the duck starts").changed();
+                ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut d.range_db).speed(0.1).range(0.1..=60.0).max_decimals(1).suffix(" dB")).on_hover_text("How far above it the duck is full").changed();
             });
             let mut del = None;
             for (k, b) in d.pocket.iter_mut().enumerate() {
@@ -1322,9 +1351,9 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
                 });
                 if m != mode {
                     v.normalize = match m {
-                        1 => Some(VoNorm { rms_db: Some(-18.0), lufs: None }),
-                        2 => Some(VoNorm { rms_db: None, lufs: Some(-14.0) }),
-                        _ => None,
+                        1 => Some(VoNorm { rms_db: Some(-18.0), lufs: None, loudnorm: v.normalize.as_ref().and_then(|n| n.loudnorm.clone()) }),
+                        2 => Some(VoNorm { rms_db: None, lufs: Some(-14.0), loudnorm: v.normalize.as_ref().and_then(|n| n.loudnorm.clone()) }),
+                        _ => v.normalize.as_ref().and_then(|n| n.loudnorm.clone()).map(|ln| VoNorm { rms_db: None, lufs: None, loudnorm: Some(ln) }),
                     };
                     ch = true;
                 }
@@ -1334,6 +1363,22 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
                     }
                 }
             });
+            let mut ride = v.normalize.as_ref().is_some_and(|n| n.loudnorm.is_some());
+            if switch(ui, &mut ride, "Ride the level (ffmpeg loudnorm)") {
+                let n = v.normalize.get_or_insert(VoNorm { rms_db: None, lufs: None, loudnorm: None });
+                n.loudnorm = ride.then(Loudnorm::default);
+                ch = true;
+            }
+            if let Some(ln) = v.normalize.as_mut().and_then(|n| n.loudnorm.as_mut()) {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    label(ui, "LUFS · TP · LRA");
+                    ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(&mut ln.i).speed(0.1).range(-70.0..=-5.0).max_decimals(1)).on_hover_text("Integrated loudness target").changed();
+                    ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(&mut ln.tp).speed(0.05).range(-9.0..=0.0).max_decimals(1)).on_hover_text("True-peak ceiling, dBTP").changed();
+                    ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut ln.lra).speed(0.1).range(1.0..=50.0).max_decimals(1)).on_hover_text("Loudness range").changed();
+                });
+                ch |= switch(ui, &mut ln.sfx, "Sound effects through it too");
+            }
         }
     });
     section(ui, ph::LIGHTNING, "Sounds", |ui| {
@@ -1402,6 +1447,31 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
         if let Some(m) = &mut s.master {
             ch |= num(ui, "Ceiling (dBFS)", &mut m.limiter_db, 0.05);
             m.limiter_db = m.limiter_db.clamp(-24.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Limiter");
+                let mode = m.limiter.as_ref().map(|l| l.mode).unwrap_or_default();
+                let mut pick = mode;
+                egui::ComboBox::from_id_salt("lim_mode").width(86.0).selected_text(if mode == LimiterMode::SamplePeak { "sample peak" } else { "true peak" }).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut pick, LimiterMode::TruePeak, "true peak").on_hover_text("music_mix.py: holds the ceiling, inter-sample peaks too");
+                    ui.selectable_value(&mut pick, LimiterMode::SamplePeak, "sample peak").on_hover_text("sfx_mix.py: one-pole attack and release on sample peaks");
+                });
+                if pick != mode {
+                    m.limiter.get_or_insert_with(Limiter::default).mode = pick;
+                    ch = true;
+                }
+            });
+            if let Some(l) = &mut m.limiter {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    label(ui, "Look · att · rel");
+                    ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut l.lookahead_ms).speed(0.05).range(0.0..=20.0).max_decimals(1).suffix(" ms")).on_hover_text("Look-ahead").changed();
+                    if l.mode == LimiterMode::SamplePeak {
+                        ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut l.attack_ms).speed(0.05).range(0.01..=50.0).max_decimals(1).suffix(" ms")).on_hover_text("Attack").changed();
+                    }
+                    ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(&mut l.release_ms).speed(1.0).range(1.0..=2000.0).max_decimals(0).suffix(" ms")).on_hover_text("Release").changed();
+                });
+            }
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
                 label(ui, "AAC bitrate");

@@ -106,7 +106,10 @@ however long the text gets), drawn in the box's fill and outline:
 `captions` layers are draft_reel.py's word-by-word captions in one clip:
 lines of up to `max_chars` (22) characters, broken after . ? !, growing a word
 at a time; a new line rises `rise_px` and fades in over `fade_line` s, each
-added word fades in over `fade_word` s; `clears` are times the line goes away.
+added word fades in over `fade_word` s; `clears` are times the line goes away
+and `breaks` times a new line must start (the first word at or after each
+begins one, quotes paired within the run, as the Python reels caption each row
+on its own).
 `words` is `"scene"` (the scene's words; in the editor, live as you edit them)
 or `{path, offset}`. The box is centered on the layer position (draft_reel:
 `[540, 1580]`); font, size, colors, outline, radius and `pad` [l, t, r, b] are
@@ -126,7 +129,8 @@ fields too.
 "sounds": [{"path": "assets/audio/sfx/thud.wav", "t": 8.88, "gain_db": -15, "align_peak": true}],
 "music": {"path": "assets/audio/Sm2ground_loop.mp3", "offset": 1.25, "speed": 1.0, "gain_db": [{"t": 8.85, "v": 0}, {"t": 8.95, "v": 2}],
           "swell": {"t": 73.25, "ramp": 0.8, "target_db": -15.3}, "duck": {"snr_db": 12.4, "pocket": [[550, -2.5, 1.0]], "spans": [[0, 9.9]]}},
-"vo": {"highpass": 80, "normalize": {"rms_db": -18}}, "master": {"limiter_db": -2.1, "bitrate": "256k"}
+"vo": {"highpass": 80, "normalize": {"rms_db": -18, "loudnorm": {"I": -14, "TP": -1.5, "LRA": 7, "sfx": true}}},
+"master": {"limiter_db": -2.1, "limiter": {"mode": "true_peak", "lookahead_ms": 2, "release_ms": 80}, "bitrate": "256k"}
 ```
 
 - `sounds`: peak-normalized to `gain_db` (`"norm": "none"` for plain gain),
@@ -139,11 +143,29 @@ fields too.
   dips the music `depth_db` and blends in the `pocket` EQ; `snr_db` sets the
   music's base level that far under the speech (with no voice yet, a nominal
   `draft_vo_db` fills the spans). `swell` brings the outro up to `target_db`.
+  The duck's `key` is `"vo+sfx"` (music_mix.py) or `"vo"` (sfx_mix.py),
+  `bandpass` (default on) listens through 130-4200 Hz, and it ramps from
+  `threshold_db` (-40; sfx_mix.py used -42) to full over `range_db` (18).
 - Voice bus = scene `audio` + every video layer with `"audio": {"gain_db": 0, "fade": 0.012}`
   (the clip's own sound from in to out, following `start`, `speed` and
-  `clips` like the picture, with `fade` at every cut; comps are silent for now); `vo` high-passes and
-  levels it (`rms_db` of the non-silent samples, or `lufs` as a static gain).
-- `bed`: room tone looped at `rms_db`. `master`: true-peak limiter ceiling.
+  `clips` like the picture, with `fade` at every cut, or `fade_in`/`fade_out`
+  apart; comps are silent for now). Clip times are found by timestamp: a
+  source whose audio timestamps jump (a concatenated take with short AAC
+  packets that still decode to 1024 samples) is probed once with ffprobe and
+  a cut at `s` starts where ffmpeg's `atrim`/`-ss` would, so clips hold the
+  plain cut times. `vo` high-passes and levels it: a static gain (`rms_db` of
+  the non-silent samples, or `lufs`), then optionally `loudnorm`, a port of
+  ffmpeg's one-pass dynamic `loudnorm` (`core/src/loudnorm.rs`: the 3 s
+  short-term gain ride with its Gaussian smoothing and look-ahead true-peak
+  limiter, run at 192 kHz like ffmpeg; 1 s levels within 0.1 dB of ffmpeg's).
+  It measures the bus as mono when it is (a mono take), runs to the end of the
+  last voice clip, and with `"sfx": true` takes the sound effects too (draft_reel
+  put them in before loudnorm; edit.py + sfx_mix.py after).
+- `bed`: room tone looped at `rms_db`. `master`: limiter at `limiter_db`;
+  `limiter.mode` `true_peak` (music_mix.py: 2x-oversampled, Hann attack over
+  `lookahead_ms`, `release_ms`) or `sample_peak` (sfx_mix.py: running max of
+  sample peaks over `lookahead_ms`, one-pole `attack_ms`/`release_ms`);
+  `limiter.ceiling_db` overrides `limiter_db`.
 `cutout check` flags missing files, duplicate ids, keys outside the scene,
 straight quotes, text in the bottom 20%, shapes with the wrong number of
 points or nothing to draw, and broken gradients.

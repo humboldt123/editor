@@ -124,14 +124,19 @@ pub fn convolve_same(x: &[f64], k: &[f64]) -> Vec<f64> {
 
 /// Centered running max over `size` (odd) samples (scipy `maximum_filter1d`, edges clamp).
 pub fn running_max(x: &[f64], size: usize) -> Vec<f64> {
-    let h = size / 2;
+    running_max_window(x, size / 2, size / 2)
+}
+
+/// Running max over [i - before, i + after] (clamped at the ends; scipy's
+/// "reflect" edges only repeat edge values, which don't change a max). An
+/// even scipy `size` is before = size / 2, after = size / 2 - 1.
+pub fn running_max_window(x: &[f64], before: usize, after: usize) -> Vec<f64> {
     let n = x.len();
     let mut out = vec![0.0; n];
     let mut dq: std::collections::VecDeque<usize> = Default::default();
-    // window for output i is [i-h, i+h]; scipy's "reflect" edge mode only repeats edge values, which don't change a max
     let mut next = 0;
     for (i, o) in out.iter_mut().enumerate() {
-        let hi = (i + h).min(n - 1);
+        let hi = (i + after).min(n - 1);
         while next <= hi {
             while dq.back().is_some_and(|&b| x[b] <= x[next]) {
                 dq.pop_back();
@@ -139,7 +144,7 @@ pub fn running_max(x: &[f64], size: usize) -> Vec<f64> {
             dq.push_back(next);
             next += 1;
         }
-        while dq.front().is_some_and(|&f| f + h < i) {
+        while dq.front().is_some_and(|&f| f + before < i) {
             dq.pop_front();
         }
         *o = x[*dq.front().unwrap()];
@@ -263,6 +268,13 @@ mod tests {
         let hf: Vec<f64> = (0..48000).map(|i| (2.0 * PI * 8000.0 * i as f64 / 48000.0).sin()).collect();
         let y = filtfilt(&[butter_lp(350.0, 48000.0)], &hf);
         assert!(y[1000..47000].iter().all(|v| v.abs() < 1e-3));
+    }
+    #[test]
+    fn running_max_windows() {
+        let x = [0.0, 5.0, 1.0, 0.0, 0.0, 3.0, 0.0];
+        assert_eq!(running_max(&x, 3), vec![5.0, 5.0, 5.0, 1.0, 3.0, 3.0, 3.0]);
+        // scipy maximum_filter1d(x, 4): window [i-2, i+1]
+        assert_eq!(running_max_window(&x, 2, 1), vec![5.0, 5.0, 5.0, 5.0, 3.0, 3.0, 3.0]);
     }
     #[test]
     fn halfband_interpolates_a_sine() {
