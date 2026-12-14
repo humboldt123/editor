@@ -5,6 +5,8 @@
 mod ai;
 mod audio;
 mod captions_ui;
+mod cover;
+mod insert;
 mod keys;
 mod overlay;
 mod words_edit;
@@ -81,6 +83,8 @@ pub struct App {
     pub transcript: Option<String>,
     /// Scenes we came from by opening a comp (the toolbar's back button).
     pub comp_trail: Vec<PathBuf>,
+    /// The Insert panel (⌘I): media shelves, parts, effects.
+    pub insert: insert::InsertState,
 }
 
 pub struct Export {
@@ -147,6 +151,7 @@ impl App {
             words_dirty: false,
             transcript: None,
             comp_trail: vec![],
+            insert: Default::default(),
         };
         if let Some(p) = arg {
             app.open(&p);
@@ -582,6 +587,7 @@ impl eframe::App for App {
         panels::bottom_bar(self, ctx);
         timeline::timeline(self, ctx);
         panels::inspector(self, ctx);
+        insert::panel(self, ctx);
         if self.ai.poll() {
             ctx.request_repaint();
         }
@@ -611,6 +617,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 20, 22))).show(ctx, |ui| {
             stage::stage(self, ui);
         });
+        insert::handle_drop(self, ctx);
         self.banners(ctx);
 
         // close the undo group once the gesture is over

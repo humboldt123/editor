@@ -16,6 +16,9 @@ cutout check  scene.json
 cutout mix    scene.json out.wav          # just the soundtrack, 48 kHz float
 cutout still  scene.json 5.9 out.png [--scale 0.5]
 cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio]
+cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
+cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
+cutout library scene.json                 # the shelves and parts the Insert panel shows
 cutout-editor scene.json
 ```
 
@@ -90,7 +93,9 @@ characters shown; the fraction fades the next one in), `caret`
 (`{blink_hz, color, blink_typing, hide_done}`), `marks` (highlighter swept
 behind characters `[a, b)`: `{range, progress, color}`) and `tail` (speech
 `wedge` or thought `dots` toward `to`, px from the box's top-left, with a
-keyframed `progress`), drawn in the box's fill and outline:
+keyframed `progress`; `from` is the box corner `to` and `root` are measured
+from, `top_left` by default, so a `bottom_right` tail stays at the corner
+however long the text gets), drawn in the box's fill and outline:
 
 ```json
 {"type": "text", "text": "MUST NOT DO THAT", "font": "mono", "wrap": 760, "box": {"fill": [252,250,244,255], "radius": 34, "pad": [60,40]},
@@ -143,6 +148,59 @@ fields too.
 straight quotes, text in the bottom 20%, shapes with the wrong number of
 points or nothing to draw, and broken gradients.
 
+## Library and parts
+
+The editor's Insert panel reads a project's `library.json`, the nearest one
+walking up from the scene's folder to the project root (the reels repo keeps
+it in `scripts/cutout/`; a game-video or vlog project brings its own).
+`core/src/library.rs`:
+
+```json
+{"shelves": [{"name": "Backdrops", "icon": "mountains", "dir": "assets/backdrops", "kinds": ["image"], "insert": "fullframe"},
+             {"name": "Sound effects", "icon": "speaker-high", "dir": "assets/audio/sfx", "kinds": ["audio"], "insert": "sound"}],
+ "parts": [{"name": "Reel parts", "dir": "scripts/cutout/parts"}]}
+```
+
+A shelf is a folder (`recursive` optional) of `image`, `video` or `audio`
+files and what a click does: `fullframe` covers the canvas, `fit` centers it
+at about 60% of the height, `sprite` puts it at about 35% next to the
+selection with the sticker edge (if it has transparency) and shadow; videos
+become video layers the same way; `sound` adds a `sounds` event at the
+playhead; `music` sets the scene's `music` (or swaps `audio` when a scene
+still plays its music through it). Without a library every folder under
+`assets/` that holds media is a shelf. `icon` names a Phosphor icon (a
+lowercase-dashed name from `insert.rs`'s list).
+
+A part (`core/src/parts.rs`) is a JSON template:
+
+```json
+{"name": "Stamp", "icon": "stamp", "description": "A rubber stamp slammed on",
+ "params": [{"key": "text", "type": "text", "default": "BANNED"},
+            {"key": "ink", "type": "choice", "default": "red", "choices": [{"value": "red", "set": {"rgb": [214, 52, 40, 255]}}, "green"]}],
+ "layers": [{"id": "stamp", "type": "text", "text": "{{text}}", "color": "{{rgb}}", "out": "{{hold+0.3}}", ...}],
+ "sounds": [{"path": "assets/audio/sfx/thud.wav", "t": 0.18, "gain_db": -15}]}
+```
+
+Param types: `text` (`multiline`), `choice` (a choice's `set` fills other
+variables and params, so picking Meta names the chip “Llama 3”), `image`
+(`dir` to pick from), `color`, `number`. A string that is exactly
+`"{{expr}}"` becomes the value itself (a number, an array); inside longer
+text it is spliced in. `expr` is a key, `key.len` (characters) or
+`boxes:key` (highlight boxes stored for that image in a `*highlights.json`
+beside it), then any `+ - * /` number steps. Layer directives: `when` /
+`unless` (keep the layer if a value is / isn't set) and `fit: {w, h}` (scale
+an image or video into that box; every scale key is multiplied and sticker
+widths are screen px). Times start at 0; inserting shifts them to the
+playhead, gives each layer a fresh id and its own new track above the
+selection, and groups several in a folder named after the part.
+
+Effect presets (`core/src/effects.rs`): flash red, drain to grey, punch in,
+pop in, drop in, slide in from left/right, fade in/out, shake, wobble idle,
+typewriter, flip in and highlight sweep. Each adds keys from the playhead,
+sampling the layer's own values at the ends of its window so the animation
+before and after carries on (keys of that property inside the window are
+replaced).
+
 ## Editor
 
 - **Stage:** drag, scale and rotate with snapping; the round side handles
@@ -177,6 +235,18 @@ points or nothing to draw, and broken gradients.
   back. The GPU renders each comp offscreen at the size it's shown and reuses
   the picture while nothing in it changes. Cut takes show their cut points on
   the clip; split and head-trim keep the source in place through speed and cuts.
+- **Insert (⌘I, or the ⊞ button in the top bar):** a left panel with Media
+  (the library's shelves, a search box and a thumbnail grid: images shrunk
+  off-thread to 160 px, a frame of each video, audio cover art), Parts
+  (click or drag one to fill in its settings and insert it; “Save selection
+  as part…” writes the selected clips as a new part with their text as
+  settings) and Effects (applied to the selected clips at the playhead, one
+  undo step). Click inserts at the playhead on a new track above the
+  selection; dragging onto the stage or timeline does too, and on the stage
+  places sprites at the drop point. Hover a tile for the file name and size.
+- **Cover art:** the music's cover shows in the audio row's header and in the
+  inspector (Audio and Music): the picture embedded in the file, else an
+  image with the same name next to it, else a colored placeholder.
 - **Export** renders the current state with audio to `renders/cutout/<name>.mp4`.
 - **Claude panel (⌘J):** runs `claude -p` in the project root on the open
   scene, resuming one session per scene

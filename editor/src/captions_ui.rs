@@ -227,7 +227,7 @@ pub fn text_extras(ui: &mut egui::Ui, s: &mut TextSpec, t: f32, eps: f32) -> boo
     });
     let mut tail = s.tail.is_some();
     if switch(ui, &mut tail, "Bubble tail") {
-        s.tail = tail.then(|| Tail { to: [120.0, 260.0], kind: TailKind::Wedge, width: None, root: None, progress: Track::constant(1.0) });
+        s.tail = tail.then(|| Tail { to: [120.0, 260.0], kind: TailKind::Wedge, width: None, root: None, progress: Track::constant(1.0), from: Default::default() });
         ch = true;
     }
     if let Some(tl) = &mut s.tail {
@@ -247,7 +247,12 @@ pub fn text_extras(ui: &mut egui::Ui, s: &mut TextSpec, t: f32, eps: f32) -> boo
         });
         ui.horizontal(|ui| {
             ui.add_space(24.0 + LABEL_W + 4.0);
-            ui.label(RichText::new("px from the box's top-left").size(11.0).color(T_SUBDUED));
+            ui.label(RichText::new("px from the box's").size(11.0).color(T_SUBDUED));
+            egui::ComboBox::from_id_salt("tail_from").width(96.0).selected_text(tl.from.label()).show_ui(ui, |ui| {
+                for c in cutout_core::textfx::Corner::ALL {
+                    ch |= ui.selectable_value(&mut tl.from, c, c.label()).changed();
+                }
+            }).response.on_hover_text("The corner the tail is measured from: it stays there however long the text gets");
         });
         let mut w = tl.width.unwrap_or(if tl.kind == TailKind::Wedge { 88.0 } else { 60.0 });
         if num(ui, "Width", &mut w, 0.5) {

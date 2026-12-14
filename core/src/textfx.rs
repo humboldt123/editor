@@ -85,6 +85,43 @@ pub struct Tail {
     /// The wedge grows toward `to`; dots appear one at each third.
     #[serde(default = "one")]
     pub progress: Track<f32>,
+    /// The box corner `to` and `root` are measured from (x right, y down), so
+    /// a tail stays put however long the text gets.
+    #[serde(default, skip_serializing_if = "Corner::is_top_left")]
+    pub from: Corner,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Corner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+impl Corner {
+    pub const ALL: [Corner; 4] = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+    pub fn is_top_left(&self) -> bool {
+        *self == Corner::TopLeft
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Corner::TopLeft => "top-left",
+            Corner::TopRight => "top-right",
+            Corner::BottomLeft => "bottom-left",
+            Corner::BottomRight => "bottom-right",
+        }
+    }
+    /// The corner of a w x h box, in px from its top-left.
+    pub fn origin(&self, w: f32, h: f32) -> Vec2 {
+        match self {
+            Corner::TopLeft => [0.0, 0.0],
+            Corner::TopRight => [w, 0.0],
+            Corner::BottomLeft => [0.0, h],
+            Corner::BottomRight => [w, h],
+        }
+    }
 }
 
 /// The time-varying part of a text texture's key (empty for plain text).
@@ -119,7 +156,8 @@ fn caret_on(c: &Caret, n: f32, total: f32, t: f32) -> bool {
 }
 
 /// Characters in the text (line breaks count as one).
-fn full_len(s: &TextSpec, t: f32) -> usize {
+/// Characters the typewriter counts (line breaks are one each).
+pub fn full_len(s: &TextSpec, t: f32) -> usize {
     let (text, lines) = Assets::text_at(s, t);
     if s.lines.is_empty() {
         text.chars().count()
@@ -234,9 +272,10 @@ enum TailShape {
 }
 
 fn tail_shape(tl: &Tail, w: f32, h: f32, p: f32) -> Option<TailShape> {
-    let to = tl.to;
+    let o = tl.from.origin(w, h);
+    let to = [tl.to[0] + o[0], tl.to[1] + o[1]];
     let below = to[1] >= h / 2.0;
-    let root = tl.root.unwrap_or([w / 2.0 + (to[0] - w / 2.0) * 0.4, if below { h - 4.0 } else { 4.0 }]);
+    let root = tl.root.map(|r| [r[0] + o[0], r[1] + o[1]]).unwrap_or([w / 2.0 + (to[0] - w / 2.0) * 0.4, if below { h - 4.0 } else { 4.0 }]);
     match tl.kind {
         TailKind::Wedge => {
             if p <= 0.0 {
@@ -447,5 +486,18 @@ mod tests {
         assert!(!caret_on(&c, 10.0, 10.0, 0.5)); // 1.25 Hz: off from 0.4 s
         let hide = Caret { hide_done: true, ..Caret::default() };
         assert!(!caret_on(&hide, 10.0, 10.0, 0.1));
+    }
+
+    #[test]
+    fn tail_from_a_corner() {
+        let tl: Tail = serde_json::from_str(r#"{"to": [-44, 42], "root": [-92, -4], "from": "bottom_right", "width": 56}"#).unwrap();
+        let Some(TailShape::Wedge { base, tip }) = tail_shape(&tl, 300.0, 100.0, 1.0) else { panic!() };
+        assert_eq!(tip, [256.0, 142.0]);
+        assert_eq!(base, [[180.0, 86.0], [236.0, 86.0]]);
+        // top-left (the default) is unchanged
+        let tl: Tail = serde_json::from_str(r#"{"to": [50, 142], "root": [88, 96]}"#).unwrap();
+        assert!(serde_json::to_string(&tl).unwrap().find("from").is_none());
+        let Some(TailShape::Wedge { tip, .. }) = tail_shape(&tl, 300.0, 100.0, 1.0) else { panic!() };
+        assert_eq!(tip, [50.0, 142.0]);
     }
 }

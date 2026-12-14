@@ -4,6 +4,9 @@
 //!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t] [--no-audio]
 //!   cutout check  <scene.json>
 //!   cutout mix    <scene.json> <out.wav>
+//!   cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
+//!   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
+//!   cutout library <scene.json>
 
 use anyhow::{anyhow, bail, Context, Result};
 use cutout_core::{plan, scene, Assets, LayerKind, Scene};
@@ -17,6 +20,12 @@ const USAGE: &str = "usage:
   cutout check  <scene.json>
   cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
+  cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
+                                             insert a part (as the editor's Insert panel does); writes
+                                             the scene back, or to -o
+  cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
+                                             apply an effect preset (flash_red, pop_in, flip_in…)
+  cutout library <scene.json>                list the shelves and parts the editor's Insert panel shows
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
   --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
@@ -44,7 +53,7 @@ impl Args {
         let mut it = std::env::args().skip(1).peekable();
         while let Some(a) = it.next() {
             if let Some(name) = a.strip_prefix("--") {
-                let takes_val = matches!(name, "scale" | "from" | "to" | "fps");
+                let takes_val = matches!(name, "scale" | "from" | "to" | "fps" | "at" | "out");
                 flags.push((name.to_string(), if takes_val { it.next() } else { None }));
             } else {
                 pos.push(a);
@@ -79,6 +88,9 @@ fn run() -> Result<()> {
         Some("check") if a.pos.len() == 2 => check(&a),
         Some("bench") if a.pos.len() == 2 => bench(&a),
         Some("mix") if a.pos.len() == 3 => mix_cmd(&a),
+        Some("insert-part") if a.pos.len() >= 3 => insert_part(&a),
+        Some("effect") if a.pos.len() >= 4 => effect(&a),
+        Some("library") if a.pos.len() == 2 => library(&a),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -474,5 +486,82 @@ fn bench(a: &Args) -> Result<()> {
         worst * 1000.0,
         rayon::current_num_threads()
     );
+    Ok(())
+}
+
+/// `-o out.json` (or `--out`), else the scene itself.
+fn out_path(a: &Args) -> (Vec<String>, PathBuf) {
+    let mut pos = vec![];
+    let mut out = a.flags.iter().find(|(n, _)| n == "out").and_then(|(_, v)| v.clone()).map(PathBuf::from);
+    let mut it = a.pos.iter();
+    while let Some(p) = it.next() {
+        if p == "-o" {
+            out = it.next().map(PathBuf::from);
+        } else {
+            pos.push(p.clone());
+        }
+    }
+    let out = out.unwrap_or_else(|| PathBuf::from(&pos[1]));
+    (pos, out)
+}
+
+fn insert_part(a: &Args) -> Result<()> {
+    let (pos, out) = out_path(a);
+    let (mut scene, assets) = open(&pos[1])?;
+    let part = cutout_core::parts::Part::load(Path::new(&pos[2]))?;
+    let mut values = cutout_core::parts::Values::new();
+    for kv in &pos[3..] {
+        let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("expected key=value, got \"{kv}\""))?;
+        values.insert(k.to_string(), part.parse_value(k, v)?);
+    }
+    let t = a.num("at")?.unwrap_or(0.0);
+    let place = cutout_core::library::Placement { t, above: None, near: None, exact: false };
+    let idx = cutout_core::parts::insert_part(&mut scene, &assets.root, &part, &values, &place)?;
+    scene.save(&out)?;
+    let ids: Vec<&str> = idx.iter().map(|&i| scene.layers[i].id.as_str()).collect();
+    eprintln!("inserted {} at {t}s: {} -> {}", part.name, ids.join(", "), out.display());
+    Ok(())
+}
+
+fn effect(a: &Args) -> Result<()> {
+    let (pos, out) = out_path(a);
+    let (mut scene, _) = open(&pos[1])?;
+    let i = scene.layers.iter().position(|l| l.id == pos[2]).ok_or_else(|| anyhow!("no layer \"{}\"", pos[2]))?;
+    let t = a.num("at")?.unwrap_or(0.0);
+    if cutout_core::effects::find(&pos[3]).is_none() {
+        let all: Vec<&str> = cutout_core::effects::EFFECTS.iter().map(|e| e.id).collect();
+        bail!("unknown effect \"{}\" (one of: {})", pos[3], all.join(" "));
+    }
+    cutout_core::effects::apply(&mut scene, i, &pos[3], t).map_err(|e| anyhow!(e))?;
+    scene.save(&out)?;
+    eprintln!("{} on {} at {t}s -> {}", pos[3], pos[2], out.display());
+    Ok(())
+}
+
+fn library(a: &Args) -> Result<()> {
+    let p = PathBuf::from(&a.pos[1]);
+    let root = scene::find_root(&p);
+    let lib = cutout_core::library::Library::find(Some(&p), &root);
+    match &lib.file {
+        Some(f) => println!("library: {}", f.display()),
+        None => println!("library: none found, one shelf per media folder"),
+    }
+    for s in &lib.shelves {
+        let n = lib.items(s).len();
+        let mode = s.insert.map_or("by file type", |m| m.label());
+        println!("  shelf  {:<22} {:<36} {n:>4} files  ({mode})", s.name, s.dir);
+    }
+    for f in &lib.parts {
+        println!("  parts  {:<22} {}", f.name, f.dir);
+        for pf in lib.part_files(f) {
+            match cutout_core::parts::Part::load(&pf) {
+                Ok(part) => {
+                    let ps: Vec<String> = part.params.iter().map(|p| format!("{}={}", p.key, p.default)).collect();
+                    println!("         - {:<20} {}", part.name, ps.join(" "));
+                }
+                Err(e) => println!("         ! {e:#}"),
+            }
+        }
+    }
     Ok(())
 }

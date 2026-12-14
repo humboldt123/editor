@@ -45,6 +45,8 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
                 if icon_button(ui, ph::ARROW_CLOCKWISE, "Redo (⌘⇧Z)", !app.history_empty(false)) {
                     app.redo();
                 }
+                ui.add_space(8.0);
+                icon_toggle(ui, &mut app.insert.open, ph::PLUS_SQUARE, "Insert: media, parts and effects from the project library (⌘I)");
                 // scene name, centred
                 let name = app.path.as_ref().and_then(|p| p.file_name()).map_or("untitled".into(), |n| n.to_string_lossy().to_string());
                 let title = format!("{name}{}", if app.dirty { "  •" } else { "" });
@@ -682,6 +684,7 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
             s.audio = p.map(|path| scene::AudioRef { path, offset: 0.0 });
         });
         if let Some(a) = &mut s.audio {
+            crate::cover::row(ui, &root, &a.path);
             ch |= num(ui, "Offset (s)", &mut a.offset, 0.01);
         }
         ch |= path_row(ui, ph::SUBTITLES, "Words", s.words.as_ref().map(|a| a.path.clone()), &root, &["json"], |p| {
@@ -1204,6 +1207,7 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
             });
         });
         let Some(m) = &mut s.music else { return };
+        crate::cover::row(ui, root, &m.path);
         ch |= num(ui, "Offset (s)", &mut m.offset, 0.01);
         ch |= num(ui, "Speed", &mut m.speed, 0.0005);
         m.speed = m.speed.clamp(0.25, 4.0);

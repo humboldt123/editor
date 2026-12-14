@@ -6,12 +6,15 @@ pub mod assets;
 pub mod captions;
 pub mod cpu;
 pub mod dsp;
+pub mod effects;
 mod comp;
 pub mod media;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod library;
 pub mod marks;
 pub mod mix;
+pub mod parts;
 pub mod plan;
 pub mod raster;
 pub mod scene;
