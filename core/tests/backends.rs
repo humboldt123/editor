@@ -8,7 +8,14 @@ use std::path::Path;
 
 #[test]
 fn cpu_and_gpu_agree_on_teacher() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scenes/subliminal_teacher.json");
+    // the test scene and its images live in the reels repo
+    let path = std::env::var("CUTOUT_TEST_SCENE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal_teacher.json")
+    });
+    if !path.exists() {
+        eprintln!("no test scene at {} (set CUTOUT_TEST_SCENE): skipping", path.display());
+        return;
+    }
     let scene = Scene::load(&path).unwrap();
     let mut assets = Assets::new(scene::find_root(&path));
     let Ok(mut gpu) = Gpu::headless() else {

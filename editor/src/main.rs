@@ -214,8 +214,17 @@ impl App {
         }
     }
 
+    /// Where file dialogs start: the reels repo keeps scenes in scripts/cutout/scenes.
+    fn scenes_dir(&self) -> PathBuf {
+        if let Some(d) = self.path.as_ref().and_then(|p| p.parent()) {
+            return d.to_path_buf();
+        }
+        let d = self.assets.root.join("scripts/cutout/scenes");
+        if d.is_dir() { d } else { self.assets.root.clone() }
+    }
+
     pub fn save_as(&mut self) {
-        let dir = self.assets.root.join("scripts/cutout/scenes");
+        let dir = self.scenes_dir();
         if let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).set_file_name("scene.json").save_file() {
             self.path = Some(p);
             self.save();
@@ -223,7 +232,7 @@ impl App {
     }
 
     pub fn open_dialog(&mut self) {
-        let dir = self.assets.root.join("scripts/cutout/scenes");
+        let dir = self.scenes_dir();
         if let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).pick_file() {
             self.open(&p);
         }

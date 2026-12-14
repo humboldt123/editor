@@ -24,11 +24,11 @@ const USER_BUBBLE: Color32 = Color32::from_rgb(70, 48, 30);
 const ERR: Color32 = Color32::from_rgb(232, 96, 86);
 const EDGE: Color32 = Color32::from_rgb(38, 43, 46);
 
-const ALLOWED_TOOLS: &str = "Read Edit Write Glob Grep Bash(python3:*) Bash(ffmpeg:*) Bash(ffprobe:*) Bash(ls:*) Bash(curl:*) Bash(scripts/cutout/target/release/cutout:*)";
+const ALLOWED_TOOLS: &str = "Read Edit Write Glob Grep Bash(python3:*) Bash(ffmpeg:*) Bash(ffprobe:*) Bash(ls:*) Bash(curl:*) Bash(cutout:*)";
 
 const SUGGESTIONS: [&str; 4] = ["Make it bob gently", "Add a caption card above this", "Tighten the timing to the words", "Generate a background with fal"];
 
-const GUIDE: &str = "\
+const GUIDE: &str = concat!("\
 You are the assistant inside the cutout editor, a native editor for paper-cutout reel scenes. \
 The user is looking at the scene in the editor right now; every message ends with an <editor-context> block \
 (scene path relative to the repo root, playhead time, canvas size/fps, the selected layer's id and JSON, selected keyframes). \
@@ -37,16 +37,16 @@ The user is looking at the scene in the editor right now; every message ends wit
 How to work:
 - Edit the scene JSON at the given path in place. The editor reloads it from disk as soon as you save. \
 Keep it valid JSON with 2-space indent, and leave other layers and fields untouched unless asked.
-- The format is defined by scripts/cutout/core/src/scene.rs and scripts/cutout/core/src/anim.rs (read them once if you need to). \
+- The format is defined by the editor's source: ", env!("CARGO_MANIFEST_DIR"), "/../core/src/scene.rs and ", env!("CARGO_MANIFEST_DIR"), "/../core/src/anim.rs (read them once if you need to). \
 Layers have type image/text/solid/baked. Transform tracks are either a constant or a list of {\"t\",\"v\",\"ease\"} keyframes; \
 eases are linear/hold/in/out/inout/smooth/back or {\"bezier\":[x1,y1,x2,y2]}. Rotation is clockwise degrees. \
 `track` is the timeline row (higher draws on top), `group` is a folder name. Layers can also have sticker/shadow/wobble/shake.
-- After editing, run `scripts/cutout/target/release/cutout check <scene>` and fix whatever it reports.
+- After editing, run `cutout check <scene>` and fix whatever it reports.
 - Follow the repo's CLAUDE.md / AGENTS.md rules: curly quotes in text, keep text out of the bottom 20% and the right-side icon rail, no static text PNGs. \
 The reel-cutout-scenes skill may be available for style guidance.
 - New image assets go under assets/sources/<slug>/. For generated images use the fal MCP tools if you have them, \
 otherwise the fal HTTP API via curl with $FAL_KEY; if neither is available, say so plainly instead of faking an asset.
-- Reply briefly (2-4 sentences): what you changed, and anything the user should check.";
+- Reply briefly (2-4 sentences): what you changed, and anything the user should check.");
 
 /// What the editor knows right now; passed to `ui` and `send` every call.
 pub struct AiContext {
