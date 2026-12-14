@@ -2,8 +2,11 @@
 //!
 //!   cutout-editor [scene.json]
 
+mod ai;
 mod audio;
 mod keys;
+mod overlay;
+mod words_edit;
 mod panels;
 mod stage;
 mod timeline;
@@ -54,6 +57,7 @@ pub struct App {
     pub stage: stage::StageState,
     pub camera_on: bool,
     pub show_safe: bool,
+    pub overlay: overlay::Overlay,
     pub snap: bool,
     pub interacting: bool,
     pub errors: Vec<String>,
@@ -69,6 +73,10 @@ pub struct App {
     pub beats: Vec<f32>,
     pub audio: Option<audio::Audio>,
     pub export: Option<Export>,
+    pub ai: ai::Ai,
+    pub show_ai: bool,
+    pub words_dirty: bool,
+    pub transcript: Option<String>,
 }
 
 pub struct Export {
@@ -114,6 +122,7 @@ impl App {
             stage: Default::default(),
             camera_on: true,
             show_safe: true,
+            overlay: Default::default(),
             snap: true,
             interacting: false,
             errors: vec![],
@@ -129,6 +138,10 @@ impl App {
             beats: vec![],
             audio: None,
             export: None,
+            ai: ai::Ai::new(),
+            show_ai: false,
+            words_dirty: false,
+            transcript: None,
         };
         if let Some(p) = arg {
             app.open(&p);
@@ -181,6 +194,12 @@ impl App {
         let Some(p) = self.path.clone() else {
             return self.save_as();
         };
+        if self.words_dirty {
+            if let Err(e) = words_edit::save(self) {
+                self.status = format!("words not saved: {e:#}");
+                return;
+            }
+        }
         match self.scene.save(&p) {
             Ok(()) => {
                 self.dirty = false;
@@ -256,6 +275,39 @@ impl App {
         self.t = t.min(self.scene.duration);
         self.selected = sel.and_then(|id| self.scene.layers.iter().position(|l| l.id == id));
         self.status = format!("reloaded {} (changed on disk)", self.rel(p));
+    }
+
+    fn ai_context(&self) -> ai::AiContext {
+        let sel = self.selected.and_then(|i| self.scene.layers.get(i));
+        let keys = self.tl.sel.iter().filter_map(|k| {
+            let l = self.scene.layers.get(k.layer)?;
+            Some(format!("{} {} key #{}", l.id, k.prop.label().to_lowercase(), k.idx + 1))
+        });
+        ai::AiContext {
+            root: self.assets.root.clone(),
+            scene_path: self.path.as_ref().map(|p| std::fs::canonicalize(p).unwrap_or(p.clone())),
+            t: self.t,
+            selected: sel.map(|l| (l.id.clone(), serde_json::to_string_pretty(l).unwrap_or_default())),
+            selected_keys: keys.collect(),
+            canvas: (self.scene.width, self.scene.height),
+            fps: self.scene.fps,
+        }
+    }
+
+    fn ai_panel(&mut self, ctx: &egui::Context) {
+        let cx = self.ai_context();
+        let mut sent = None;
+        egui::SidePanel::right("claude").resizable(true).default_width(340.0).min_width(280.0).frame(egui::Frame::new()).show(ctx, |ui| {
+            sent = self.ai.ui(ui, &cx);
+        });
+        if let Some(msg) = sent {
+            // Claude edits the file on disk, so it must hold what's on screen
+            if self.dirty {
+                self.save();
+            }
+            let cx = self.ai_context();
+            self.ai.send(msg, &cx);
+        }
     }
 
     // ---------------------------------------------------------------- edits
@@ -365,6 +417,14 @@ fn style(ctx: &egui::Context) {
         add("unicode", load("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0), fam, false);
     }
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    // bold Helvetica for the platform mock overlays
+    if let Some(d) = load("/System/Library/Fonts/HelveticaNeue.ttc", 1) {
+        fonts.font_data.insert("helvetica_bold".into(), std::sync::Arc::new(d));
+        fonts.families.insert(egui::FontFamily::Name("bold".into()), vec!["helvetica_bold".into(), "phosphor".into(), "helvetica".into(), "unicode".into()]);
+    } else {
+        let v = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts.families.insert(egui::FontFamily::Name("bold".into()), v);
+    }
     ctx.set_fonts(fonts);
 
     // values after rerun's re_ui: few grey levels, flat buttons, accent only on selection
@@ -463,6 +523,19 @@ impl eframe::App for App {
         panels::bottom_bar(self, ctx);
         timeline::timeline(self, ctx);
         panels::inspector(self, ctx);
+        if self.ai.poll() {
+            ctx.request_repaint();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::J)) {
+            self.show_ai = !self.show_ai;
+        }
+        if self.show_ai {
+            self.ai_panel(ctx);
+        }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("open_transcript"))).unwrap_or(false) {
+            words_edit::open_transcript(self);
+        }
+        words_edit::transcript_window(self, ctx);
         panels::transport(self, ctx);
         if let Some(t) = panels::take_jump(ctx) {
             if self.playing.is_some() {

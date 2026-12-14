@@ -61,10 +61,22 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
                     if ui.add_enabled(!busy, b).on_hover_text("Render this scene (as it is now, saved or not) to renders/cutout/<name>.mp4 with its audio").clicked() {
                         app.start_export();
                     }
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
+                    icon_toggle(ui, &mut app.show_ai, ph::SPARKLE, "Ask Claude to edit this scene (⌘J)");
+                    ui.add_space(4.0);
                     ui.label(RichText::new(format!("{:.1} ms", app.draw_ms)).color(T_SUBDUED).monospace().size(10.5)).on_hover_text("Last full-resolution stage draw");
                     ui.add_space(6.0);
-                    icon_toggle(ui, &mut app.show_safe, ph::DEVICE_MOBILE, "Instagram safe zones");
+                    let o = app.overlay.resolve(app.scene.width as f32, app.scene.height as f32);
+                    ui.menu_button(RichText::new(ph::CARET_DOWN).size(11.0).color(T_SUBDUED), |ui| {
+                        for v in crate::overlay::Overlay::ALL {
+                            if ui.selectable_label(app.overlay == v, format!("{}  {}", v.icon(), v.label())).clicked() {
+                                app.overlay = v;
+                                app.show_safe = true;
+                                ui.close_menu();
+                            }
+                        }
+                    }).response.on_hover_text("Which app's UI to mock over the frame");
+                    icon_toggle(ui, &mut app.show_safe, o.icon(), &format!("Show the {} UI over the frame (what it covers)", o.label()));
                     icon_toggle(ui, &mut app.camera_on, ph::VIDEO_CAMERA, "Preview through the scene camera (push-in, shake)");
                 });
             });
@@ -544,7 +556,15 @@ pub fn inspector(app: &mut App, ctx: &egui::Context) {
                 // fields get a box here (buttons elsewhere stay flat)
                 ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 39, 42);
                 ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(34, 39, 42);
+                // a layer picked on the stage takes over from a selected word
+                let prev = ui.ctx().data(|d| d.get_temp::<Option<usize>>(egui::Id::new("insp_sel")));
+                if app.selected.is_some() && prev != Some(app.selected) {
+                    app.tl.word = None;
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("insp_sel"), app.selected));
+                let word = crate::words_edit::inspector(app, ui);
                 let changed = match app.selected {
+                    _ if word => false,
                     Some(i) if i < app.scene.layers.len() => layer_inspector(app, ui, i),
                     _ => scene_inspector(app, ui),
                 };
@@ -636,6 +656,9 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
         });
         if let Some(w) = &mut s.words {
             ch |= num(ui, "Offset (s)", &mut w.offset, 0.01);
+            if ui.button(format!("{}  Edit transcript…", ph::TEXT_ALIGN_LEFT)).on_hover_text("Fix caption words as plain text; or click a word on the Words row").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("open_transcript"), true));
+            }
         }
     });
     section(ui, ph::NOTE_PENCIL, "Notes", |ui| {

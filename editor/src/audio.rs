@@ -273,6 +273,9 @@ pub fn paint_rows(app: &App, p: &egui::Painter, area: Rect, left: f32, mut y: f3
             let now = app.t >= w.s && app.t < w.e;
             let wr = Rect::from_min_max(pos2(x0, y + 2.0), pos2(x1.max(x0 + 2.0), y + WORDS_H - 2.0));
             clip.rect_filled(wr, 2.0, if now { Color32::from_rgb(120, 90, 50) } else { Color32::from_rgb(56, 54, 62) });
+            if tl.word.is_some_and(|k| std::ptr::eq(&app.words[k], w)) {
+                clip.rect_stroke(wr, 2.0, egui::Stroke::new(1.5f32, crate::ACCENT), egui::StrokeKind::Inside);
+            }
             let wc = clip.with_clip_rect(wr.intersect(clip.clip_rect()));
             wc.text(pos2(x0 + 3.0, wr.center().y), egui::Align2::LEFT_CENTER, &w.w, small.clone(), Color32::from_gray(225));
         }

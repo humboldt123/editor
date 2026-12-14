@@ -137,7 +137,8 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
         painter.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     if app.show_safe {
-        safe_zones(&painter, &view, cw, ch);
+        let title = app.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".to_string(), |s| s.to_string_lossy().replace('_', " "));
+        crate::overlay::draw(&painter, view.rect, app.overlay, (cw, ch), "vishnusreels", &title, app.t, app.scene.duration);
     }
 
     // ------------------------------------------------ input
@@ -406,27 +407,6 @@ fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 
 /// Instagram Reels covers the bottom ~20% (handle, caption, buttons) and the
 /// right-hand icon rail; the top ~12% has the Reels header.
-fn safe_zones(painter: &egui::Painter, view: &View, cw: f32, ch: f32) {
-    let shade = Color32::from_rgba_unmultiplied(255, 60, 60, 12);
-    let line = Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 90, 90, 90));
-    // bottom band (canvas coords, not camera: the UI sits on the screen)
-    let r = view.rect;
-    let y80 = r.min.y + r.height() * 0.8;
-    painter.rect_filled(Rect::from_min_max(pos2(r.min.x, y80), r.max), 0.0, shade);
-    painter.line_segment([pos2(r.min.x, y80), pos2(r.max.x, y80)], line);
-    // icon rail
-    let rail = Rect::from_min_max(pos2(r.min.x + r.width() * (1.0 - 130.0 / cw), r.min.y + r.height() * (1080.0 / ch)), pos2(r.max.x, y80));
-    painter.rect_filled(rail, 0.0, shade);
-    // header
-    let yh = r.min.y + r.height() * 0.11;
-    painter.line_segment([pos2(r.min.x, yh), pos2(r.max.x, yh)], Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 90, 90, 60)));
-    painter.text(pos2(r.min.x + 6.0, y80 + 4.0), egui::Align2::LEFT_TOP, "Reels UI", egui::FontId::proportional(11.0), Color32::from_rgba_unmultiplied(255, 140, 140, 160));
-    // centre lines, faint
-    let mid = Stroke::new(1.0f32, Color32::from_white_alpha(14));
-    painter.line_segment([pos2(r.center().x, r.min.y), pos2(r.center().x, r.max.y)], mid);
-    painter.line_segment([pos2(r.min.x, r.center().y), pos2(r.max.x, r.center().y)], mid);
-}
-
 /// Snap the moving layer's anchor and box edges to canvas centre, edges and the
 /// safe-zone line. Returns the extra delta and the guides to draw.
 fn snap_move(app: &App, d: &Drag, delta: Vec2, thresh: f32) -> (Vec2, Vec<Guide>) {

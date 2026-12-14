@@ -45,6 +45,8 @@ pub struct TlState {
     pub scrubbing: bool,
     rename: Option<(String, String)>,
     drop_track: Option<(u32, bool)>,
+    /// Selected caption word (index into app.words).
+    pub word: Option<usize>,
 }
 
 enum TlDrag {
@@ -53,6 +55,7 @@ enum TlDrag {
     Clips { lead: usize, start: Pos2, orig: Vec<(usize, Layer)>, edge: Edge, moved: bool },
     Marquee { start: Pos2, add: bool },
     Track { from: u32, start_y: f32, moved: bool },
+    Word { i: usize, edge: Edge, start_x: f32, orig: (f32, f32) },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -81,6 +84,7 @@ enum Hit {
     Lock(RowKind),
     KeyNav(RowKind, i8),
     Head(RowKind),
+    Word(usize, Edge),
     Empty,
 }
 
@@ -516,6 +520,16 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     // ---------------- hit testing
     let hit_at = |app: &App, pos: Pos2| -> Hit {
         if pos.y < rows_top {
+            let wy = area.min.y + RULER_H;
+            if !app.words.is_empty() && pos.x >= left && pos.y >= wy && pos.y < wy + crate::audio::WORDS_H {
+                for (i, w) in app.words.iter().enumerate() {
+                    let (x0, x1) = (app.tl.x_of(left, w.s), app.tl.x_of(left, w.e));
+                    if pos.x > x0 - 3.0 && pos.x < x1 + 3.0 {
+                        let grab = ((x1 - x0) * 0.25).clamp(2.0, 5.0);
+                        return Hit::Word(i, if pos.x < x0 + grab { Edge::In } else if pos.x > x1 - grab { Edge::Out } else { Edge::Body });
+                    }
+                }
+            }
             return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
         }
         let Some(row) = row_at(&rows, pos.y) else { return Hit::Empty };
@@ -565,7 +579,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     // hover cursor over clip edges
     if let Some(h) = ui.input(|i| i.pointer.hover_pos()).filter(|h| area.contains(*h) && app.tl.drag.is_none()) {
         match hit_at(app, h) {
-            Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+            Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) | Hit::Word(_, Edge::In) | Hit::Word(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
             Hit::Keys(_) | Hit::Caret(_) | Hit::Eye(_) | Hit::Lock(_) | Hit::KeyNav(..) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
             _ => {}
         }
@@ -575,6 +589,18 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
             match hit_at(app, pos) {
                 Hit::Ruler => app.tl.drag = Some(TlDrag::Scrub),
+                Hit::Word(i, edge) => {
+                    app.tl.word = Some(i);
+                    app.selected = None;
+                    app.tl.clips.clear();
+                    app.t = app.words[i].s;
+                    app.playing = None;
+                    if dbl {
+                        crate::words_edit::open_transcript(app);
+                    } else {
+                        app.tl.drag = Some(TlDrag::Word { i, edge, start_x: pos.x, orig: (app.words[i].s, app.words[i].e) });
+                    }
+                }
                 Hit::Keys(ks) => {
                     // clicking a key takes the playhead there, so the stage shows (and edits) that pose
                     if let Some(t) = keys::track(&app.scene, ks[0].layer, ks[0].prop).map(|tr| tr.time(ks[0].idx)) {
@@ -720,6 +746,26 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     if let (Some(pos), true) = (ptr, down) {
         let pps = app.tl.pps;
         match app.tl.drag.take() {
+            Some(TlDrag::Word { i, edge, start_x, orig }) => {
+                if i < app.words.len() {
+                    let dt = (pos.x - start_x) / pps;
+                    let (lo, hi) = crate::words_edit::bounds(&app.words, i);
+                    let w = &mut app.words[i];
+                    let (s0, e0) = (w.s, w.e);
+                    match edge {
+                        Edge::Body => {
+                            let d = dt.clamp(lo - orig.0, hi - orig.1);
+                            (w.s, w.e) = (orig.0 + d, orig.1 + d);
+                        }
+                        Edge::In => w.s = (orig.0 + dt).clamp(lo, w.e - 0.04),
+                        Edge::Out => w.e = (orig.1 + dt).clamp(w.s + 0.04, hi),
+                    }
+                    if (w.s, w.e) != (s0, e0) {
+                        crate::words_edit::touched(app);
+                    }
+                    app.tl.drag = Some(TlDrag::Word { i, edge, start_x, orig });
+                }
+            }
             Some(TlDrag::Scrub) => {
                 let t = app.tl.t_of(left, pos.x);
                 let (t, s) = snap(app, t, &[], pps, snap_on && mods.shift);
