@@ -147,7 +147,7 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                     for x in x0..x1 {
                         let p = inv.apply([x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1]]);
                         let (u, v) = (p[0] / tw, p[1] / th);
-                        if !(-0.01..=1.01).contains(&u) || !(-0.01..=1.01).contains(&v) {
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                             continue;
                         }
                         let a = trilinear::<1>(sl, u, v, it.lod)[0] / 255.0 * k;
@@ -168,7 +168,7 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                 for x in x0..x1 {
                     let p = inv.apply([x as f32 + 0.5, y as f32 + 0.5]);
                     let (u, v) = (p[0] / tw, p[1] / th);
-                    if !(-0.01..=1.01).contains(&u) || !(-0.01..=1.01).contains(&v) {
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         continue;
                     }
                     let s = trilinear::<4>(&tex.levels, u, v, it.lod);

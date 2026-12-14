@@ -187,9 +187,15 @@ pub fn draw_order(scene: &Scene, t: f32) -> Vec<usize> {
 /// Build the draw list for time t at `res` output px per canvas px.
 /// Layers whose textures fail to load are skipped and reported in `errors`.
 pub fn build(scene: &Scene, assets: &mut Assets, t: f32, res: f32, errors: &mut Vec<String>) -> FramePlan {
+    build_opts(scene, assets, t, res, true, errors)
+}
+
+/// As `build`, optionally ignoring the scene camera (the editor's "camera off" view).
+pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>) -> FramePlan {
     let ow = ((scene.width as f32 * res).round() as u32).max(1);
     let oh = ((scene.height as f32 * res).round() as u32).max(1);
-    let view = Affine::scale(res, res).then_after(&camera(scene, t));
+    let cam = if use_camera { camera(scene, t) } else { Affine::IDENTITY };
+    let view = Affine::scale(res, res).then_after(&cam);
     let bg = scene.background;
     let ba = bg[3] as f32 / 255.0;
     let mut items = vec![];

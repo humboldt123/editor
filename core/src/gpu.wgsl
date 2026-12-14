@@ -1,0 +1,107 @@
+// Layer and finish passes for the wgpu backend. The maths mirrors cpu.rs:
+// pixel centre -> inverse affine -> texture px -> trilinear at an explicit LOD,
+// premultiplied "over" blending, then vignette + grain + quantise.
+
+struct Draw {
+    m0: vec4<f32>,   // tex px -> out px: a b c
+    m1: vec4<f32>,   //                   d e f
+    i0: vec4<f32>,   // out px -> tex px: a b c
+    i1: vec4<f32>,   //                   d e f
+    tex: vec4<f32>,  // tex w, tex h, lod, opacity
+    sh: vec4<f32>,   // shadow rgb, shadow alpha
+    off: vec4<f32>,  // offset x y (out px), out w, out h
+};
+
+@group(0) @binding(0) var<uniform> d: Draw;
+@group(1) @binding(0) var t_color: texture_2d<f32>;
+@group(1) @binding(1) var t_shadow: texture_2d<f32>;
+@group(1) @binding(2) var samp: sampler;
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    var corners = array<vec2<f32>, 4>(vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(1.0, 1.0));
+    let c = corners[vi] * d.tex.xy;
+    let p = vec2(dot(d.m0.xyz, vec3(c, 1.0)), dot(d.m1.xyz, vec3(c, 1.0))) + d.off.xy;
+    return vec4(p.x / d.off.z * 2.0 - 1.0, 1.0 - p.y / d.off.w * 2.0, 0.0, 1.0);
+}
+
+fn tex_uv(pos: vec2<f32>) -> vec2<f32> {
+    let q = pos - d.off.xy;
+    let p = vec2(dot(d.i0.xyz, vec3(q, 1.0)), dot(d.i1.xyz, vec3(q, 1.0)));
+    return p / d.tex.xy;
+}
+
+@fragment
+fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), d.tex.z);
+    return s * d.tex.w;
+}
+
+@fragment
+fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let a = textureSampleLevel(t_shadow, samp, tex_uv(pos.xy), d.tex.z).r * d.sh.w * d.tex.w;
+    return vec4(d.sh.rgb * a, a);
+}
+
+// ---------------------------------------------------------------- finish
+
+struct Fin {
+    size: vec4<f32>,  // out w, out h, res, grain
+    g: vec4<f32>,     // grain field w, h, vignette, unused
+    seed: vec4<u32>,
+};
+@group(0) @binding(0) var<uniform> f: Fin;
+@group(0) @binding(1) var accum: texture_2d<f32>;
+
+fn pcg(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+fn hash2(x: u32, y: u32, s: u32) -> u32 { return pcg(x ^ pcg(y ^ pcg(s))); }
+fn unit(h: u32) -> f32 { return f32(h >> 8u) * (1.0 / 16777216.0); }
+fn gauss(x: u32, y: u32, s: u32) -> f32 {
+    let h0 = hash2(x, y, s);
+    let h1 = pcg(h0);
+    let h2 = pcg(h1);
+    let h3 = pcg(h2);
+    return (unit(h0) + unit(h1) + unit(h2) + unit(h3) - 2.0) * 1.7320508;
+}
+
+@vertex
+fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(vi & 2u) * 2.0 - 1.0;
+    return vec4(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_finish(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = textureLoad(accum, vec2<i32>(pos.xy), 0);
+    var c = vec3(0.0);
+    if (s.a > 0.0) { c = s.rgb / s.a; }
+    if (f.g.z != 0.0) {
+        let xx = pos.x / f.size.x * 2.0 - 1.0;
+        let yy = pos.y / f.size.y * 2.0 - 1.0;
+        c *= 1.0 - f.g.z * (xx * xx * 0.6 + yy * yy * 0.5);
+    }
+    if (f.size.w != 0.0) {
+        let gx = clamp(pos.x / f.size.z * 0.5 - 0.5, 0.0, f.g.x - 1.0);
+        let gy = clamp(pos.y / f.size.z * 0.5 - 0.5, 0.0, f.g.y - 1.0);
+        let x0 = floor(gx);
+        let y0 = floor(gy);
+        let fx = gx - x0;
+        let fy = gy - y0;
+        let xi = u32(x0);
+        let yi = u32(y0);
+        let sd = f.seed.x;
+        let g00 = gauss(xi, yi, sd) * 14.0;
+        let g10 = gauss(xi + 1u, yi, sd) * 14.0;
+        let g01 = gauss(xi, yi + 1u, sd) * 14.0;
+        let g11 = gauss(xi + 1u, yi + 1u, sd) * 14.0;
+        let top = g00 + (g10 - g00) * fx;
+        let bot = g01 + (g11 - g01) * fx;
+        c += (top + (bot - top) * fy) * f.size.w / 255.0;
+    }
+    return vec4(clamp(c, vec3(0.0), vec3(1.0)), clamp(s.a, 0.0, 1.0));
+}

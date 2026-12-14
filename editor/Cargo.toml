@@ -8,5 +8,11 @@ name = "cutout-editor"
 path = "src/main.rs"
 
 [dependencies]
-cutout-core = { path = "../core" }
+cutout-core = { path = "../core", features = ["gpu"] }
 anyhow.workspace = true
+eframe.workspace = true
+rfd = "0.15"
+serde_json.workspace = true
+serde.workspace = true
+image.workspace = true
+cpal = "0.15"

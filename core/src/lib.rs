@@ -4,6 +4,8 @@
 pub mod anim;
 pub mod assets;
 pub mod cpu;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod plan;
 pub mod raster;
 pub mod scene;

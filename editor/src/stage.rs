@@ -1,0 +1,468 @@
+//! The stage: shows the GPU frame, picks layers, and drags/scales/rotates them
+//! with snapping to the centre lines and Instagram's safe zones.
+
+use crate::{App, ACCENT};
+use cutout_core::anim::{Ease, Vec2};
+use cutout_core::plan::{self, Affine};
+use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Sense, Stroke};
+
+#[derive(Default)]
+pub struct StageState {
+    /// Extra zoom on top of fit-to-panel, and pan in screen points.
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    drag: Option<Drag>,
+    guides: Vec<Guide>,
+    pub hover: Option<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Move,
+    Scale,
+    Rotate,
+    Pan,
+}
+
+struct Drag {
+    kind: Kind,
+    layer: usize,
+    start_screen: Pos2,
+    start_canvas: Vec2,
+    start_pose: plan::Pose,
+    start_pos: Vec2,
+    start_scale: f32,
+    start_rot: f32,
+    anchor_screen: Pos2,
+    start_pan: egui::Vec2,
+}
+
+#[derive(Clone, Copy)]
+enum Guide {
+    V(f32),
+    H(f32),
+}
+
+/// Canvas px <-> screen points for this frame.
+#[derive(Clone, Copy)]
+struct View {
+    rect: Rect,
+    /// screen points per canvas px
+    k: f32,
+    cam: Affine,
+    cam_inv: Affine,
+}
+impl View {
+    fn to_screen(&self, p: Vec2) -> Pos2 {
+        let c = self.cam.apply(p);
+        pos2(self.rect.min.x + c[0] * self.k, self.rect.min.y + c[1] * self.k)
+    }
+    fn to_canvas(&self, s: Pos2) -> Vec2 {
+        self.cam_inv.apply([(s.x - self.rect.min.x) / self.k, (s.y - self.rect.min.y) / self.k])
+    }
+}
+
+const HANDLE: f32 = 6.0;
+const ROT_ARM: f32 = 34.0;
+
+/// The selected layer's outline corners (canvas px) and anchor at time t.
+fn layer_corners(app: &App, i: usize) -> Option<([Vec2; 4], Vec2, plan::Pose)> {
+    let l = app.scene.layers.get(i)?;
+    let size = layer_size(app, i)?;
+    let p = plan::pose(l, app.t);
+    let m = plan::local_to_canvas(&p, size);
+    Some(([m.apply([0.0, 0.0]), m.apply([size[0], 0.0]), m.apply([size[0], size[1]]), m.apply([0.0, size[1]])], p.position, p))
+}
+
+/// The layer's own size, from the texture the last frame drew (or built now).
+fn layer_size(app: &App, i: usize) -> Option<Vec2> {
+    if let Some(p) = &app.last_plan {
+        if let Some(it) = p.items.iter().find(|it| it.layer == i) {
+            return Some(it.tex.size);
+        }
+    }
+    match &app.scene.layers[i].kind {
+        cutout_core::LayerKind::Solid(s) => Some(s.size),
+        _ => None,
+    }
+}
+
+/// Topmost layer whose pixels are under the output-space point.
+fn pick(app: &App, out: Vec2, skip_above: Option<usize>) -> Option<usize> {
+    let p = app.last_plan.as_ref()?;
+    let mut seen_skip = skip_above.is_none();
+    for it in p.items.iter().rev() {
+        if !seen_skip {
+            if Some(it.layer) == skip_above {
+                seen_skip = true;
+            }
+            continue;
+        }
+        if app.scene.layers.get(it.layer).map_or(true, |l| l.locked) {
+            continue;
+        }
+        let q = it.inv.apply(out);
+        let (x, y) = (q[0].floor() as i64, q[1].floor() as i64);
+        if x < 0 || y < 0 || x >= it.tex.w as i64 || y >= it.tex.h as i64 {
+            continue;
+        }
+        let l0 = &it.tex.levels[0];
+        if l0.data[(y as usize * l0.w as usize + x as usize) * 4 + 3] > 24 {
+            return Some(it.layer);
+        }
+    }
+    None
+}
+
+pub fn stage(app: &mut App, ui: &mut egui::Ui) {
+    if app.stage.zoom <= 0.0 {
+        app.stage.zoom = 1.0;
+    }
+    let avail = ui.available_rect_before_wrap();
+    let (cw, ch) = (app.scene.width as f32, app.scene.height as f32);
+    let fit = ((avail.width() - 40.0) / cw).min((avail.height() - 40.0) / ch).max(0.05);
+    let k = fit * app.stage.zoom;
+    let size = vec2(cw * k, ch * k);
+    let rect = Rect::from_center_size(avail.center() + app.stage.pan, size);
+    let resp = ui.allocate_rect(avail, Sense::click_and_drag());
+
+    app.interacting = app.stage.drag.is_some() || app.playing.is_some();
+    app.redraw();
+
+    let cam = if app.camera_on { plan::camera(&app.scene, app.t) } else { Affine::IDENTITY };
+    let view = View { rect, k, cam, cam_inv: cam.invert().unwrap_or(Affine::IDENTITY) };
+    let painter = ui.painter_at(avail);
+    painter.rect_filled(rect.expand(1.0), 0.0, Color32::from_rgb(8, 8, 8));
+    if let Some(id) = app.tex_id {
+        painter.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    if app.show_safe {
+        safe_zones(&painter, &view, cw, ch);
+    }
+
+    // ------------------------------------------------ input
+    let mods = ui.input(|i| i.modifiers);
+    let hover = resp.hover_pos();
+    let out_res = app.last_plan.as_ref().map_or(1.0, |p| p.res);
+    let to_out = |s: Pos2| [(s.x - rect.min.x) / k * out_res, (s.y - rect.min.y) / k * out_res];
+    app.stage.hover = hover.and_then(|h| rect.contains(h).then(|| pick(app, to_out(h), None)).flatten());
+
+    // zoom with ⌘-scroll or pinch, pan with scroll / middle drag
+    if resp.hovered() {
+        let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+        if zoom != 1.0 {
+            app.stage.zoom = (app.stage.zoom * zoom).clamp(0.2, 8.0);
+        } else if scroll != egui::Vec2::ZERO && !mods.command {
+            app.stage.pan += scroll;
+        }
+    }
+
+    let handles = app.selected.and_then(|i| layer_corners(app, i)).map(|(c, a, p)| (c, a, p, c.map(|q| view.to_screen(q))));
+    let press = ui.input(|i| i.pointer.press_origin());
+
+    if resp.drag_started() {
+        let start = press.unwrap_or_else(|| resp.interact_pointer_pos().unwrap_or_default());
+        let middle = ui.input(|i| i.pointer.button_down(egui::PointerButton::Middle)) || mods.alt && mods.shift;
+        let mut kind = None;
+        let mut layer = app.selected.unwrap_or(0);
+        if middle {
+            kind = Some(Kind::Pan);
+        } else if let (Some(i), Some((_, _, _, scr))) = (app.selected, handles) {
+            let top_mid = pos2((scr[0].x + scr[1].x) / 2.0, (scr[0].y + scr[1].y) / 2.0);
+            let up = rot_dir(&scr);
+            let rot_h = top_mid + up * ROT_ARM;
+            if rot_h.distance(start) < HANDLE + 4.0 && !app.scene.layers[i].locked {
+                kind = Some(Kind::Rotate);
+            } else if scr.iter().any(|c| c.distance(start) < HANDLE + 4.0) && !app.scene.layers[i].locked {
+                kind = Some(Kind::Scale);
+            }
+        }
+        if kind.is_none() && rect.contains(start) {
+            let hit = pick(app, to_out(start), None);
+            // keep dragging the selected layer if the press is inside its box, even over others
+            let inside_sel = handles.map_or(false, |(_, _, _, scr)| point_in_quad(start, &scr));
+            match (inside_sel && app.selected.map_or(false, |i| !app.scene.layers[i].locked), hit) {
+                (true, _) => kind = Some(Kind::Move),
+                (false, Some(h)) => {
+                    app.selected = Some(h);
+                    layer = h;
+                    kind = Some(Kind::Move);
+                }
+                _ => {}
+            }
+        }
+        if let Some(kind) = kind {
+            if kind != Kind::Pan {
+                layer = app.selected.unwrap_or(layer);
+            }
+            let l = &app.scene.layers[layer.min(app.scene.layers.len().saturating_sub(1))];
+            let p = plan::pose(l, app.t);
+            app.stage.drag = Some(Drag {
+                kind,
+                layer,
+                start_screen: start,
+                start_canvas: view.to_canvas(start),
+                start_pose: p,
+                start_pos: l.transform.position.eval(app.t),
+                start_scale: l.transform.scale.eval(app.t),
+                start_rot: l.transform.rotation.eval(app.t),
+                anchor_screen: view.to_screen(p.position),
+                start_pan: app.stage.pan,
+            });
+        }
+    }
+
+    app.stage.guides.clear();
+    if let (Some(d), Some(cur)) = (app.stage.drag.as_ref(), resp.interact_pointer_pos()) {
+        let eps = app.frame_dt() * 0.5;
+        let t = app.t;
+        match d.kind {
+            Kind::Pan => app.stage.pan = d.start_pan + (cur - d.start_screen),
+            Kind::Move => {
+                let c = view.to_canvas(cur);
+                let mut delta = [c[0] - d.start_canvas[0], c[1] - d.start_canvas[1]];
+                if mods.shift {
+                    if delta[0].abs() > delta[1].abs() {
+                        delta[1] = 0.0
+                    } else {
+                        delta[0] = 0.0
+                    }
+                }
+                if app.snap && !mods.command {
+                    let (adj, guides) = snap_move(app, d, delta, 8.0 / (k * view.cam.a.abs().max(1e-3)));
+                    delta[0] += adj[0];
+                    delta[1] += adj[1];
+                    app.stage.guides = guides;
+                }
+                let v = [round2(d.start_pos[0] + delta[0]), round2(d.start_pos[1] + delta[1])];
+                app.scene.layers[d.layer].transform.position.set_at(t, v, eps, Ease::Smooth);
+                app.edited();
+            }
+            Kind::Scale => {
+                let r0 = d.start_screen.distance(d.anchor_screen).max(1.0);
+                let r1 = cur.distance(d.anchor_screen);
+                let mut s = d.start_scale * r1 / r0;
+                if mods.shift {
+                    s = (s * 20.0).round() / 20.0;
+                }
+                app.scene.layers[d.layer].transform.scale.set_at(t, (s * 1000.0).round() / 1000.0, eps, Ease::Smooth);
+                app.edited();
+            }
+            Kind::Rotate => {
+                let a0 = (d.start_screen - d.anchor_screen).angle();
+                let a1 = (cur - d.anchor_screen).angle();
+                let mut r = d.start_rot + (a1 - a0).to_degrees();
+                if mods.shift {
+                    r = (r / 15.0).round() * 15.0;
+                }
+                app.scene.layers[d.layer].transform.rotation.set_at(t, (r * 100.0).round() / 100.0, eps, Ease::Smooth);
+                app.edited();
+            }
+        }
+    }
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+        app.stage.drag = None;
+    }
+
+    if resp.clicked() {
+        if let Some(h) = hover {
+            let below = if mods.alt { app.selected } else { None };
+            app.selected = pick(app, to_out(h), below).or(if mods.alt { pick(app, to_out(h), None) } else { None });
+        }
+    }
+
+    // arrow keys nudge the selection
+    if let Some(i) = app.selected {
+        if !ui.ctx().wants_keyboard_input() && !app.scene.layers[i].locked {
+            let step = if mods.shift { 10.0 } else { 1.0 };
+            let mut d = [0.0f32, 0.0];
+            ui.input(|inp| {
+                if inp.key_pressed(egui::Key::ArrowLeft) {
+                    d[0] -= step
+                }
+                if inp.key_pressed(egui::Key::ArrowRight) {
+                    d[0] += step
+                }
+                if inp.key_pressed(egui::Key::ArrowUp) {
+                    d[1] -= step
+                }
+                if inp.key_pressed(egui::Key::ArrowDown) {
+                    d[1] += step
+                }
+            });
+            if d != [0.0, 0.0] {
+                let eps = app.frame_dt() * 0.5;
+                let tr = &mut app.scene.layers[i].transform.position;
+                let v = tr.eval(app.t);
+                tr.set_at(app.t, [v[0] + d[0], v[1] + d[1]], eps, Ease::Smooth);
+                app.edited();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                app.selected = None;
+            }
+        }
+    }
+
+    // ------------------------------------------------ overlays
+    let guide_col = Color32::from_rgb(255, 70, 200);
+    for g in &app.stage.guides {
+        match *g {
+            Guide::V(x) => painter.line_segment([view.to_screen([x, 0.0]), view.to_screen([x, ch])], Stroke::new(1.0f32, guide_col)),
+            Guide::H(y) => painter.line_segment([view.to_screen([0.0, y]), view.to_screen([cw, y])], Stroke::new(1.0f32, guide_col)),
+        };
+    }
+    if let Some(hv) = app.stage.hover.filter(|h| Some(*h) != app.selected) {
+        if let Some((c, _, _)) = layer_corners(app, hv) {
+            let s: Vec<Pos2> = c.iter().map(|q| view.to_screen(*q)).collect();
+            painter.add(egui::Shape::closed_line(s, Stroke::new(1.0f32, Color32::from_white_alpha(90))));
+        }
+    }
+    if let Some(i) = app.selected {
+        if let Some((c, a, _)) = layer_corners(app, i) {
+            let scr: Vec<Pos2> = c.iter().map(|q| view.to_screen(*q)).collect();
+            let locked = app.scene.layers[i].locked;
+            let col = if locked { Color32::GRAY } else { ACCENT };
+            painter.add(egui::Shape::closed_line(scr.clone(), Stroke::new(1.5f32, col)));
+            if !locked {
+                let arr = [scr[0], scr[1], scr[2], scr[3]];
+                let top_mid = pos2((scr[0].x + scr[1].x) / 2.0, (scr[0].y + scr[1].y) / 2.0);
+                let rot_h = top_mid + rot_dir(&arr) * ROT_ARM;
+                painter.line_segment([top_mid, rot_h], Stroke::new(1.0f32, col));
+                painter.circle(rot_h, HANDLE, Color32::from_rgb(30, 30, 30), Stroke::new(1.5f32, col));
+                for p in &scr {
+                    painter.rect(Rect::from_center_size(*p, vec2(HANDLE * 2.0, HANDLE * 2.0)), 1.0, Color32::from_rgb(30, 30, 30), Stroke::new(1.5f32, col), egui::StrokeKind::Middle);
+                }
+            }
+            let ap = view.to_screen(a);
+            painter.circle_stroke(ap, 4.0, Stroke::new(1.5f32, col));
+            painter.line_segment([ap - vec2(7.0, 0.0), ap + vec2(7.0, 0.0)], Stroke::new(1.0f32, col));
+            painter.line_segment([ap - vec2(0.0, 7.0), ap + vec2(0.0, 7.0)], Stroke::new(1.0f32, col));
+        }
+    }
+    // cursor feedback
+    if let Some(h) = hover {
+        if let (Some(i), Some((_, _, _, scr))) = (app.selected, handles) {
+            if !app.scene.layers[i].locked {
+                let top_mid = pos2((scr[0].x + scr[1].x) / 2.0, (scr[0].y + scr[1].y) / 2.0);
+                if (top_mid + rot_dir(&scr) * ROT_ARM).distance(h) < HANDLE + 4.0 {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
+                } else if scr.iter().any(|c| c.distance(h) < HANDLE + 4.0) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                } else if app.stage.hover.is_some() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+        } else if app.stage.hover.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+    if app.stage.drag.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+    // zoom readout + fit button
+    let br = avail.right_bottom() - vec2(8.0, 8.0);
+    let fit_rect = Rect::from_min_size(br - vec2(110.0, 20.0), vec2(110.0, 20.0));
+    let txt = format!("{:.0}%   fit ⌘0", k * 100.0 * ui.ctx().pixels_per_point() / ui.ctx().pixels_per_point());
+    painter.text(fit_rect.right_center(), egui::Align2::RIGHT_CENTER, txt, egui::FontId::monospace(11.0), Color32::from_gray(140));
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num0)) {
+        app.stage.zoom = 1.0;
+        app.stage.pan = egui::Vec2::ZERO;
+    }
+}
+
+fn round2(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Unit vector from the box's top edge outward ("up" for the rotation handle).
+fn rot_dir(scr: &[Pos2; 4]) -> egui::Vec2 {
+    let top = pos2((scr[0].x + scr[1].x) / 2.0, (scr[0].y + scr[1].y) / 2.0);
+    let bot = pos2((scr[2].x + scr[3].x) / 2.0, (scr[2].y + scr[3].y) / 2.0);
+    let v = top - bot;
+    if v.length() < 1e-3 {
+        vec2(0.0, -1.0)
+    } else {
+        v.normalized()
+    }
+}
+
+fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
+    let mut sign = 0.0f32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        let c = (b - a).x * (p - a).y - (b - a).y * (p - a).x;
+        if c.abs() < 1e-6 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = c.signum();
+        } else if c.signum() != sign {
+            return false;
+        }
+    }
+    true
+}
+
+/// Instagram Reels covers the bottom ~20% (handle, caption, buttons) and the
+/// right-hand icon rail; the top ~12% has the Reels header.
+fn safe_zones(painter: &egui::Painter, view: &View, cw: f32, ch: f32) {
+    let shade = Color32::from_rgba_unmultiplied(255, 60, 60, 12);
+    let line = Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 90, 90, 90));
+    // bottom band (canvas coords, not camera: the UI sits on the screen)
+    let r = view.rect;
+    let y80 = r.min.y + r.height() * 0.8;
+    painter.rect_filled(Rect::from_min_max(pos2(r.min.x, y80), r.max), 0.0, shade);
+    painter.line_segment([pos2(r.min.x, y80), pos2(r.max.x, y80)], line);
+    // icon rail
+    let rail = Rect::from_min_max(pos2(r.min.x + r.width() * (1.0 - 130.0 / cw), r.min.y + r.height() * (1080.0 / ch)), pos2(r.max.x, y80));
+    painter.rect_filled(rail, 0.0, shade);
+    // header
+    let yh = r.min.y + r.height() * 0.11;
+    painter.line_segment([pos2(r.min.x, yh), pos2(r.max.x, yh)], Stroke::new(1.0f32, Color32::from_rgba_unmultiplied(255, 90, 90, 60)));
+    painter.text(pos2(r.min.x + 6.0, y80 + 4.0), egui::Align2::LEFT_TOP, "Reels UI", egui::FontId::proportional(11.0), Color32::from_rgba_unmultiplied(255, 140, 140, 160));
+    // centre lines, faint
+    let mid = Stroke::new(1.0f32, Color32::from_white_alpha(14));
+    painter.line_segment([pos2(r.center().x, r.min.y), pos2(r.center().x, r.max.y)], mid);
+    painter.line_segment([pos2(r.min.x, r.center().y), pos2(r.max.x, r.center().y)], mid);
+}
+
+/// Snap the moving layer's anchor and box edges to canvas centre, edges and the
+/// safe-zone line. Returns the extra delta and the guides to draw.
+fn snap_move(app: &App, d: &Drag, delta: Vec2, thresh: f32) -> (Vec2, Vec<Guide>) {
+    let (cw, ch) = (app.scene.width as f32, app.scene.height as f32);
+    let Some(size) = layer_size(app, d.layer) else { return ([0.0, 0.0], vec![]) };
+    let mut p = d.start_pose;
+    p.position = [p.position[0] + delta[0], p.position[1] + delta[1]];
+    let m = plan::local_to_canvas(&p, size);
+    let pts = [m.apply([0.0, 0.0]), m.apply([size[0], 0.0]), m.apply([size[0], size[1]]), m.apply([0.0, size[1]])];
+    let (x0, x1) = (pts.iter().map(|q| q[0]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[0]).fold(f32::MIN, f32::max));
+    let (y0, y1) = (pts.iter().map(|q| q[1]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[1]).fold(f32::MIN, f32::max));
+    let xs = [p.position[0], (x0 + x1) / 2.0, x0, x1];
+    let ys = [p.position[1], (y0 + y1) / 2.0, y0, y1];
+    let tx = [cw / 2.0, 0.0, cw];
+    let ty = [ch / 2.0, 0.0, ch, ch * 0.8];
+    let best = |vals: &[f32], targets: &[f32]| -> Option<(f32, f32)> {
+        let mut b: Option<(f32, f32)> = None;
+        for v in vals {
+            for t in targets {
+                let dd = t - v;
+                if dd.abs() < thresh && b.map_or(true, |(x, _)| dd.abs() < x.abs()) {
+                    b = Some((dd, *t));
+                }
+            }
+        }
+        b
+    };
+    let mut adj = [0.0, 0.0];
+    let mut g = vec![];
+    if let Some((dx, x)) = best(&xs, &tx) {
+        adj[0] = dx;
+        g.push(Guide::V(x));
+    }
+    if let Some((dy, y)) = best(&ys, &ty) {
+        adj[1] = dy;
+        g.push(Guide::H(y));
+    }
+    (adj, g)
+}

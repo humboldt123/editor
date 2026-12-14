@@ -1,1 +1,581 @@
-fn main() {}
+//! cutout-editor: drag, keyframe and time cutout scenes on the GPU.
+//!
+//!   cutout-editor [scene.json]
+
+mod audio;
+mod keys;
+mod panels;
+mod stage;
+mod timeline;
+
+use cutout_core::gpu::Gpu;
+use cutout_core::{plan, scene, Assets, Scene};
+use eframe::egui;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+fn main() -> eframe::Result<()> {
+    let arg = std::env::args().nth(1).map(PathBuf::from);
+    let opts = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 980.0]).with_min_inner_size([900.0, 600.0]).with_title("cutout"),
+        ..Default::default()
+    };
+    eframe::run_native("cutout", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, arg)))))
+}
+
+pub struct History {
+    undo: Vec<Scene>,
+    redo: Vec<Scene>,
+}
+
+pub struct App {
+    pub path: Option<PathBuf>,
+    pub scene: Scene,
+    pub assets: Assets,
+    gpu: Gpu,
+    render_state: eframe::egui_wgpu::RenderState,
+    pub tex_id: Option<egui::TextureId>,
+    /// Playhead, seconds.
+    pub t: f32,
+    pub playing: Option<(Instant, f32)>,
+    pub selected: Option<usize>,
+    history: History,
+    /// Scene before the current gesture's first edit (pushed to undo on that edit).
+    pre: Option<Scene>,
+    in_gesture: bool,
+    last_edit: Instant,
+    /// Bumped on every edit: the stage redraws when (t, rev, res, camera) changes.
+    pub rev: u64,
+    pub dirty: bool,
+    drawn: Option<(f32, u64, f32, bool)>,
+    pub last_plan: Option<plan::FramePlan>,
+    pub draw_ms: f32,
+    pub stage: stage::StageState,
+    pub camera_on: bool,
+    pub show_safe: bool,
+    pub snap: bool,
+    pub interacting: bool,
+    pub errors: Vec<String>,
+    pub status: String,
+    mtime: Option<SystemTime>,
+    last_poll: Instant,
+    last_autosave: Instant,
+    changed_on_disk: bool,
+    autosave_offer: Option<PathBuf>,
+    pub tl: timeline::TlState,
+    pub words: Vec<cutout_core::words::Word>,
+    words_key: Option<(String, u32)>,
+    pub beats: Vec<f32>,
+    pub audio: Option<audio::Audio>,
+}
+
+pub fn empty_scene() -> Scene {
+    serde_json::from_str(
+        r#"{"version":1,"duration":5,"layers":[{"id":"paper","type":"solid","color":[226,218,200,255],"size":[1080,1920],"transform":{"position":[540,960]}}]}"#,
+    )
+    .unwrap()
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext, arg: Option<PathBuf>) -> App {
+        let rs = cc.wgpu_render_state.clone().expect("cutout-editor needs the wgpu renderer");
+        let gpu = Gpu::new(rs.device.clone(), rs.queue.clone());
+        style(&cc.egui_ctx);
+        let root = scene::find_root(&arg.clone().unwrap_or_else(|| std::env::current_dir().unwrap()));
+        let mut app = App {
+            path: None,
+            scene: empty_scene(),
+            assets: Assets::new(root),
+            gpu,
+            render_state: rs,
+            tex_id: None,
+            t: 0.0,
+            playing: None,
+            selected: None,
+            history: History { undo: vec![], redo: vec![] },
+            pre: None,
+            in_gesture: false,
+            last_edit: Instant::now(),
+            rev: 0,
+            dirty: false,
+            drawn: None,
+            last_plan: None,
+            draw_ms: 0.0,
+            stage: Default::default(),
+            camera_on: true,
+            show_safe: true,
+            snap: true,
+            interacting: false,
+            errors: vec![],
+            status: String::new(),
+            mtime: None,
+            last_poll: Instant::now(),
+            last_autosave: Instant::now(),
+            changed_on_disk: false,
+            autosave_offer: None,
+            tl: Default::default(),
+            words: vec![],
+            words_key: None,
+            beats: vec![],
+            audio: None,
+        };
+        if let Some(p) = arg {
+            app.open(&p);
+        }
+        app
+    }
+
+    // ---------------------------------------------------------------- files
+
+    pub fn open(&mut self, p: &Path) {
+        match Scene::load(p) {
+            Ok(s) => {
+                let root = scene::find_root(p);
+                if root != self.assets.root {
+                    self.assets = Assets::new(root);
+                }
+                self.scene = s;
+                self.path = Some(p.to_path_buf());
+                self.mtime = mtime(p);
+                self.history = History { undo: vec![], redo: vec![] };
+                self.selected = None;
+                self.t = self.t.min(self.scene.duration);
+                self.dirty = false;
+                self.changed_on_disk = false;
+                self.rev += 1;
+                self.status = format!("opened {}", self.rel(p));
+                self.warm_up();
+                let auto = self.autosave_path();
+                self.autosave_offer = auto.filter(|a| mtime(a).zip(self.mtime).map_or(false, |(a, f)| a > f));
+            }
+            Err(e) => self.status = format!("{e:#}"),
+        }
+    }
+
+    /// Decode sources and build textures on worker threads before the first draw.
+    fn warm_up(&mut self) {
+        let t0 = Instant::now();
+        let n = (self.scene.duration * 4.0).ceil() as usize;
+        let times: Vec<f32> = (0..=n).map(|i| (i as f32 * 0.25).min(self.scene.duration)).collect();
+        self.assets.prebuild(&self.scene, &times);
+        self.status += &format!(" ({:.0} ms to load)", t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    pub fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(&self.assets.root).unwrap_or(p).display().to_string()
+    }
+
+    pub fn save(&mut self) {
+        let Some(p) = self.path.clone() else {
+            return self.save_as();
+        };
+        match self.scene.save(&p) {
+            Ok(()) => {
+                self.dirty = false;
+                self.mtime = mtime(&p);
+                self.changed_on_disk = false;
+                if let Some(a) = self.autosave_path() {
+                    let _ = std::fs::remove_file(a);
+                }
+                self.status = format!("saved {}", self.rel(&p));
+            }
+            Err(e) => self.status = format!("save failed: {e:#}"),
+        }
+    }
+
+    pub fn save_as(&mut self) {
+        let dir = self.assets.root.join("scripts/cutout/scenes");
+        if let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).set_file_name("scene.json").save_file() {
+            self.path = Some(p);
+            self.save();
+        }
+    }
+
+    pub fn open_dialog(&mut self) {
+        let dir = self.assets.root.join("scripts/cutout/scenes");
+        if let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).pick_file() {
+            self.open(&p);
+        }
+    }
+
+    fn autosave_path(&self) -> Option<PathBuf> {
+        let p = self.path.as_ref()?;
+        Some(self.assets.root.join("renders/autosave").join(p.file_name()?))
+    }
+
+    fn autosave(&mut self) {
+        if !self.dirty || self.last_autosave.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if let Some(a) = self.autosave_path() {
+            let _ = std::fs::create_dir_all(a.parent().unwrap());
+            if self.scene.save(&a).is_ok() {
+                self.status = format!("autosaved to {}", self.rel(&a));
+            }
+        }
+    }
+
+    /// Pick up edits made outside (the cloud Claude, a text editor, git pull).
+    fn poll_disk(&mut self) {
+        if self.last_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let Some(p) = self.path.clone() else { return };
+        let m = mtime(&p);
+        if m.is_some() && m != self.mtime {
+            if self.dirty {
+                self.changed_on_disk = true;
+            } else {
+                self.reload_keep_selection(&p);
+            }
+        }
+    }
+
+    fn reload_keep_selection(&mut self, p: &Path) {
+        let sel = self.selected.and_then(|i| self.scene.layers.get(i)).map(|l| l.id.clone());
+        let t = self.t;
+        let hist = std::mem::replace(&mut self.history, History { undo: vec![], redo: vec![] });
+        let old = self.scene.clone();
+        self.open(p);
+        self.history = hist;
+        self.history.undo.push(old);
+        self.t = t.min(self.scene.duration);
+        self.selected = sel.and_then(|id| self.scene.layers.iter().position(|l| l.id == id));
+        self.status = format!("reloaded {} (changed on disk)", self.rel(p));
+    }
+
+    // ---------------------------------------------------------------- edits
+
+    /// Call after changing `scene`. The first edit of a gesture records undo.
+    pub fn edited(&mut self) {
+        if !self.in_gesture {
+            if let Some(pre) = self.pre.take() {
+                self.history.undo.push(pre);
+                if self.history.undo.len() > 300 {
+                    self.history.undo.remove(0);
+                }
+                self.history.redo.clear();
+            }
+            self.in_gesture = true;
+        }
+        self.last_edit = Instant::now();
+        self.rev += 1;
+        self.dirty = true;
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.history.undo.pop() {
+            self.history.redo.push(std::mem::replace(&mut self.scene, s));
+            self.after_history();
+        }
+    }
+    pub fn redo(&mut self) {
+        if let Some(s) = self.history.redo.pop() {
+            self.history.undo.push(std::mem::replace(&mut self.scene, s));
+            self.after_history();
+        }
+    }
+    fn after_history(&mut self) {
+        self.rev += 1;
+        self.dirty = true;
+        self.in_gesture = false;
+        if self.selected.map_or(false, |i| i >= self.scene.layers.len()) {
+            self.selected = None;
+        }
+    }
+
+    pub fn frame_dt(&self) -> f32 {
+        1.0 / self.scene.fps.max(1.0)
+    }
+    /// Snap a time to the frame grid.
+    pub fn quantize(&self, t: f32) -> f32 {
+        ((t * self.scene.fps).round() / self.scene.fps).clamp(0.0, self.scene.duration)
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    /// Draw the stage texture if anything it depends on changed.
+    pub fn redraw(&mut self) {
+        let res = if self.interacting && self.draw_ms > 12.0 { 0.5 } else { 1.0 };
+        let key = (self.t, self.rev, res, self.camera_on);
+        if self.drawn == Some(key) {
+            return;
+        }
+        let t0 = Instant::now();
+        let mut errs = vec![];
+        let p = plan::build_opts(&self.scene, &mut self.assets, self.t, res, self.camera_on, &mut errs);
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        let resized = self.gpu.draw(&p, &mut enc);
+        self.gpu.queue.submit([enc.finish()]);
+        if resized || self.tex_id.is_none() {
+            let view = &self.gpu.targets().unwrap().display_view;
+            let mut r = self.render_state.renderer.write();
+            match self.tex_id {
+                Some(id) => r.update_egui_texture_from_wgpu_texture(&self.render_state.device, view, eframe::wgpu::FilterMode::Linear, id),
+                None => self.tex_id = Some(r.register_native_texture(&self.render_state.device, view, eframe::wgpu::FilterMode::Linear)),
+            }
+        }
+        if res == 1.0 {
+            self.draw_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        }
+        self.errors = errs;
+        self.last_plan = Some(p);
+        self.drawn = Some(key);
+    }
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn style(ctx: &egui::Context) {
+    // macOS fonts: Helvetica Neue for the UI, Menlo for numbers, Arial Unicode /
+    // Apple Symbols for arrows and shapes (egui's built-in font lacks them).
+    let mut fonts = egui::FontDefinitions::default();
+    let load = |path: &str, index: u32| std::fs::read(path).ok().map(|b| egui::FontData { index, ..egui::FontData::from_owned(b) });
+    let mut add = |name: &str, data: Option<egui::FontData>, fam: egui::FontFamily, front: bool| {
+        if let Some(d) = data {
+            fonts.font_data.insert(name.into(), std::sync::Arc::new(d));
+            let v = fonts.families.entry(fam).or_default();
+            if front {
+                v.insert(0, name.into())
+            } else {
+                v.push(name.into())
+            }
+        }
+    };
+    add("helvetica", load("/System/Library/Fonts/HelveticaNeue.ttc", 0), egui::FontFamily::Proportional, true);
+    add("menlo", load("/System/Library/Fonts/Menlo.ttc", 0), egui::FontFamily::Monospace, true);
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        add("symbols", load("/System/Library/Fonts/Apple Symbols.ttf", 0), fam.clone(), false);
+        add("unicode", load("/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0), fam, false);
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = egui::Color32::from_rgb(30, 30, 33);
+    v.window_fill = egui::Color32::from_rgb(36, 36, 40);
+    v.extreme_bg_color = egui::Color32::from_rgb(20, 20, 22);
+    v.faint_bg_color = egui::Color32::from_rgb(34, 34, 38);
+    v.selection.bg_fill = egui::Color32::from_rgb(170, 92, 36);
+    v.selection.stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(255, 200, 150));
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0f32, egui::Color32::from_rgb(48, 48, 52));
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(46, 46, 51);
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(46, 46, 51);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(60, 60, 66);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(60, 60, 66);
+    v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(80, 72, 66);
+    v.window_corner_radius = egui::CornerRadius::same(6);
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v);
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        s.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.interact_size.y = 20.0;
+        use egui::{FontFamily::*, FontId, TextStyle};
+        s.text_styles = [
+            (TextStyle::Heading, FontId::new(17.0, Proportional)),
+            (TextStyle::Body, FontId::new(13.0, Proportional)),
+            (TextStyle::Button, FontId::new(13.0, Proportional)),
+            (TextStyle::Small, FontId::new(10.5, Proportional)),
+            (TextStyle::Monospace, FontId::new(12.0, Monospace)),
+        ]
+        .into();
+    });
+}
+
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(232, 140, 64);
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.in_gesture {
+            self.pre = Some(self.scene.clone());
+        }
+        self.poll_disk();
+        self.autosave();
+        self.keyboard(ctx);
+
+        audio::sync(self);
+        let off = self.scene.audio.as_ref().map_or(0.0, |a| a.offset);
+        self.beats = self.audio.as_ref().map_or(vec![], |a| a.beats().iter().map(|b| b - off).collect());
+
+        // playback clock: the audio device's position when there is audio
+        if let Some((start, t0)) = self.playing {
+            let mut t = match self.audio.as_ref().filter(|a| a.ready()) {
+                Some(a) => a.time(off),
+                None => t0 + start.elapsed().as_secs_f32(),
+            };
+            if t >= self.scene.duration {
+                t = 0.0;
+                self.playing = Some((Instant::now(), 0.0));
+                if let Some(a) = self.audio.as_ref().filter(|a| a.ready()) {
+                    a.play(0.0, off);
+                }
+            }
+            self.t = t.max(0.0);
+            ctx.request_repaint();
+        }
+
+        panels::top_bar(self, ctx);
+        panels::bottom_bar(self, ctx);
+        timeline::timeline(self, ctx);
+        panels::layers_panel(self, ctx);
+        panels::inspector(self, ctx);
+        egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 20, 22))).show(ctx, |ui| {
+            stage::stage(self, ui);
+        });
+        self.banners(ctx);
+
+        // close the undo group once the gesture is over
+        let down = ctx.input(|i| i.pointer.any_down());
+        if self.in_gesture && !down && self.last_edit.elapsed() > Duration::from_millis(250) {
+            self.in_gesture = false;
+        } else if self.in_gesture {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty {
+            // keep a copy so nothing is lost, but let the window close
+            self.last_autosave = Instant::now() - Duration::from_secs(60);
+            self.autosave();
+        }
+        let title = format!(
+            "cutout — {}{}",
+            self.path.as_ref().map_or("untitled".into(), |p| self.rel(p)),
+            if self.dirty { " •" } else { "" }
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        ctx.request_repaint_after(Duration::from_secs(1)); // disk polling
+    }
+}
+
+impl App {
+    fn banners(&mut self, ctx: &egui::Context) {
+        if self.changed_on_disk {
+            egui::Window::new("Changed on disk").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 40.0]).show(ctx, |ui| {
+                ui.label("The scene file changed on disk while you have unsaved edits.");
+                ui.horizontal(|ui| {
+                    if ui.button("Load theirs").clicked() {
+                        if let Some(p) = self.path.clone() {
+                            self.dirty = false;
+                            self.reload_keep_selection(&p);
+                        }
+                    }
+                    if ui.button("Keep mine").clicked() {
+                        self.changed_on_disk = false;
+                        self.mtime = self.path.as_ref().and_then(|p| mtime(p));
+                    }
+                });
+            });
+        }
+        if let Some(a) = self.autosave_offer.clone() {
+            egui::Window::new("Autosave").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 40.0]).show(ctx, |ui| {
+                ui.label(format!("There is a newer autosave ({}).", self.rel(&a)));
+                ui.horizontal(|ui| {
+                    if ui.button("Restore it").clicked() {
+                        if let Ok(s) = Scene::load(&a) {
+                            if let Some(pre) = self.pre.take() {
+                                self.history.undo.push(pre);
+                            }
+                            self.scene = s;
+                            self.rev += 1;
+                            self.dirty = true;
+                        }
+                        self.autosave_offer = None;
+                    }
+                    if ui.button("Discard").clicked() {
+                        let _ = std::fs::remove_file(&a);
+                        self.autosave_offer = None;
+                    }
+                });
+            });
+        }
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        use egui::{Key, Modifiers};
+        let fd = self.frame_dt();
+        // redo first: Cmd+Z also matches Cmd+Shift+Z
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)) {
+            self.redo();
+        }
+        let (undo, save, save_as, open, play, home, end, back, fwd, back10, fwd10) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::Z),
+                i.consume_key(Modifiers::COMMAND, Key::S),
+                i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
+                i.consume_key(Modifiers::COMMAND, Key::O),
+                i.consume_key(Modifiers::NONE, Key::Space),
+                i.consume_key(Modifiers::NONE, Key::Home),
+                i.consume_key(Modifiers::NONE, Key::End),
+                i.consume_key(Modifiers::NONE, Key::Comma),
+                i.consume_key(Modifiers::NONE, Key::Period),
+                i.consume_key(Modifiers::SHIFT, Key::Comma),
+                i.consume_key(Modifiers::SHIFT, Key::Period),
+            )
+        });
+        if undo {
+            self.undo();
+        }
+        if save_as {
+            self.save_as();
+        } else if save {
+            self.save();
+        }
+        if open {
+            self.open_dialog();
+        }
+        if play {
+            self.toggle_play();
+        }
+        let step = |s: &mut Self, dt: f32| {
+            if s.playing.is_some() {
+                s.toggle_play();
+            }
+            s.t = s.quantize(s.t + dt);
+        };
+        if home {
+            step(self, -1e9);
+        }
+        if end {
+            step(self, 1e9);
+        }
+        if back {
+            step(self, -fd);
+        }
+        if fwd {
+            step(self, fd);
+        }
+        if back10 {
+            step(self, -10.0 * fd);
+        }
+        if fwd10 {
+            step(self, 10.0 * fd);
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        let off = self.scene.audio.as_ref().map_or(0.0, |a| a.offset);
+        self.playing = match self.playing {
+            Some(_) => {
+                if let Some(a) = &self.audio {
+                    a.stop();
+                }
+                self.t = self.quantize(self.t);
+                None
+            }
+            None => {
+                let t = if self.t >= self.scene.duration - 1e-3 { 0.0 } else { self.t };
+                if let Some(a) = self.audio.as_ref().filter(|a| a.ready()) {
+                    a.play(t, off);
+                }
+                Some((Instant::now(), t))
+            }
+        };
+    }
+}

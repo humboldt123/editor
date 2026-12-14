@@ -6,6 +6,9 @@ edition.workspace = true
 [lib]
 name = "cutout_core"
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -14,3 +17,6 @@ rayon.workspace = true
 image.workspace = true
 ab_glyph.workspace = true
 tiny-skia.workspace = true
+wgpu = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+bytemuck = { version = "1", features = ["derive"] }

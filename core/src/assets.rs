@@ -14,8 +14,8 @@ pub struct Assets {
     pub root: PathBuf,
     sources: Mutex<HashMap<PathBuf, Arc<RgbaImage>>>,
     texs: HashMap<String, (Arc<Tex>, u64)>,
-    fonts: HashMap<String, ab_glyph::FontArc>,
-    seqs: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
+    fonts: Mutex<HashMap<String, ab_glyph::FontArc>>,
+    seqs: Mutex<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
     tick: u64,
     /// Texture memory to keep before evicting least-recently-used ones.
     pub budget_bytes: usize,
@@ -29,8 +29,8 @@ impl Assets {
             root: root.into(),
             sources: Mutex::new(HashMap::new()),
             texs: HashMap::new(),
-            fonts: HashMap::new(),
-            seqs: HashMap::new(),
+            fonts: Mutex::new(HashMap::new()),
+            seqs: Mutex::new(HashMap::new()),
             tick: 0,
             budget_bytes: 1500 << 20,
         }
@@ -64,8 +64,8 @@ impl Assets {
         });
     }
 
-    pub fn font(&mut self, name: &str) -> Result<ab_glyph::FontArc> {
-        if let Some(f) = self.fonts.get(name) {
+    pub fn font(&self, name: &str) -> Result<ab_glyph::FontArc> {
+        if let Some(f) = self.fonts.lock().unwrap().get(name) {
             return Ok(f.clone());
         }
         let path = match name {
@@ -75,12 +75,12 @@ impl Assets {
         };
         let bytes = std::fs::read(&path).with_context(|| format!("font {}", path.display()))?;
         let f = ab_glyph::FontArc::try_from_vec(bytes).map_err(|e| anyhow!("font {}: {e}", path.display()))?;
-        self.fonts.insert(name.to_string(), f.clone());
+        self.fonts.lock().unwrap().insert(name.to_string(), f.clone());
         Ok(f)
     }
 
-    pub fn sequence(&mut self, path: &Path) -> Result<Arc<Vec<PathBuf>>> {
-        if let Some(s) = self.seqs.get(path) {
+    pub fn sequence(&self, path: &Path) -> Result<Arc<Vec<PathBuf>>> {
+        if let Some(s) = self.seqs.lock().unwrap().get(path) {
             return Ok(s.clone());
         }
         if !path.is_dir() {
@@ -95,7 +95,7 @@ impl Assets {
             return Err(anyhow!("no PNG frames in {}", path.display()));
         }
         let v = Arc::new(v);
-        self.seqs.insert(path.to_path_buf(), v.clone());
+        self.seqs.lock().unwrap().insert(path.to_path_buf(), v.clone());
         Ok(v)
     }
 
@@ -127,7 +127,7 @@ impl Assets {
     }
 
     /// The texture key a layer shows at time t (cheap; no pixel work).
-    pub fn key_for(&mut self, layer: &Layer, t: f32) -> Result<String> {
+    pub fn key_for(&self, layer: &Layer, t: f32) -> Result<String> {
         let style = serde_json::to_string(&(&layer.sticker, Self::shadow_sigma(layer).map(|s| (s * 100.0).round() as i32)))?;
         Ok(match &layer.kind {
             LayerKind::Image(s) => format!("img|{}|{style}", serde_json::to_string(s)?),
@@ -158,6 +158,31 @@ impl Assets {
         self.texs.insert(key.clone(), (tex.clone(), self.tick));
         self.evict();
         Ok((key, tex))
+    }
+
+    /// Build, on worker threads, every texture the scene shows at the given
+    /// times that is not cached yet. Errors are left for the draw to report.
+    pub fn prebuild(&mut self, scene: &crate::scene::Scene, times: &[f32]) {
+        use rayon::prelude::*;
+        let mut todo: Vec<(String, &Layer, f32)> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for &t in times {
+            for l in scene.layers.iter().filter(|l| l.visible_at(t)) {
+                if let Ok(k) = self.key_for(l, t) {
+                    if !self.texs.contains_key(&k) && seen.insert(k.clone()) {
+                        todo.push((k, l, t));
+                    }
+                }
+            }
+        }
+        let built: Vec<(String, Option<Tex>)> = todo.par_iter().map(|(k, l, t)| (k.clone(), self.build(l, *t).ok())).collect();
+        for (k, tex) in built.into_iter() {
+            if let Some(tex) = tex {
+                self.tick += 1;
+                self.texs.insert(k, (Arc::new(tex), self.tick));
+            }
+        }
+        self.evict();
     }
 
     pub fn cached(&self, key: &str) -> bool {
@@ -206,7 +231,7 @@ impl Assets {
         raster::make_tex(&img, [origin[0] + p as f32, origin[1] + p as f32], size, Self::shadow_sigma(layer))
     }
 
-    fn build(&mut self, layer: &Layer, t: f32) -> Result<Tex> {
+    fn build(&self, layer: &Layer, t: f32) -> Result<Tex> {
         match &layer.kind {
             LayerKind::Image(s) => self.build_image(layer, s),
             LayerKind::Solid(s) => Ok(Self::build_solid(layer, s)),
@@ -221,7 +246,7 @@ impl Assets {
         }
     }
 
-    fn build_image(&mut self, layer: &Layer, s: &ImageSpec) -> Result<Tex> {
+    fn build_image(&self, layer: &Layer, s: &ImageSpec) -> Result<Tex> {
         let src = self.source(&self.resolve(&s.path))?;
         let (sw, sh) = (src.width() as f32, src.height() as f32);
         let (mut img, mut origin, size) = match s.crop {
@@ -255,7 +280,7 @@ impl Assets {
         Self::finish(layer, raster::pixmap_to_image(&pm), [0.0, 0.0], s.size)
     }
 
-    fn build_text(&mut self, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex> {
+    fn build_text(&self, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex> {
         let (text, lines_text) = Self::text_at(s, t);
         struct L {
             text: String,
@@ -309,7 +334,7 @@ impl Assets {
     }
 
     /// Every file a scene needs, and the ones that are missing.
-    pub fn missing(&mut self, scene: &crate::scene::Scene) -> Vec<String> {
+    pub fn missing(&self, scene: &crate::scene::Scene) -> Vec<String> {
         let mut out = vec![];
         for l in &scene.layers {
             let p = match &l.kind {
