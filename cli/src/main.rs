@@ -256,6 +256,7 @@ fn check(a: &Args) -> Result<()> {
                 }
             }
         }
+        warnings.extend(cutout_core::shape::check_layer(l));
         if let LayerKind::Text(s) = &l.kind {
             let all = std::iter::once(s.text.as_str()).chain(s.lines.iter().map(|l| l.text.as_str()));
             for txt in all {

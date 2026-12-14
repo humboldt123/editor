@@ -33,21 +33,54 @@ perspective (kit.py `card_quad`; layer `perspective` = focal length, default
 2200; `edge_shade`, default 0.3, darkens it by |sin yaw| edge-on), so card
 flips need no baked frames; the shadow follows the turned card. Image layers
 take `marks`: highlighter sweeps (`{"boxes": [[x, y, w, h], ...], "progress":
-0..1 track, "color", "seed"}`, boxes in source px, kit.py `highlight`). Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
+0..1 track, "color", "seed"}`, boxes in source px, kit.py `highlight`).
+Layers also take a `blend` mode (`normal multiply add screen difference`, the
+same premultiplied maths in both compositors) and a `glow` (`{color, radius, alpha}`: the layer's alpha blurred
+by `radius` layer px, tinted, drawn behind it; `alpha` is keyframeable and may
+exceed 1 for a hotter halo). Shadow `dx`, `dy` and `alpha` are keyframeable.
+`transform.scale` is a number or `[sx, sy]`; non-uniform scale is stored as
+`scale_xy` (a keyframeable stretch multiplied with `scale`, applied before the
+3D turn).
+
+`shape` layers (`core/src/shape.rs`) are vector paths rasterized with
+tiny-skia: `path` is `rect` (`size`, `radius`), `ellipse` (`size`), `line`,
+`polyline`, `polygon`, `quad_bezier` (p0 then control/end pairs) or `cubic`
+(p0 then control/control/end triples, `closed` optional); `points` are layer px,
+each its own track so single points can be keyed (brows, needles); `fill`,
+`stroke` + `stroke_width`, `cap` (`butt round square`), `join` (`miter round
+bevel`), `trim` (0..1 draw-on of the stroke, keyframeable) and `blur` (feather).
+Rect/ellipse strokes sit inside the box like PIL's outline. `fill` (on shapes,
+and on solids, where it replaces `color`) is `[r,g,b,a]`,
+`{"linear": {"from", "to", "stops": [[pos, [r,g,b,a]], ...]}}` or
+`{"radial": {"center", "radius" (px or [rx, ry]), "stops"}}`, with `"invert":
+true` to read the stops back to front (a spotlight's hole):
+
+```json
+{"id": "tick", "type": "shape", "path": "polyline", "points": [[0,50],[35,85],[100,0]],
+ "stroke": [60,170,90,255], "stroke_width": 14, "cap": "round", "trim": [{"t":1,"v":0},{"t":1.4,"v":1}],
+ "glow": {"color": [255,220,120], "radius": 12, "alpha": 1.5}, "blend": "screen"}
+```
+
+Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
 hold in out inout smooth back` or `{"bezier": [x1, y1, x2, y2]}`; a key's ease
 shapes the move leaving it. Defined in `core/src/scene.rs` and `core/src/anim.rs`.
 
 `cutout render` muxes the scene audio (offset, `--from/--to`, 0.6 s fade-out).
 `cutout check` flags missing files, duplicate ids, keys outside the scene,
-straight quotes and text in the bottom 20%.
+straight quotes, text in the bottom 20%, shapes with the wrong number of
+points or nothing to draw, and broken gradients.
 
 ## Editor
 
-- **Stage:** drag, scale and rotate with snapping; overlays mock the Instagram
+- **Stage:** drag, scale and rotate with snapping; the round side handles
+  stretch one axis (non-uniform scale, shift snaps to 5%); overlays mock the Instagram
   Reels, YouTube Shorts or YouTube player UI (menu next to the phone icon).
 - **Timeline:** rows are tracks (V1, V2…); clips that don't overlap share one.
   Drag clips across tracks, drag headers to reorder, ⌘G groups tracks into a
   folder. ▸ opens a track's property rows; ◀ ◆ ▶ jumps between and toggles keys.
+- **Add > Shape** has rectangle, ellipse, line, check tick, star, curve, soft
+  scrim and spotlight presets; the inspector edits path, points (each
+  keyframeable), fill/gradient stops, stroke, trim, feather, blend and glow.
 - **Shortcuts:** ⌘B / ⌘K / S split, Q / W trim start/end to the playhead,
   ⌘D duplicate, K key the pose, `[` `]` previous/next key, ⌫ delete,
   ⌘C/⌘V keys, ⌘Z/⇧⌘Z, ⌘J Claude panel.

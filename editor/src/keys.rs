@@ -24,6 +24,16 @@ pub enum PropId {
     Pitch,
     /// Progress of image mark n (highlighter sweep).
     Mark(usize),
+    /// Non-uniform scale (transform.scale_xy).
+    Stretch,
+    /// Shape draw-on.
+    Trim,
+    /// One shape point.
+    Point(u16),
+    ShadowX,
+    ShadowY,
+    ShadowAlpha,
+    GlowAlpha,
 }
 
 impl PropId {
@@ -45,6 +55,13 @@ impl PropId {
             PropId::Yaw => "Yaw",
             PropId::Pitch => "Pitch",
             PropId::Mark(_) => "Highlight",
+            PropId::Stretch => "Stretch",
+            PropId::Trim => "Trim",
+            PropId::Point(_) => "Point",
+            PropId::ShadowX => "Shadow X",
+            PropId::ShadowY => "Shadow Y",
+            PropId::ShadowAlpha => "Shadow",
+            PropId::GlowAlpha => "Glow",
         }
     }
 }
@@ -160,7 +177,133 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
     if l.grade.is_some() {
         v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
     }
+    v.extend(extra_props(l));
     v
+}
+
+/// Props from the shape / blend / glow features (stretch, trim, points, shadow, glow).
+pub fn extra_props(l: &Layer) -> Vec<PropId> {
+    let mut v = vec![];
+    if l.transform.scale_xy.is_some() {
+        v.push(PropId::Stretch);
+    }
+    if let LayerKind::Shape(s) = &l.kind {
+        if s.stroke.is_some() {
+            v.push(PropId::Trim);
+        }
+        if s.path.uses_points() {
+            v.extend((0..s.points.len().min(u16::MAX as usize)).map(|i| PropId::Point(i as u16)));
+        }
+    }
+    if l.shadow.is_some() {
+        v.extend([PropId::ShadowX, PropId::ShadowY, PropId::ShadowAlpha]);
+    }
+    if l.glow.is_some() {
+        v.push(PropId::GlowAlpha);
+    }
+    v
+}
+
+fn extra_track(l: &Layer, p: PropId) -> Option<&dyn KeyOps> {
+    Some(match p {
+        PropId::Stretch => l.transform.scale_xy.as_ref()?,
+        PropId::Trim => match &l.kind {
+            LayerKind::Shape(s) => &s.trim,
+            _ => return None,
+        },
+        PropId::Point(i) => match &l.kind {
+            LayerKind::Shape(s) => s.points.get(i as usize)?,
+            _ => return None,
+        },
+        PropId::ShadowX => &l.shadow.as_ref()?.dx,
+        PropId::ShadowY => &l.shadow.as_ref()?.dy,
+        PropId::ShadowAlpha => &l.shadow.as_ref()?.alpha,
+        PropId::GlowAlpha => &l.glow.as_ref()?.alpha,
+        _ => return None,
+    })
+}
+
+fn extra_track_mut(l: &mut Layer, p: PropId) -> Option<&mut dyn KeyOps> {
+    Some(match p {
+        PropId::Stretch => l.transform.scale_xy.as_mut()?,
+        PropId::Trim => match &mut l.kind {
+            LayerKind::Shape(s) => &mut s.trim,
+            _ => return None,
+        },
+        PropId::Point(i) => match &mut l.kind {
+            LayerKind::Shape(s) => s.points.get_mut(i as usize)?,
+            _ => return None,
+        },
+        PropId::ShadowX => &mut l.shadow.as_mut()?.dx,
+        PropId::ShadowY => &mut l.shadow.as_mut()?.dy,
+        PropId::ShadowAlpha => &mut l.shadow.as_mut()?.alpha,
+        PropId::GlowAlpha => &mut l.glow.as_mut()?.alpha,
+        _ => return None,
+    })
+}
+
+/// Key the current value at t on one of the extra props (the timeline's ◆ toggle).
+pub fn key_extra_here(l: &mut Layer, p: PropId, t: f32, eps: f32) {
+    fn add<T: cutout_core::anim::Lerp + PartialEq>(tr: &mut Track<T>, t: f32, eps: f32) {
+        let v = tr.eval(t);
+        if !tr.is_animated() && tr.keys[0].t == 0.0 && t > eps {
+            tr.keys[0].ease = Ease::Smooth;
+        }
+        tr.add_key(t, v, eps, Ease::Smooth);
+    }
+    match p {
+        PropId::Stretch => {
+            if let Some(tr) = &mut l.transform.scale_xy {
+                add(tr, t, eps)
+            }
+        }
+        PropId::Point(i) => {
+            if let LayerKind::Shape(s) = &mut l.kind {
+                if let Some(tr) = s.points.get_mut(i as usize) {
+                    add(tr, t, eps)
+                }
+            }
+        }
+        PropId::Trim => {
+            if let LayerKind::Shape(s) = &mut l.kind {
+                add(&mut s.trim, t, eps)
+            }
+        }
+        PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha => {
+            if let Some(sh) = &mut l.shadow {
+                add(
+                    match p {
+                        PropId::ShadowX => &mut sh.dx,
+                        PropId::ShadowY => &mut sh.dy,
+                        _ => &mut sh.alpha,
+                    },
+                    t,
+                    eps,
+                )
+            }
+        }
+        PropId::GlowAlpha => {
+            if let Some(g) = &mut l.glow {
+                add(&mut g.alpha, t, eps)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shift the extra props' keys by d seconds (moving a clip in time).
+pub fn shift_extra(l: &mut Layer, d: f32) {
+    let props = extra_props(l);
+    for p in props {
+        if let Some(tr) = extra_track_mut(l, p) {
+            if tr.len() > 1 {
+                for i in 0..tr.len() {
+                    let t = tr.time(i);
+                    tr.set_time(i, t + d);
+                }
+            }
+        }
+    }
 }
 
 pub fn camera_props(s: &Scene) -> Vec<PropId> {
@@ -202,7 +345,7 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
             LayerKind::Image(im) => &im.marks.get(n)?.progress,
             _ => return None,
         },
-        _ => return None,
+        _ => return extra_track(l, p),
     })
 }
 
@@ -226,6 +369,7 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
                 _ => None,
             }
         }
+        PropId::Stretch | PropId::Trim | PropId::Point(_) | PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha | PropId::GlowAlpha => return extra_track_mut(l, p),
         _ => {}
     }
     let tr = &mut l.transform;

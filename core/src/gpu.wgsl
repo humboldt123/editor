@@ -15,12 +15,16 @@ struct Draw {
     m2: vec4<f32>,   // tex px -> out px, third (w) row: 0 0 1 when affine
     i2: vec4<f32>,   // out px -> tex px, third (w) row
     px: vec4<f32>,   // 1 when projective (per-pixel LOD), edge shade
+    bl: vec4<f32>,   // blend mode (shape::Blend::code), unused x3
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
 @group(1) @binding(0) var t_color: texture_2d<f32>;
 @group(1) @binding(1) var t_shadow: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
+@group(1) @binding(3) var t_glow: texture_2d<f32>;
+// what's been drawn so far, for the non-normal blend modes
+@group(2) @binding(0) var backdrop: texture_2d<f32>;
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -52,9 +56,8 @@ fn tex_lod(pos: vec2<f32>) -> f32 {
     return max(0.5 * log2(max(l, 1e-12)), 0.0);
 }
 
-@fragment
-fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    var s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), tex_lod(pos.xy));
+fn layer_color(pos: vec2<f32>) -> vec4<f32> {
+    var s = textureSampleLevel(t_color, samp, tex_uv(pos), tex_lod(pos));
     if (d.gr1.w > 0.0 && s.a > 0.0) {
         // same maths as scene::grade_rgb, on straight alpha
         var c = (s.rgb / s.a * d.gr0.x - 0.5) * d.gr0.y + 0.5;
@@ -70,9 +73,43 @@ fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 
 @fragment
+fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return layer_color(pos.xy);
+}
+
+@fragment
 fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let a = textureSampleLevel(t_shadow, samp, tex_uv(pos.xy), tex_lod(pos.xy)).r * d.sh.w * d.tex.w;
+    let a = min(textureSampleLevel(t_shadow, samp, tex_uv(pos.xy), tex_lod(pos.xy)).r * d.sh.w, 1.0) * d.tex.w;
     return vec4(d.sh.rgb * a, a);
+}
+
+@fragment
+fn fs_glow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let a = min(textureSampleLevel(t_glow, samp, tex_uv(pos.xy), tex_lod(pos.xy)).r * d.sh.w, 1.0) * d.tex.w;
+    return vec4(d.sh.rgb * a, a);
+}
+
+// Non-normal blend modes: read the backdrop and write the blended result
+// (no fixed-function blending). Same maths as shape::Blend::apply.
+@fragment
+fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let s = layer_color(pos.xy);
+    let dst = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
+    let sa = s.a;
+    let da = dst.a;
+    let ra = sa + da * (1.0 - sa);
+    let mode = i32(d.bl.x + 0.5);
+    var c = s.rgb + dst.rgb * (1.0 - sa);
+    if (mode == 1) {
+        c = s.rgb * (1.0 - da) + dst.rgb * (1.0 - sa) + s.rgb * dst.rgb;
+    } else if (mode == 2) {
+        c = min(s.rgb + dst.rgb, vec3(ra));
+    } else if (mode == 3) {
+        c = s.rgb + dst.rgb - s.rgb * dst.rgb;
+    } else if (mode == 4) {
+        c = s.rgb + dst.rgb - 2.0 * min(s.rgb * da, dst.rgb * sa);
+    }
+    return vec4(c, ra);
 }
 
 // ---------------------------------------------------------------- finish

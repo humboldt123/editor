@@ -136,6 +136,8 @@ impl Homog {
 pub struct Pose {
     pub position: Vec2,
     pub scale: f32,
+    /// Per-axis stretch on top of `scale` ([1, 1] when uniform).
+    pub scale_xy: Vec2,
     pub rotation: f32,
     pub anchor: Vec2,
     pub opacity: f32,
@@ -150,6 +152,7 @@ pub fn pose(layer: &Layer, t: f32) -> Pose {
     let mut p = Pose {
         position: tr.position.eval(t),
         scale: tr.scale.eval(t),
+        scale_xy: tr.scale_xy.as_ref().map_or([1.0, 1.0], |s| s.eval(t)),
         rotation: tr.rotation.eval(t),
         anchor: tr.anchor.eval(t),
         opacity: tr.opacity.eval(t),
@@ -180,7 +183,7 @@ pub fn pose(layer: &Layer, t: f32) -> Pose {
 pub fn local_to_canvas(p: &Pose, size: Vec2) -> Affine {
     Affine::translate(p.position[0], p.position[1])
         .then_after(&Affine::rotate(p.rotation))
-        .then_after(&Affine::scale(p.scale, p.scale))
+        .then_after(&Affine::scale(p.scale * p.scale_xy[0], p.scale * p.scale_xy[1]))
         .then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]))
 }
 
@@ -198,7 +201,7 @@ pub fn local_to_canvas_3d(p: &Pose, size: Vec2, focal: f32) -> Homog {
     let f = focal.max(1.0);
     // rows of Rx(pitch) Ry(yaw) applied to (x, y, 0); z' = row 3 feeds w = 1 + z'/f
     let proj = Homog([cy, 0.0, 0.0, sp * sy, cp, 0.0, -cp * sy / f, sp / f, 1.0]);
-    let pre = Affine::scale(p.scale, p.scale).then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]));
+    let pre = Affine::scale(p.scale * p.scale_xy[0], p.scale * p.scale_xy[1]).then_after(&Affine::translate(-p.anchor[0] * size[0], -p.anchor[1] * size[1]));
     let post = Affine::translate(p.position[0], p.position[1]).then_after(&Affine::rotate(p.rotation));
     Homog::from_affine(&post).then_after(&proj).then_after(&Homog::from_affine(&pre))
 }
@@ -253,6 +256,9 @@ pub struct DrawItem {
     /// Mip level to sample (fractional = blend two levels).
     pub lod: f32,
     pub shadow: Option<ShadowDraw>,
+    /// Glow halo (offset is zero), drawn after the shadow, before the layer.
+    pub glow: Option<ShadowDraw>,
+    pub blend: crate::shape::Blend,
     /// Layer color grade at this time (see scene::Grade::at).
     pub grade: Option<[f32; 7]>,
     /// Set for layers turned in 3D: texture px -> output px and back, used
@@ -329,7 +335,7 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             continue;
         }
         let p = pose(layer, t);
-        if p.opacity <= 0.0 || p.scale.abs() < 1e-5 {
+        if p.opacity <= 0.0 || p.scale.abs() < 1e-5 || p.scale_xy[0].abs() < 1e-5 || p.scale_xy[1].abs() < 1e-5 {
             continue;
         }
         let (key, tex) = match assets.layer_tex(layer, t) {
@@ -360,10 +366,11 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         }
         let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
             // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
-            let off = view.apply_vec([s.dx, s.dy]);
-            ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
+            let off = view.apply_vec([s.dx.eval(t), s.dy.eval(t)]);
+            ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha.eval(t).max(0.0) }
         });
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade });
+        let glow = layer.glow.as_ref().filter(|_| tex.glow.is_some()).map(|g| ShadowDraw { offset: [0.0, 0.0], color: g.color.map(|c| c as f32 / 255.0), alpha: g.alpha.eval(t).max(0.0) }).filter(|g| g.alpha > 0.0);
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, glow, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade });
     }
     let fx = &scene.effects;
     FramePlan {

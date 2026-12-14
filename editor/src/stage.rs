@@ -22,6 +22,8 @@ pub struct StageState {
 enum Kind {
     Move,
     Scale,
+    /// Side handle: stretch one axis (0 = x, 1 = y) via transform.scale_xy.
+    Stretch(usize),
     Rotate,
     Pan,
     Mark,
@@ -35,6 +37,7 @@ struct Drag {
     start_pose: plan::Pose,
     start_pos: Vec2,
     start_scale: f32,
+    start_xy: Vec2,
     start_rot: f32,
     anchor_screen: Pos2,
     start_pan: egui::Vec2,
@@ -108,6 +111,7 @@ fn layer_size(app: &App, i: usize) -> Option<Vec2> {
     }
     match &app.scene.layers[i].kind {
         cutout_core::LayerKind::Solid(s) => Some(s.size),
+        cutout_core::LayerKind::Shape(s) => Some(s.box_size()),
         _ => None,
     }
 }
@@ -203,6 +207,8 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 kind = Some(Kind::Rotate);
             } else if scr.iter().any(|c| c.distance(start) < HANDLE + 4.0) && !app.scene.layers[i].locked {
                 kind = Some(Kind::Scale);
+            } else if let Some(ax) = side_hit(&scr, start).filter(|_| !app.scene.layers[i].locked) {
+                kind = Some(Kind::Stretch(ax));
             }
         }
         if kind.is_none() && rect.contains(start) {
@@ -236,6 +242,7 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 start_pose: p,
                 start_pos: l.transform.position.eval(app.t),
                 start_scale: l.transform.scale.eval(app.t),
+                start_xy: l.transform.scale_xy.as_ref().map_or([1.0, 1.0], |s| s.eval(app.t)),
                 start_rot: l.transform.rotation.eval(app.t),
                 anchor_screen: view.to_screen(p.position),
                 start_pan: app.stage.pan,
@@ -290,6 +297,26 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 }
                 app.scene.layers[d.layer].transform.scale.set_at(t, (s * 1000.0).round() / 1000.0, eps, Ease::Smooth);
                 app.edited();
+            }
+            Kind::Stretch(ax) => {
+                // project the pointer onto the layer's own axis through the anchor
+                if let Some((_, _, _, scr)) = handles {
+                    let dir = if ax == 0 { scr[1] - scr[0] } else { scr[3] - scr[0] };
+                    let dir = dir / dir.length().max(1e-3);
+                    let p0 = (d.start_screen - d.anchor_screen).dot(dir);
+                    let p1 = (cur - d.anchor_screen).dot(dir);
+                    if p0.abs() > 2.0 {
+                        let mut v = d.start_xy;
+                        v[ax] = d.start_xy[ax] * p1 / p0;
+                        if mods.shift {
+                            v[ax] = (v[ax] * 20.0).round() / 20.0;
+                        }
+                        v[ax] = (v[ax] * 1000.0).round() / 1000.0;
+                        let tr = &mut app.scene.layers[d.layer].transform;
+                        tr.scale_xy.get_or_insert_with(|| cutout_core::Track::constant([1.0, 1.0])).set_at(t, v, eps, Ease::Smooth);
+                        app.edited();
+                    }
+                }
             }
             Kind::Rotate => {
                 let a0 = (d.start_screen - d.anchor_screen).angle();
@@ -424,6 +451,9 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 for p in &scr {
                     painter.rect(Rect::from_center_size(*p, vec2(HANDLE * 2.0, HANDLE * 2.0)), 1.0, Color32::from_rgb(30, 30, 30), Stroke::new(1.5f32, col), egui::StrokeKind::Middle);
                 }
+                for (m, _) in side_mids(&arr) {
+                    painter.circle(m, HANDLE * 0.7, Color32::from_rgb(30, 30, 30), Stroke::new(1.2f32, col));
+                }
             }
             let ap = view.to_screen(a);
             painter.circle_stroke(ap, 4.0, Stroke::new(1.5f32, col));
@@ -440,6 +470,8 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Alias);
                 } else if scr.iter().any(|c| c.distance(h) < HANDLE + 4.0) {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                } else if let Some(ax) = side_hit(&scr, h) {
+                    ui.ctx().set_cursor_icon(if ax == 0 { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical });
                 } else if app.stage.hover.is_some() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
@@ -496,6 +528,17 @@ fn add_mark_box(app: &mut App, i: usize, a: Vec2, b: Vec2) {
     }
     s.marks.last_mut().unwrap().boxes.push(bx);
     app.edited();
+}
+
+/// Midpoints of the outline's sides and the axis each stretches (0 = x, 1 = y).
+fn side_mids(scr: &[Pos2; 4]) -> [(Pos2, usize); 4] {
+    let mid = |a: Pos2, b: Pos2| pos2((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    [(mid(scr[0], scr[1]), 1), (mid(scr[1], scr[2]), 0), (mid(scr[2], scr[3]), 1), (mid(scr[3], scr[0]), 0)]
+}
+
+/// Which side handle (if any) is under p: the axis it stretches.
+fn side_hit(scr: &[Pos2; 4], p: Pos2) -> Option<usize> {
+    side_mids(scr).iter().find(|(m, _)| m.distance(p) < HANDLE + 3.0).map(|(_, ax)| *ax)
 }
 
 fn round2(v: f32) -> f32 {

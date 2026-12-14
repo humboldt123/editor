@@ -8,6 +8,7 @@ mod keys;
 mod overlay;
 mod words_edit;
 mod panels;
+mod shape_ui;
 mod stage;
 mod timeline;
 

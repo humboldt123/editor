@@ -3,6 +3,7 @@
 //! and in a cloud checkout.
 
 use crate::anim::{Track, Vec2};
+pub use crate::shape::{Blend, Fill, Glow, Gradient, ShapeSpec};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -163,6 +164,12 @@ pub struct Layer {
     /// Color applied at draw time, so it can be keyed (flash red, drain to grey).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grade: Option<Grade>,
+    /// How the layer mixes with what's under it.
+    #[serde(default, skip_serializing_if = "Blend::is_normal")]
+    pub blend: Blend,
+    /// Colored halo of the layer's blurred alpha, drawn behind it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
     /// Sine wobble added on top of the keyframes (the kit's idle bob and sway).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wobble: Vec<Wobble>,
@@ -200,6 +207,7 @@ impl Layer {
             LayerKind::Solid(_) => "solid",
             LayerKind::Text(_) => "text",
             LayerKind::Baked(_) => "baked",
+            LayerKind::Shape(_) => "shape",
         }
     }
 }
@@ -211,6 +219,7 @@ pub enum LayerKind {
     Solid(SolidSpec),
     Text(TextSpec),
     Baked(BakedSpec),
+    Shape(ShapeSpec),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -256,6 +265,9 @@ pub struct SolidSpec {
     pub size: Vec2,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub radius: f32,
+    /// A gradient (or flat color) that replaces `color`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -348,11 +360,17 @@ pub struct BakedSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(from = "TransformRepr")]
 pub struct Transform {
     /// Canvas px of the anchor point.
     pub position: Track<Vec2>,
+    /// Uniform scale. On disk `scale` may also be `[sx, sy]` (or keys of
+    /// those): that loads as scale 1 and a `scale_xy` track.
     #[serde(default = "one_track")]
     pub scale: Track<f32>,
+    /// Per-axis stretch, multiplied with `scale` (non-uniform scaling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_xy: Option<Track<Vec2>>,
     /// Degrees, clockwise.
     #[serde(default = "zero_track")]
     pub rotation: Track<f32>,
@@ -387,6 +405,57 @@ fn d_edge_shade() -> f32 {
 fn is_edge_shade(v: &f32) -> bool {
     *v == 0.3
 }
+/// `scale` on disk: a number, or [sx, sy].
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(untagged)]
+enum ScaleIn {
+    Uniform(f32),
+    Xy(Vec2),
+}
+
+#[derive(Deserialize)]
+struct TransformRepr {
+    position: Track<Vec2>,
+    #[serde(default = "one_scale_in")]
+    scale: Track<ScaleIn>,
+    #[serde(default)]
+    scale_xy: Option<Track<Vec2>>,
+    #[serde(default = "zero_track")]
+    rotation: Track<f32>,
+    #[serde(default = "centre_track")]
+    anchor: Track<Vec2>,
+    #[serde(default = "one_track")]
+    opacity: Track<f32>,
+    #[serde(default = "zero_track")]
+    z: Track<f32>,
+    #[serde(default = "zero_track")]
+    yaw: Track<f32>,
+    #[serde(default = "zero_track")]
+    pitch: Track<f32>,
+}
+fn one_scale_in() -> Track<ScaleIn> {
+    Track::constant(ScaleIn::Uniform(1.0))
+}
+impl From<TransformRepr> for Transform {
+    fn from(r: TransformRepr) -> Self {
+        let uniform = r.scale.keys.iter().all(|k| matches!(k.v, ScaleIn::Uniform(_)));
+        let key = |k: &crate::anim::Key<ScaleIn>| -> crate::anim::Key<Vec2> {
+            let v = match k.v {
+                ScaleIn::Uniform(s) => [s, s],
+                ScaleIn::Xy(v) => v,
+            };
+            crate::anim::Key { t: k.t, v, ease: k.ease }
+        };
+        let (scale, scale_xy) = if uniform {
+            let keys = r.scale.keys.iter().map(|k| crate::anim::Key { t: k.t, v: if let ScaleIn::Uniform(s) = k.v { s } else { 1.0 }, ease: k.ease }).collect();
+            (Track { keys }, r.scale_xy)
+        } else {
+            (one_track(), Some(Track { keys: r.scale.keys.iter().map(key).collect() }))
+        };
+        Transform { position: r.position, scale, scale_xy, rotation: r.rotation, anchor: r.anchor, opacity: r.opacity, z: r.z, yaw: r.yaw, pitch: r.pitch }
+    }
+}
+
 /// Per-layer color: brightness and contrast, saturation (0 = grey), and a mix
 /// toward `tint_color` (0..1; subliminal's `tinted()`). All keyframeable.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -447,6 +516,7 @@ impl Default for Transform {
         Transform {
             position: Track::constant([540.0, 960.0]),
             scale: one_track(),
+            scale_xy: None,
             rotation: zero_track(),
             anchor: centre_track(),
             opacity: one_track(),
@@ -488,9 +558,9 @@ impl Default for Sticker {
 /// Flat drop shadow, offset in screen px (kit.py put(): 12, 15, 0.42).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Shadow {
-    pub dx: f32,
-    pub dy: f32,
-    pub alpha: f32,
+    pub dx: Track<f32>,
+    pub dy: Track<f32>,
+    pub alpha: Track<f32>,
     /// Blur in screen px.
     #[serde(default = "d_blur")]
     pub blur: f32,
@@ -505,7 +575,12 @@ fn d_shadow_col() -> Rgb {
 }
 impl Default for Shadow {
     fn default() -> Self {
-        Shadow { dx: 12.0, dy: 15.0, alpha: 0.42, blur: 2.0, color: d_shadow_col() }
+        Shadow::new(12.0, 15.0, 0.42)
+    }
+}
+impl Shadow {
+    pub fn new(dx: f32, dy: f32, alpha: f32) -> Shadow {
+        Shadow { dx: Track::constant(dx), dy: Track::constant(dy), alpha: Track::constant(alpha), blur: 2.0, color: d_shadow_col() }
     }
 }
 

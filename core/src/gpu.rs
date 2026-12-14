@@ -23,8 +23,10 @@ struct DrawU {
     m2: [f32; 4],  // third (w) rows of the tex->out and out->tex maps
     i2: [f32; 4],
     px: [f32; 4],  // 1 when projective, edge shade
-    _pad: [[f32; 4]; 4], // to 256 bytes (dynamic offset alignment)
+    bl: [f32; 4],  // blend mode code
+    _pad: [[f32; 4]; 3], // to 256 bytes (dynamic offset alignment)
 }
+const _: () = assert!(std::mem::size_of::<DrawU>() == 256);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -48,6 +50,9 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     layer_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
+    glow_pipe: wgpu::RenderPipeline,
+    blend_pipe: wgpu::RenderPipeline,
+    backdrop_layout: wgpu::BindGroupLayout,
     finish_pipe: wgpu::RenderPipeline,
     draw_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
@@ -68,6 +73,10 @@ pub struct Targets {
     pub w: u32,
     pub h: u32,
     accum: wgpu::TextureView,
+    accum_tex: wgpu::Texture,
+    /// Copy of the accumulator for blend modes that read what's under them.
+    backdrop: wgpu::Texture,
+    backdrop_bind: wgpu::BindGroup,
     pub output: wgpu::Texture,
     pub output_view: wgpu::TextureView,
     /// sRGB view of the output for display (egui).
@@ -117,7 +126,16 @@ impl Gpu {
         };
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("tex"),
-            entries: &[tex_entry(0), tex_entry(1), wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }],
+            entries: &[tex_entry(0), tex_entry(1), wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }, tex_entry(3)],
+        });
+        let backdrop_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            }],
         });
         let fin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("finish"),
@@ -161,6 +179,9 @@ impl Gpu {
         };
         let layer_pipe = mk("fs_layer", &layer_pl, "vs", wgpu::PrimitiveTopology::TriangleStrip, ACCUM_FORMAT, Some(premul));
         let shadow_pipe = mk("fs_shadow", &layer_pl, "vs", wgpu::PrimitiveTopology::TriangleStrip, ACCUM_FORMAT, Some(premul));
+        let glow_pipe = mk("fs_glow", &layer_pl, "vs", wgpu::PrimitiveTopology::TriangleStrip, ACCUM_FORMAT, Some(premul));
+        let blend_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&draw_layout, &tex_layout, &backdrop_layout], push_constant_ranges: &[] });
+        let blend_pipe = mk("fs_blend", &blend_pl, "vs", wgpu::PrimitiveTopology::TriangleStrip, ACCUM_FORMAT, None);
         let fin_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&fin_layout], push_constant_ranges: &[] });
         let finish_pipe = mk("fs_finish", &fin_pl, "vs_full", wgpu::PrimitiveTopology::TriangleList, OUTPUT_FORMAT, None);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -196,6 +217,9 @@ impl Gpu {
             queue,
             layer_pipe,
             shadow_pipe,
+            glow_pipe,
+            blend_pipe,
+            backdrop_layout,
             finish_pipe,
             draw_layout,
             tex_layout,
@@ -256,6 +280,8 @@ impl Gpu {
         let cview = color.create_view(&Default::default());
         let shadow_tex = tex.shadow.as_ref().map(|s| self.upload_levels(s, wgpu::TextureFormat::R8Unorm, 1, "shadow"));
         let sview = shadow_tex.as_ref().map(|t| t.create_view(&Default::default()));
+        let glow_tex = tex.glow.as_ref().map(|s| self.upload_levels(s, wgpu::TextureFormat::R8Unorm, 1, "glow"));
+        let gview = glow_tex.as_ref().map(|t| t.create_view(&Default::default()));
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("layer tex"),
             layout: &self.tex_layout,
@@ -263,6 +289,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cview) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(sview.as_ref().unwrap_or(&self.dummy_shadow)) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(gview.as_ref().unwrap_or(&self.dummy_shadow)) },
             ],
         });
         self.texs.insert(key.to_string(), GpuTex { bind, last_used: self.frame, bytes: tex.bytes() * 4 / 3 });
@@ -305,7 +332,14 @@ impl Gpu {
                 view_formats,
             })
         };
-        let accum = mk(ACCUM_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, &[]).create_view(&Default::default());
+        let accum_tex = mk(ACCUM_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, &[]);
+        let accum = accum_tex.create_view(&Default::default());
+        let backdrop = mk(ACCUM_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[]);
+        let backdrop_bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("backdrop"),
+            layout: &self.backdrop_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&backdrop.create_view(&Default::default())) }],
+        });
         let output = mk(
             OUTPUT_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
@@ -321,7 +355,7 @@ impl Gpu {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&accum) },
             ],
         });
-        self.targets = Some(Targets { w, h, accum, output, output_view, display_view, fin_bind });
+        self.targets = Some(Targets { w, h, accum, accum_tex, backdrop, backdrop_bind, output, output_view, display_view, fin_bind });
     }
 
     /// Record the frame into `encoder`; the result lands in `targets().output`.
@@ -354,10 +388,14 @@ impl Gpu {
                 off: [0.0, 0.0, ow, oh],
                 gr0: it.grade.map_or([1.0, 1.0, 1.0, 0.0], |g| [g[0], g[1], g[2], g[3]]),
                 gr1: it.grade.map_or([0.0; 4], |g| [g[4], g[5], g[6], 1.0]),
-                _pad: [[0.0; 4]; 4],
+                bl: [it.blend.code(), 0.0, 0.0, 0.0],
+                _pad: [[0.0; 4]; 3],
             };
             if let Some(s) = &it.shadow {
                 slots.push(DrawU { sh: [s.color[0], s.color[1], s.color[2], s.alpha], off: [s.offset[0], s.offset[1], ow, oh], ..base });
+            }
+            if let Some(g) = &it.glow {
+                slots.push(DrawU { sh: [g.color[0], g.color[1], g.color[2], g.alpha], ..base });
             }
             slots.push(base);
         }
@@ -378,34 +416,73 @@ impl Gpu {
         };
         self.queue.write_buffer(&self.fin_buf, 0, bytemuck::bytes_of(&fin));
         let tg = self.targets.as_ref().unwrap();
-        {
-            let bg = plan.background;
+        // Layers draw into the accumulator in passes. A layer with a non-normal
+        // blend ends the pass, copies the accumulator to the backdrop texture
+        // and draws itself reading it (its shadow and glow go before the copy).
+        let bg = plan.background;
+        let mut slot = 0u32;
+        let mut idx = 0usize;
+        let mut first = true;
+        loop {
+            let load = if first { wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: bg[3] as f64 }) } else { wgpu::LoadOp::Load };
+            first = false;
+            let mut blend_next = false;
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("layers"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &tg.accum, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                while idx < plan.items.len() {
+                    let it = &plan.items[idx];
+                    pass.set_bind_group(1, &self.texs[&it.key].bind, &[]);
+                    for (has, pipe) in [(it.shadow.is_some(), &self.shadow_pipe), (it.glow.is_some(), &self.glow_pipe)] {
+                        if has {
+                            pass.set_pipeline(pipe);
+                            pass.set_bind_group(0, &self.draw_bind, &[slot * 256]);
+                            pass.draw(0..4, 0..1);
+                            slot += 1;
+                        }
+                    }
+                    if !it.blend.is_normal() {
+                        // the layer itself goes after the copy
+                        blend_next = true;
+                        break;
+                    }
+                    pass.set_pipeline(&self.layer_pipe);
+                    pass.set_bind_group(0, &self.draw_bind, &[slot * 256]);
+                    pass.draw(0..4, 0..1);
+                    slot += 1;
+                    idx += 1;
+                }
+            }
+            if !blend_next {
+                break;
+            }
+            let size = wgpu::Extent3d { width: tg.w, height: tg.h, depth_or_array_layers: 1 };
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo { texture: &tg.accum_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyTextureInfo { texture: &tg.backdrop, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                size,
+            );
+            let it = &plan.items[idx];
+            let gt = &self.texs[&it.key];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("layers"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &tg.accum,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: bg[0] as f64, g: bg[1] as f64, b: bg[2] as f64, a: bg[3] as f64 }), store: wgpu::StoreOp::Store },
-                })],
+                label: Some("blend"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &tg.accum, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            let mut slot = 0u32;
-            for it in &plan.items {
-                let gt = &self.texs[&it.key];
-                pass.set_bind_group(1, &gt.bind, &[]);
-                if it.shadow.is_some() {
-                    pass.set_pipeline(&self.shadow_pipe);
-                    pass.set_bind_group(0, &self.draw_bind, &[slot * 256]);
-                    pass.draw(0..4, 0..1);
-                    slot += 1;
-                }
-                pass.set_pipeline(&self.layer_pipe);
-                pass.set_bind_group(0, &self.draw_bind, &[slot * 256]);
-                pass.draw(0..4, 0..1);
-                slot += 1;
-            }
+            pass.set_pipeline(&self.blend_pipe);
+            pass.set_bind_group(0, &self.draw_bind, &[slot * 256]);
+            pass.set_bind_group(1, &gt.bind, &[]);
+            pass.set_bind_group(2, &tg.backdrop_bind, &[]);
+            pass.draw(0..4, 0..1);
+            slot += 1;
+            idx += 1;
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
