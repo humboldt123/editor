@@ -209,10 +209,8 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
             }
             let mut b = l.clone();
             b.id = app.scene.fresh_id(&l.id);
-            if let LayerKind::Baked(spec) = &mut b.kind {
-                spec.start += t - l.t_in;
-            }
-            b.t_in = t;
+            // the second half carries on where the media was (through speed and cuts)
+            b.retime_in(t);
             app.scene.layers[i].t_out = Some(t);
             app.scene.layers.push(b);
             app.selected = Some(app.scene.layers.len() - 1);
@@ -316,6 +314,41 @@ pub fn add_video(app: &mut App) {
             l.t_out = Some(t_in + dur);
         }
         app.status = format!("extracting frames of {stem}… (once; cached in renders/cache/baked)");
+        app.edited();
+    }
+}
+
+/// Another scene as a layer (a comp): it fills the canvas at scale 1 and
+/// lasts as long as that scene does.
+pub fn add_comp(app: &mut App) {
+    let dir = app.assets.root.join("scripts/cutout/scenes");
+    let dir = if dir.is_dir() { dir } else { app.assets.root.clone() };
+    let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).pick_file() else { return };
+    let sub = match cutout_core::Scene::load(&p) {
+        Ok(s) => s,
+        Err(e) => {
+            app.status = format!("{e:#}");
+            return;
+        }
+    };
+    if app.path.as_ref().and_then(|q| std::fs::canonicalize(q).ok()) == std::fs::canonicalize(&p).ok() {
+        app.status = "a scene can't include itself".into();
+        return;
+    }
+    let rel = app.rel(&p);
+    let stem = p.file_stem().map_or("comp".to_string(), |s| s.to_string_lossy().to_string());
+    let json = serde_json::json!({ "type": "comp", "path": rel }).to_string();
+    add_layer(app, &stem, &json);
+    if let Some(i) = app.selected {
+        let (cw, ch) = (app.scene.width as f32, app.scene.height as f32);
+        let l = &mut app.scene.layers[i];
+        let s = (cw / sub.width as f32).min(ch / sub.height as f32);
+        if (s - 1.0).abs() > 1e-3 {
+            l.transform.scale = Track::constant((s * 1000.0).round() / 1000.0);
+        }
+        if l.t_in + sub.duration < app.scene.duration {
+            l.t_out = Some(l.t_in + sub.duration);
+        }
         app.edited();
     }
 }
@@ -737,6 +770,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Solid(_) => (ph::SQUARE, "Solid"),
         LayerKind::Text(_) => (ph::TEXT_T, "Text"),
         LayerKind::Baked(_) => (ph::FILM_STRIP, "Frames"),
+        LayerKind::Comp(_) => (ph::FILM_REEL, "Scene"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -943,11 +977,99 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             ui.label(RichText::new(&s.path).weak());
             ch |= num(ui, "Frame rate", &mut s.fps, 0.1);
             ch |= num(ui, "Start (s)", &mut s.start, 0.01);
+            ch |= num(ui, "Speed", &mut s.speed, 0.01);
+            s.speed = s.speed.clamp(0.01, 100.0);
             ch |= switch(ui, &mut s.looped, "Loop");
+            ch |= edge_row(ui, &mut s.edge);
+            let mut has_hold = s.hold.is_some();
+            if switch(ui, &mut has_hold, "Hold the picture inside") {
+                s.hold = has_hold.then_some([s.start, s.start + 1.0]);
+                ch = true;
+            }
+            if let Some(h) = &mut s.hold {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    label(ui, "From · to");
+                    ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut h[0]).speed(0.01).max_decimals(3).suffix(" s")).changed();
+                    ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut h[1]).speed(0.01).max_decimals(3).suffix(" s")).changed();
+                });
+            }
+            ch |= clips_ui(ui, s);
             if let Some(g) = &s.generator {
                 ui.label(RichText::new(format!("generator: {g}")).weak().small());
             }
         }
+        LayerKind::Comp(s) => {
+            let mut p = Some(s.path.clone());
+            ch |= path_row(ui, ph::FILM_REEL, "Scene", p.clone(), root, &["json"], |np| p = np);
+            if let Some(np) = p {
+                s.path = np;
+            }
+            ch |= num(ui, "Start (s)", &mut s.start, 0.01);
+            ch |= row_f32(ui, "Speed", &mut s.speed, t, eps, 0.01, 0.0..=100.0);
+            ch |= switch(ui, &mut s.looped, "Loop");
+            ch |= edge_row(ui, &mut s.edge);
+            if ui.button(format!("{}  Open this scene", ph::ARROW_SQUARE_OUT)).on_hover_text("Edit the nested scene (or double-click the clip)").clicked() {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("open_comp"), true));
+            }
+        }
+    }
+    ch
+}
+
+fn edge_row(ui: &mut egui::Ui, e: &mut cutout_core::media::Edge) -> bool {
+    use cutout_core::media::Edge;
+    let mut ch = false;
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        label(ui, "Past edges");
+        let name = |e: Edge| match e {
+            Edge::Transparent => "transparent",
+            Edge::Clamp => "smear the border",
+            Edge::Reflect => "mirror",
+        };
+        egui::ComboBox::from_id_salt("edge").selected_text(name(*e)).show_ui(ui, |ui| {
+            for v in [Edge::Transparent, Edge::Clamp, Edge::Reflect] {
+                ch |= ui.selectable_value(e, v, name(v)).changed();
+            }
+        })
+        .response
+        .on_hover_text("What shows when a zoom or drop exposes the canvas behind the frame");
+    });
+    ch
+}
+
+/// The pieces of the source a cut take plays, back to back.
+fn clips_ui(ui: &mut egui::Ui, s: &mut scene::BakedSpec) -> bool {
+    let mut ch = false;
+    let mut del = None;
+    if !s.clips.is_empty() {
+        let total: f32 = s.clips.iter().map(|c| c.len()).sum();
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(format!("{} pieces of the source, {total:.2} s", s.clips.len())).color(T_SUBDUED).size(11.0));
+        });
+    }
+    egui::ScrollArea::vertical().id_salt("clips").max_height(180.0).show(ui, |ui| {
+        for (k, c) in s.clips.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.label(RichText::new(format!("{:>2}", k + 1)).monospace().size(10.5).color(T_SUBDUED));
+                ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut c.s).speed(0.01).max_decimals(3).suffix(" s")).on_hover_text("Source in").changed();
+                ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut c.e).speed(0.01).max_decimals(3).suffix(" s")).on_hover_text("Source out").changed();
+                if c.hold.is_some() {
+                    ui.label(RichText::new(ph::PAUSE).size(11.0).color(T_SUBDUED)).on_hover_text("The picture holds inside this piece");
+                }
+                if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).on_hover_text("Remove this piece").clicked() {
+                    del = Some(k);
+                }
+            });
+            c.e = c.e.max(c.s);
+        }
+    });
+    if let Some(k) = del {
+        s.clips.remove(k);
+        ch = true;
     }
     ch
 }

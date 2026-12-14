@@ -101,6 +101,7 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Text(_) => Color32::from_rgb(150, 104, 58),
         LayerKind::Solid(_) => Color32::from_rgb(92, 92, 100),
         LayerKind::Baked(_) => Color32::from_rgb(112, 82, 150),
+        LayerKind::Comp(_) => Color32::from_rgb(140, 70, 96),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -109,6 +110,7 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Text(_) => ph::TEXT_T,
         LayerKind::Solid(_) => ph::SQUARE,
         LayerKind::Baked(_) => ph::FILM_STRIP,
+        LayerKind::Comp(_) => ph::FILM_REEL,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
@@ -285,6 +287,13 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            if let Some(back) = app.comp_trail.last() {
+                let name = back.file_stem().map_or(String::new(), |s| s.to_string_lossy().to_string());
+                if ui.button(egui::RichText::new(format!("{}  {name}", ph::CARET_LEFT)).size(12.0)).on_hover_text("Back to the scene this comp is in (saves this one)").clicked() {
+                    app.comp_back();
+                }
+                divider(ui);
+            }
             ui.menu_button(egui::RichText::new(format!("{}  Add", ph::PLUS)).size(13.0), |ui| {
                 if ui.button(format!("{}  Image…", ph::IMAGE)).clicked() {
                     ui.close_menu();
@@ -293,6 +302,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button(format!("{}  Video…", ph::FILM_STRIP)).clicked() {
                     ui.close_menu();
                     crate::panels::add_video(app);
+                }
+                if ui.button(format!("{}  Scene (comp)…", ph::FILM_REEL)).on_hover_text("Another scene drawn as one layer").clicked() {
+                    ui.close_menu();
+                    crate::panels::add_comp(app);
                 }
                 if ui.button(format!("{}  Text", ph::TEXT_T)).clicked() {
                     ui.close_menu();
@@ -646,7 +659,11 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         app.tl.clips = vec![i];
                     }
                     app.selected = Some(i);
-                    if dbl {
+                    if dbl && matches!(app.scene.layers[i].kind, LayerKind::Comp(_)) {
+                        // into the nested scene (the toolbar's back button returns)
+                        app.open_comp(i);
+                        return;
+                    } else if dbl {
                         let t = app.scene.track_of(i);
                         if !app.tl.expanded.remove(&t) {
                             app.tl.expanded.insert(t);
@@ -859,13 +876,8 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                             let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
                             app.tl.snap_line = s;
                             let mut l = lead_o.clone();
-                            l.t_in = nt.clamp(0.0, lead_o.end(dur) - fd);
-                            // trimming the head of a video skips into it, like a real editor
-                            if let LayerKind::Baked(b) = &mut l.kind {
-                                if let LayerKind::Baked(ob) = &lead_o.kind {
-                                    b.start = (ob.start + (l.t_in - lead_o.t_in)).max(0.0);
-                                }
-                            }
+                            // trimming the head of a video or comp skips into it, like a real editor
+                            l.retime_in(nt.clamp(0.0, lead_o.end(dur) - fd));
                             app.scene.layers[lead] = l;
                         }
                         Edge::Out => {
@@ -1028,12 +1040,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             let dur = app.scene.duration;
             let l = &app.scene.layers[i];
             if q && t > l.t_in && t < l.end(dur) {
-                let d = t - l.t_in;
-                let l = &mut app.scene.layers[i];
-                l.t_in = t;
-                if let LayerKind::Baked(b) = &mut l.kind {
-                    b.start += d;
-                }
+                app.scene.layers[i].retime_in(t);
                 app.edited();
             } else if w && t > l.t_in && t < l.end(dur) {
                 app.scene.layers[i].t_out = Some(t);
@@ -1411,6 +1418,14 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
         Some(t) => format!("{}  {t}{lock}", type_icon(l)),
         None => format!("{}  {}{lock}", type_icon(l), l.id),
     };
+    // a cut take: where one piece of the source ends and the next begins
+    for ct in cutout_core::media::cut_times(l) {
+        let x = tl.x_of(left, ct);
+        if x > r.min.x + 2.0 && x < r.max.x - 2.0 {
+            lane.line_segment([pos2(x, r.min.y + 15.0), pos2(x, r.max.y - 1.0)], Stroke::new(1.0f32, Color32::from_black_alpha(150)));
+            lane.line_segment([pos2(x + 1.0, r.min.y + 15.0), pos2(x + 1.0, r.max.y - 1.0)], Stroke::new(1.0f32, Color32::from_white_alpha(40)));
+        }
+    }
     tc.text(pos2(tx, r.min.y + 7.5), egui::Align2::LEFT_CENTER, label, font, col);
     if said.is_some() && w > 120.0 {
         // the id stays findable, quietly, under the text

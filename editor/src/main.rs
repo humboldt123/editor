@@ -77,6 +77,8 @@ pub struct App {
     pub show_ai: bool,
     pub words_dirty: bool,
     pub transcript: Option<String>,
+    /// Scenes we came from by opening a comp (the toolbar's back button).
+    pub comp_trail: Vec<PathBuf>,
 }
 
 pub struct Export {
@@ -142,6 +144,7 @@ impl App {
             show_ai: false,
             words_dirty: false,
             transcript: None,
+            comp_trail: vec![],
         };
         if let Some(p) = arg {
             app.open(&p);
@@ -184,6 +187,44 @@ impl App {
         let times: Vec<f32> = (0..=n).map(|i| (i as f32 * 0.25).min(self.scene.duration)).collect();
         self.assets.prebuild(&self.scene, &times);
         self.status += &format!(" ({:.0} ms to load)", t0.elapsed().as_secs_f32() * 1000.0);
+    }
+
+    /// Edit the scene behind comp layer i (saving this one first, so the
+    /// way back shows it as it was).
+    pub fn open_comp(&mut self, i: usize) {
+        let Some(cutout_core::LayerKind::Comp(c)) = self.scene.layers.get(i).map(|l| &l.kind) else { return };
+        let target = self.assets.resolve(&c.path);
+        if !target.is_file() {
+            self.status = format!("no scene at {}", target.display());
+            return;
+        }
+        let Some(here) = self.path.clone() else {
+            self.status = "save this scene first, to come back to it".into();
+            return;
+        };
+        if self.dirty {
+            self.save();
+            if self.dirty {
+                return;
+            }
+        }
+        self.comp_trail.push(here);
+        self.t = 0.0;
+        self.open(&target);
+        self.status = format!("editing comp {} (back: ◀ in the toolbar)", self.rel(&target));
+    }
+
+    /// Back to the scene a comp was opened from.
+    pub fn comp_back(&mut self) {
+        let Some(p) = self.comp_trail.pop() else { return };
+        if self.dirty {
+            self.save();
+            if self.dirty {
+                self.comp_trail.push(p);
+                return;
+            }
+        }
+        self.open(&p);
     }
 
     pub fn rel(&self, p: &Path) -> String {
@@ -540,6 +581,11 @@ impl eframe::App for App {
         }
         if self.show_ai {
             self.ai_panel(ctx);
+        }
+        if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("open_comp"))).unwrap_or(false) {
+            if let Some(i) = self.selected {
+                self.open_comp(i);
+            }
         }
         if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("open_transcript"))).unwrap_or(false) {
             words_edit::open_transcript(self);

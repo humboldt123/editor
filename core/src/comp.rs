@@ -1,0 +1,100 @@
+//! Comp layers: a nested scene, planned at the size it's shown and drawn like
+//! any layer. Normally the backend renders the sub-plan into a texture (the
+//! GPU offscreen, cached by the plan's content, so a paused or held comp costs
+//! nothing); with a sticker or shadow the comp is rendered on the CPU and the
+//! look baked in like any other texture.
+
+use crate::assets::Assets;
+use crate::media::{CompSpec, Edge};
+use crate::plan::{self, Affine, DrawItem, EdgeDraw, FramePlan, Pose, ShadowDraw};
+use crate::raster::Tex;
+use crate::scene::Layer;
+use anyhow::{anyhow, bail, Result};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const MAX_DEPTH: usize = 8;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view: &Affine, assets: &mut Assets, t: f32, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> Result<Option<DrawItem>> {
+    let raw = assets.resolve(&spec.path);
+    let path = std::fs::canonicalize(&raw).map_err(|e| anyhow!("comp scene {}: {e}", raw.display()))?;
+    if stack.contains(&path) {
+        bail!("comp {} includes itself", spec.path);
+    }
+    if stack.len() >= MAX_DEPTH {
+        bail!("comps nested more than {MAX_DEPTH} deep");
+    }
+    let (sub, mut child) = assets.take_comp(&path)?;
+    let size = [sub.width as f32, sub.height as f32];
+    let m0 = view.then_after(&plan::local_to_canvas(p, size));
+    // plan the sub-scene at the size it's shown (output px per sub-canvas px), in 1/32 steps
+    let k = ((m0.det().abs().sqrt() * 32.0).ceil() / 32.0).clamp(1.0 / 32.0, 2.0);
+    let fps = sub.fps.max(1.0);
+    let ts = layer.local_time(t).unwrap_or(0.0);
+    let ts = if spec.looped && sub.duration > 0.0 { ts.rem_euclid(sub.duration) } else { ts.clamp(0.0, (sub.duration - 0.5 / fps).max(0.0)) };
+    let ts = (ts * fps + 1e-3).floor() / fps;
+    child.loading = 0;
+    let mut sub_errs = vec![];
+    stack.push(path.clone());
+    let sub_plan = plan::build_nested(&sub, &mut child, ts, k, true, &mut sub_errs, stack);
+    stack.pop();
+    let partial = child.loading > 0;
+    assets.put_comp(&path, child);
+    if partial {
+        assets.loading += 1;
+    }
+    for e in sub_errs {
+        errors.push(format!("in comp \"{}\": {e}", layer.id));
+    }
+    let (w, h) = (sub_plan.width, sub_plan.height);
+    let mut key = format!("comp|{}|{w}x{h}|{:016x}", path.display(), plan_hash(&sub_plan));
+    if partial {
+        // still loading inside: never reuse this picture
+        static N: AtomicU64 = AtomicU64::new(0);
+        key += &format!("#partial{}", N.fetch_add(1, Ordering::Relaxed));
+    }
+    let (tex, comp) = if layer.sticker.is_some() || layer.shadow.is_some() {
+        key += &format!("|{}", serde_json::to_string(&(&layer.sticker, &layer.shadow))?);
+        (assets.comp_tex(layer, &key, &sub_plan, k, size, !partial), None)
+    } else {
+        (Arc::new(Tex { w, h, origin: [0.0, 0.0], size, levels: vec![], shadow: None }), Some(Arc::new(sub_plan)))
+    };
+    // texture px -> layer px (the sub-scene canvas) -> output
+    let m = m0.then_after(&Affine::scale(size[0] / w as f32, size[1] / h as f32)).then_after(&Affine::translate(-tex.origin[0], -tex.origin[1]));
+    let Some(inv) = m.invert() else { return Ok(None) };
+    let edge = (spec.edge != Edge::Transparent).then(|| EdgeDraw { mode: spec.edge, rect: [tex.origin[0], tex.origin[1], tex.origin[0] + w as f32, tex.origin[1] + h as f32] });
+    let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some() && edge.is_none()).map(|s| ShadowDraw {
+        offset: view.apply_vec([s.dx, s.dy]),
+        color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0],
+        alpha: s.alpha,
+    });
+    Ok(Some(DrawItem { layer: index, key, lod: plan::lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)), comp, edge }))
+}
+
+/// Everything that decides a plan's pixels, hashed: equal hashes draw the same frame.
+pub fn plan_hash(p: &FramePlan) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let f = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| v.iter().for_each(|x| x.to_bits().hash(h));
+    (p.width, p.height, p.grain_frame).hash(&mut h);
+    f(&mut h, &[p.res, p.grain, p.vignette]);
+    f(&mut h, &p.background);
+    for it in &p.items {
+        it.key.hash(&mut h);
+        let m = it.m;
+        f(&mut h, &[m.a, m.b, m.c, m.d, m.e, m.f, it.opacity, it.lod]);
+        if let Some(g) = &it.grade {
+            f(&mut h, g);
+        }
+        if let Some(s) = &it.shadow {
+            f(&mut h, &[s.offset[0], s.offset[1], s.color[0], s.color[1], s.color[2], s.alpha]);
+        }
+        if let Some(e) = &it.edge {
+            (e.mode as u8).hash(&mut h);
+            f(&mut h, &e.rect);
+        }
+    }
+    h.finish()
+}

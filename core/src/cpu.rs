@@ -128,6 +128,25 @@ fn grain_at(field: &[f32], gw: usize, gh: usize, px: f32, py: f32, res: f32) -> 
     top + (bot - top) * fy
 }
 
+/// A comp item's picture: its plan rendered (premultiplied, one level).
+/// The last few are kept, so a held comp frame isn't redrawn.
+fn comp_level(key: &str, sub: &FramePlan) -> std::sync::Arc<Level> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Vec<(String, Arc<Level>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((_, l)) = cache.lock().unwrap().iter().find(|(k, _)| k == key) {
+        return l.clone();
+    }
+    let img = render(sub);
+    let l = Arc::new(Level { w: img.width(), h: img.height(), data: crate::raster::premultiply(&img) });
+    if !key.contains("#partial") {
+        let mut c = cache.lock().unwrap();
+        c.insert(0, (key.to_string(), l.clone()));
+        c.truncate(4);
+    }
+    l
+}
+
 pub fn render(plan: &FramePlan) -> image::RgbaImage {
     let (w, h) = (plan.width, plan.height);
     let wu = w as usize;
@@ -136,6 +155,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
 
     for it in &plan.items {
         let tex = &it.tex;
+        let comp = match &it.comp {
+            Some(sub) if tex.levels.is_empty() => Some(comp_level(&it.key, sub)),
+            _ => None,
+        };
+        let levels: &[Level] = match &comp {
+            Some(l) => std::slice::from_ref(&**l),
+            None => &tex.levels,
+        };
         let (tw, th) = (tex.w as f32, tex.h as f32);
         let inv = it.inv;
         let op = it.opacity;
@@ -163,15 +190,20 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                 });
             }
         }
-        if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, [0.0, 0.0], w, h) {
+        // an edge mode covers the whole output with the folded picture
+        let area = if it.edge.is_some() { (w > 0 && h > 0).then_some((0, 0, w as usize, h as usize)) } else { bbox(&it.m, tw, th, [0.0, 0.0], w, h) };
+        if let Some((x0, y0, x1, y1)) = area {
             buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
                 for x in x0..x1 {
-                    let p = inv.apply([x as f32 + 0.5, y as f32 + 0.5]);
+                    let mut p = inv.apply([x as f32 + 0.5, y as f32 + 0.5]);
+                    if let Some(e) = &it.edge {
+                        p = e.fold(p);
+                    }
                     let (u, v) = (p[0] / tw, p[1] / th);
                     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         continue;
                     }
-                    let s = trilinear::<4>(&tex.levels, u, v, it.lod);
+                    let s = trilinear::<4>(levels, u, v, it.lod);
                     let a = s[3] / 255.0 * op;
                     if a <= 0.0 {
                         continue;

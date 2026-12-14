@@ -240,7 +240,7 @@ pub fn sticker(img: &mut RgbaImage, s: &Sticker) {
     }
 }
 
-fn premultiply(img: &RgbaImage) -> Vec<u8> {
+pub fn premultiply(img: &RgbaImage) -> Vec<u8> {
     let mut out = img.as_raw().clone();
     for px in out.chunks_exact_mut(4) {
         let a = px[3] as u32;

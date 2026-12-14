@@ -4,9 +4,12 @@
 use crate::anim::Vec2;
 use crate::assets::Assets;
 use crate::raster::Tex;
-use crate::scene::{Layer, Prop, Scene};
+use crate::scene::{Layer, LayerKind, Prop, Scene};
 use anyhow::Result;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+pub use crate::media::Edge;
 
 /// 2D affine map: x' = a x + b y + c, y' = d x + e y + f.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,6 +160,40 @@ pub struct DrawItem {
     pub shadow: Option<ShadowDraw>,
     /// Layer color grade at this time (see scene::Grade::at).
     pub grade: Option<[f32; 7]>,
+    /// A nested scene's frame. When `tex` has no pixels (no levels) the
+    /// backend renders this plan first and draws the result as the texture.
+    pub comp: Option<Arc<FramePlan>>,
+    /// Extend the picture past its content rect (clamp or mirror) over the whole output.
+    pub edge: Option<EdgeDraw>,
+}
+
+/// How a layer continues past its content: `rect` is x0, y0, x1, y1 in texture px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeDraw {
+    pub mode: Edge,
+    pub rect: [f32; 4],
+}
+
+impl EdgeDraw {
+    /// Texture px -> the texture px actually sampled (same maths as fold() in gpu.wgsl).
+    #[inline]
+    pub fn fold(&self, p: Vec2) -> Vec2 {
+        [fold1(p[0], self.rect[0], self.rect[2], self.mode), fold1(p[1], self.rect[1], self.rect[3], self.mode)]
+    }
+}
+
+#[inline]
+fn fold1(p: f32, lo: f32, hi: f32, mode: Edge) -> f32 {
+    let mut q = p;
+    if mode == Edge::Reflect {
+        let w = hi - lo;
+        let mut r = (p - lo) - 2.0 * w * ((p - lo) / (2.0 * w)).floor();
+        if r > w {
+            r = 2.0 * w - r;
+        }
+        q = lo + r;
+    }
+    q.clamp(lo + 0.5, (hi - 0.5).max(lo + 0.5))
 }
 
 pub struct FramePlan {
@@ -194,6 +231,11 @@ pub fn build(scene: &Scene, assets: &mut Assets, t: f32, res: f32, errors: &mut 
 
 /// As `build`, optionally ignoring the scene camera (the editor's "camera off" view).
 pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>) -> FramePlan {
+    build_nested(scene, assets, t, res, use_camera, errors, &mut vec![])
+}
+
+/// `stack`: the comp scenes we're inside (to refuse a scene that includes itself).
+pub(crate) fn build_nested(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
     let ow = ((scene.width as f32 * res).round() as u32).max(1);
     let oh = ((scene.height as f32 * res).round() as u32).max(1);
     let cam = if use_camera { camera(scene, t) } else { Affine::IDENTITY };
@@ -210,9 +252,17 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         if p.opacity <= 0.0 || p.scale.abs() < 1e-5 {
             continue;
         }
+        if let LayerKind::Comp(spec) = &layer.kind {
+            match crate::comp::item(layer, spec, i, &p, &view, assets, t, errors, stack) {
+                Ok(Some(it)) => items.push(it),
+                Ok(None) => {}
+                Err(e) => errors.push(format!("layer \"{}\": {e:#}", layer.id)),
+            }
+            continue;
+        }
         let (key, tex) = match assets.layer_tex(layer, t) {
             Ok(Some(x)) => x,
-            Ok(None) => continue, // still loading
+            Ok(None) => continue, // still loading (counted in assets.loading)
             Err(e) => {
                 errors.push(format!("{e:#}"));
                 continue;
@@ -222,12 +272,13 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             .then_after(&local_to_canvas(&p, tex.size))
             .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1]));
         let Some(inv) = m.invert() else { continue };
-        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some()).map(|s| {
+        let edge = edge_of(layer, &tex, 1.0);
+        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some() && edge.is_none()).map(|s| {
             // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
             let off = view.apply_vec([s.dx, s.dy]);
             ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
         });
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)) });
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)), comp: None, edge });
     }
     let fx = &scene.effects;
     FramePlan {
@@ -240,6 +291,16 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
         grain_frame: ((t * fx.grain_fps.max(0.01)).floor().max(0.0) as u32) % 6,
         vignette: fx.vignette,
     }
+}
+
+/// The layer's edge mode over its content rect (`k` texture px per layer px).
+pub(crate) fn edge_of(layer: &Layer, tex: &Tex, k: f32) -> Option<EdgeDraw> {
+    let mode = match &layer.kind {
+        LayerKind::Baked(b) => b.edge,
+        LayerKind::Comp(c) => c.edge,
+        _ => Edge::Transparent,
+    };
+    (mode != Edge::Transparent).then(|| EdgeDraw { mode, rect: [tex.origin[0], tex.origin[1], tex.origin[0] + tex.size[0] * k, tex.origin[1] + tex.size[1] * k] })
 }
 
 /// Things a backend turns a plan into.

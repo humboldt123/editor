@@ -20,6 +20,8 @@ pub enum PropId {
     Contrast,
     Saturation,
     Tint,
+    /// A comp's playback rate (time remap).
+    Speed,
 }
 
 impl PropId {
@@ -38,6 +40,7 @@ impl PropId {
             PropId::Contrast => "Contrast",
             PropId::Saturation => "Saturation",
             PropId::Tint => "Tint",
+            PropId::Speed => "Speed",
         }
     }
 }
@@ -150,6 +153,9 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
     if l.grade.is_some() {
         v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
     }
+    if matches!(l.kind, LayerKind::Comp(_)) {
+        v.push(PropId::Speed);
+    }
     v
 }
 
@@ -186,6 +192,10 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
         PropId::Contrast => &l.grade.as_ref()?.contrast,
         PropId::Saturation => &l.grade.as_ref()?.saturation,
         PropId::Tint => &l.grade.as_ref()?.tint,
+        PropId::Speed => match &l.kind {
+            LayerKind::Comp(c) => &c.speed,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -204,6 +214,12 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         PropId::Contrast => return Some(&mut l.grade.as_mut()?.contrast),
         PropId::Saturation => return Some(&mut l.grade.as_mut()?.saturation),
         PropId::Tint => return Some(&mut l.grade.as_mut()?.tint),
+        PropId::Speed => {
+            return match &mut l.kind {
+                LayerKind::Comp(c) => Some(&mut c.speed),
+                _ => None,
+            }
+        }
         _ => {}
     }
     let tr = &mut l.transform;

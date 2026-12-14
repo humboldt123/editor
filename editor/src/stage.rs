@@ -128,7 +128,10 @@ fn pick(app: &App, out: Vec2, skip_above: Option<usize>) -> Option<usize> {
         if x < 0 || y < 0 || x >= it.tex.w as i64 || y >= it.tex.h as i64 {
             continue;
         }
-        let l0 = &it.tex.levels[0];
+        let Some(l0) = it.tex.levels.first() else {
+            // a comp drawn from its plan: its whole rectangle counts
+            return Some(it.layer);
+        };
         if l0.data[(y as usize * l0.w as usize + x as usize) * 4 + 3] > 24 {
             return Some(it.layer);
         }
