@@ -22,7 +22,8 @@ pub enum PropId {
     Tint,
     Yaw,
     Pitch,
-    /// Progress of image mark n (highlighter sweep).
+    /// Highlighter mark n's sweep progress: image `marks` (line boxes) or
+    /// text `marks` (char ranges), resolved by the layer's kind.
     Mark(usize),
     /// Non-uniform scale (transform.scale_xy).
     Stretch,
@@ -36,6 +37,10 @@ pub enum PropId {
     GlowAlpha,
     /// The scene's music level (dB), shown with the camera rows.
     MusicGain,
+    /// Text typewriter: characters shown.
+    Reveal,
+    /// Bubble tail growth.
+    Tail,
 }
 
 impl PropId {
@@ -65,6 +70,8 @@ impl PropId {
             PropId::ShadowAlpha => "Shadow",
             PropId::GlowAlpha => "Glow",
             PropId::MusicGain => "Music dB",
+            PropId::Reveal => "Typed",
+            PropId::Tail => "Tail",
         }
     }
 }
@@ -176,6 +183,13 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
         if t.value.is_some() {
             v.push(PropId::Value);
         }
+        if t.reveal.is_some() {
+            v.push(PropId::Reveal);
+        }
+        if t.tail.is_some() {
+            v.push(PropId::Tail);
+        }
+        v.extend((0..t.marks.len()).map(PropId::Mark));
     }
     if l.grade.is_some() {
         v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
@@ -350,6 +364,15 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
         PropId::Pitch => &tr.pitch,
         PropId::Mark(n) => match &l.kind {
             LayerKind::Image(im) => &im.marks.get(n)?.progress,
+            LayerKind::Text(t) => &t.marks.get(n)?.progress,
+            _ => return None,
+        },
+        PropId::Reveal | PropId::Tail => match &l.kind {
+            LayerKind::Text(t) => match p {
+                PropId::Reveal => t.reveal.as_ref()?,
+                PropId::Tail => &t.tail.as_ref()?.progress,
+                _ => return None,
+            },
             _ => return None,
         },
         _ => return extra_track(l, p),
@@ -374,9 +397,11 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         PropId::Mark(n) => {
             return match &mut l.kind {
                 LayerKind::Image(im) => Some(&mut im.marks.get_mut(n)?.progress),
+                LayerKind::Text(t) => Some(&mut t.marks.get_mut(n)?.progress),
                 _ => None,
             }
         }
+        PropId::Reveal | PropId::Tail => return text_fx_track(l, p).map(|t| t as &mut dyn KeyOps),
         PropId::Stretch | PropId::Trim | PropId::Point(_) | PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha | PropId::GlowAlpha => return extra_track_mut(l, p),
         _ => {}
     }
@@ -417,4 +442,29 @@ pub fn all_keys(s: &Scene) -> Vec<(KeyRef, f32)> {
         push(i, props_of(l));
     }
     out
+}
+
+/// A text layer's typewriter, tail or highlight track.
+pub fn text_fx_track(l: &mut Layer, p: PropId) -> Option<&mut Track<f32>> {
+    let LayerKind::Text(t) = &mut l.kind else { return None };
+    match p {
+        PropId::Reveal => t.reveal.as_mut(),
+        PropId::Tail => t.tail.as_mut().map(|tl| &mut tl.progress),
+        PropId::Mark(k) => t.marks.get_mut(k).map(|m| &mut m.progress),
+        _ => None,
+    }
+}
+
+/// Every typewriter/tail/highlight track of a layer (to move with its clip).
+pub fn text_fx_tracks(l: &mut Layer) -> Vec<&mut Track<f32>> {
+    let LayerKind::Text(t) = &mut l.kind else { return vec![] };
+    let mut v: Vec<&mut Track<f32>> = vec![];
+    if let Some(r) = &mut t.reveal {
+        v.push(r);
+    }
+    if let Some(tl) = &mut t.tail {
+        v.push(&mut tl.progress);
+    }
+    v.extend(t.marks.iter_mut().map(|m| &mut m.progress));
+    v
 }

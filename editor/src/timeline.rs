@@ -106,6 +106,7 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Solid(_) => Color32::from_rgb(92, 92, 100),
         LayerKind::Baked(_) => Color32::from_rgb(112, 82, 150),
         LayerKind::Shape(_) => Color32::from_rgb(64, 120, 84),
+        LayerKind::Captions(_) => Color32::from_rgb(64, 84, 120),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -115,12 +116,13 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Solid(_) => ph::SQUARE,
         LayerKind::Baked(_) => ph::FILM_STRIP,
         LayerKind::Shape(_) => ph::BEZIER_CURVE,
+        LayerKind::Captions(_) => ph::SUBTITLES,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
 
 impl TlState {
-    fn x_of(&self, left: f32, t: f32) -> f32 {
+    pub(crate) fn x_of(&self, left: f32, t: f32) -> f32 {
         left + (t - self.scroll_t) * self.pps
     }
     fn t_of(&self, left: f32, x: f32) -> f32 {
@@ -148,14 +150,21 @@ fn props_on(app: &App, track: u32) -> Vec<PropId> {
     if clips_on(app, track).iter().any(|&i| keys::props_of(&app.scene.layers[i]).contains(&PropId::Value)) {
         v.push(PropId::Value);
     }
-    // 3D turn and highlight rows only for tracks that use them
+    // 3D turn rows only for tracks that use them
     let clips = clips_on(app, track);
     let tr_of = |i: usize| &app.scene.layers[i].transform;
     if clips.iter().any(|&i| tr_of(i).yaw.keys.iter().chain(&tr_of(i).pitch.keys).any(|k| k.v != 0.0)) {
         v.extend([PropId::Yaw, PropId::Pitch]);
     }
-    let marks = clips.iter().map(|&i| if let LayerKind::Image(im) = &app.scene.layers[i].kind { im.marks.len() } else { 0 }).max().unwrap_or(0);
-    v.extend((0..marks).map(PropId::Mark));
+    // then whatever else the clips have: highlight sweeps (image or text),
+    // typewriter, tail, stretch, trim, points, shadow, glow
+    for &i in &clips {
+        for p in keys::props_of(&app.scene.layers[i]) {
+            if !matches!(p, PropId::Yaw | PropId::Pitch) && !v.contains(&p) {
+                v.push(p);
+            }
+        }
+    }
     v
 }
 fn group_tracks(app: &App, name: &str) -> Vec<u32> {
@@ -311,6 +320,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 if ui.button(format!("{}  Text", ph::TEXT_T)).clicked() {
                     ui.close_menu();
                     crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);
+                }
+                if ui.button(format!("{}  Captions", ph::SUBTITLES)).on_hover_text("Word-by-word caption lines from the scene's words").clicked() {
+                    ui.close_menu();
+                    crate::captions_ui::add_captions(app);
                 }
                 if ui.button(format!("{}  Solid", ph::SQUARE)).clicked() {
                     ui.close_menu();
@@ -1435,6 +1448,9 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
             lane.rect_filled(Rect::from_min_max(pos2(r.max.x - 4.0, r.min.y + 4.0), pos2(r.max.x - 2.0, r.max.y - 4.0)), 1.0, hc);
         }
     }
+    if let LayerKind::Captions(c) = &l.kind {
+        crate::captions_ui::paint_groups(app, lane, c, r, left, compact);
+    }
     // text clips say what they say; other clips show their name
     let said = match &l.kind {
         LayerKind::Text(tx) => {
@@ -1649,7 +1665,7 @@ fn shift_layer(l: &mut Layer, d: f32) {
     for k in &mut tr.anchor.keys {
         k.t += d;
     }
-    for t in [&mut tr.scale, &mut tr.rotation, &mut tr.opacity, &mut tr.z] {
+    for t in [&mut tr.scale, &mut tr.rotation, &mut tr.opacity, &mut tr.z, &mut tr.yaw, &mut tr.pitch] {
         if t.is_animated() {
             for k in &mut t.keys {
                 k.t += d;
@@ -1675,6 +1691,22 @@ fn shift_layer(l: &mut Layer, d: f32) {
         s.t += d;
     }
     keys::shift_extra(l, d);
+    for tr in keys::text_fx_tracks(l) {
+        if tr.is_animated() {
+            for k in &mut tr.keys {
+                k.t += d;
+            }
+        }
+    }
+    if let LayerKind::Image(im) = &mut l.kind {
+        for m in &mut im.marks {
+            if m.progress.is_animated() {
+                for k in &mut m.progress.keys {
+                    k.t += d;
+                }
+            }
+        }
+    }
 }
 
 fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
@@ -1745,6 +1777,8 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
                 if let Some(m) = im.marks.get_mut(n) {
                     add(&mut m.progress, t, eps)
                 }
+            } else if let Some(tr) = keys::text_fx_track(l, prop) {
+                add(tr, t, eps)
             }
         }
         PropId::Value => {
@@ -1752,6 +1786,11 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
                 if let Some(v) = &mut tx.value {
                     add(v, t, eps)
                 }
+            }
+        }
+        PropId::Reveal | PropId::Tail => {
+            if let Some(tr) = keys::text_fx_track(l, prop) {
+                add(tr, t, eps)
             }
         }
         _ => keys::key_extra_here(l, prop, t, eps),

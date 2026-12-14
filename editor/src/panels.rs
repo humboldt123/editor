@@ -668,7 +668,7 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
     ch
 }
 
-fn path_row(ui: &mut egui::Ui, icon: &str, name: &str, cur: Option<String>, root: &std::path::Path, exts: &[&str], mut set: impl FnMut(Option<String>)) -> bool {
+pub(crate) fn path_row(ui: &mut egui::Ui, icon: &str, name: &str, cur: Option<String>, root: &std::path::Path, exts: &[&str], mut set: impl FnMut(Option<String>)) -> bool {
     let mut ch = false;
     ui.horizontal(|ui| {
         ui.add_space(24.0);
@@ -749,6 +749,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Text(_) => (ph::TEXT_T, "Text"),
         LayerKind::Baked(_) => (ph::FILM_STRIP, "Frames"),
         LayerKind::Shape(_) => (ph::BEZIER_CURVE, "Shape"),
+        LayerKind::Captions(_) => (ph::SUBTITLES, "Captions"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -966,6 +967,10 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             if let Some(v) = &mut s.value {
                 ch |= row_f32(ui, "Value", v, t, eps, 1.0, -1e9..=1e9);
             }
+            ch |= crate::captions_ui::text_extras(ui, s, t, eps);
+        }
+        LayerKind::Captions(c) => {
+            ch |= crate::captions_ui::captions_inspector(ui, c, root, t);
         }
         LayerKind::Shape(s) => ch |= crate::shape_ui::shape_inspector(ui, s, t, eps),
         LayerKind::Baked(s) => {

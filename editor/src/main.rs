@@ -4,6 +4,7 @@
 
 mod ai;
 mod audio;
+mod captions_ui;
 mod keys;
 mod overlay;
 mod words_edit;
@@ -372,6 +373,10 @@ impl App {
 
     /// Draw the stage texture if anything it depends on changed.
     pub fn redraw(&mut self) {
+        // captions on the scene's words follow word edits before they're saved
+        if self.assets.captions.set_scene_words(&self.words) {
+            self.rev += 1;
+        }
         let res = if self.interacting && self.draw_ms > 12.0 { 0.5 } else { 1.0 };
         let key = (self.t, self.rev, res, self.camera_on);
         if self.drawn == Some(key) {
