@@ -79,24 +79,64 @@ impl Assets {
         Ok(f)
     }
 
-    pub fn sequence(&self, path: &Path) -> Result<Arc<Vec<PathBuf>>> {
-        if let Some(s) = self.seqs.lock().unwrap().get(path) {
+    /// Frames of a baked layer: a folder of PNGs, or a video file whose
+    /// frames are extracted once (at the layer's fps, alpha kept) into
+    /// renders/cache/baked/.
+    pub fn sequence(&self, path: &Path, fps: f32) -> Result<Arc<Vec<PathBuf>>> {
+        let key = PathBuf::from(format!("{}@{fps}", path.display()));
+        let mut seqs = self.seqs.lock().unwrap();
+        if let Some(s) = seqs.get(&key) {
             return Ok(s.clone());
         }
-        if !path.is_dir() {
-            return Err(anyhow!("baked frames not found: {} (videos as baked layers are not supported yet; give a folder of PNGs)", path.display()));
-        }
-        let mut v: Vec<PathBuf> = std::fs::read_dir(path)?
+        let dir = if path.is_dir() {
+            path.to_path_buf()
+        } else if path.is_file() {
+            self.extract_video(path, fps)?
+        } else {
+            return Err(anyhow!("baked frames not found: {}", path.display()));
+        };
+        let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("png")))
             .collect();
         v.sort();
         if v.is_empty() {
-            return Err(anyhow!("no PNG frames in {}", path.display()));
+            return Err(anyhow!("no PNG frames in {}", dir.display()));
         }
         let v = Arc::new(v);
-        self.seqs.lock().unwrap().insert(path.to_path_buf(), v.clone());
+        seqs.insert(key, v.clone());
         Ok(v)
+    }
+
+    fn extract_video(&self, path: &Path, fps: f32) -> Result<PathBuf> {
+        use std::hash::{Hash, Hasher};
+        let meta = std::fs::metadata(path)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut h);
+        meta.len().hash(&mut h);
+        meta.modified().ok().hash(&mut h);
+        fps.to_bits().hash(&mut h);
+        let stem = path.file_stem().map_or("video".into(), |s| s.to_string_lossy().to_string());
+        let dir = self.root.join("renders/cache/baked").join(format!("{stem}_{:012x}", h.finish() & 0xffff_ffff_ffff));
+        if dir.is_dir() {
+            return Ok(dir);
+        }
+        let tmp = dir.with_extension("partial");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(path)
+            .args(["-vf", &format!("fps={fps}"), "-pix_fmt", "rgba"])
+            .arg(tmp.join("%05d.png"))
+            .output()
+            .map_err(|e| anyhow!("ffmpeg: {e}"))?;
+        if !out.status.success() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(anyhow!("ffmpeg could not read {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        std::fs::rename(&tmp, &dir)?;
+        Ok(dir)
     }
 
     /// Text after substituting the layer's counter at time t.
@@ -139,7 +179,7 @@ impl Assets {
                 format!("text|{}|{a:?}|{b:?}|{style}", serde_json::to_string(&s2)?)
             }
             LayerKind::Baked(s) => {
-                let seq = self.sequence(&self.resolve(&s.path))?;
+                let seq = self.sequence(&self.resolve(&s.path), s.fps)?;
                 let i = Self::baked_frame(s, layer, t, seq.len());
                 format!("baked|{}|{}|{style}", seq[i].display(), i)
             }
@@ -237,7 +277,7 @@ impl Assets {
             LayerKind::Solid(s) => Ok(Self::build_solid(layer, s)),
             LayerKind::Text(s) => self.build_text(layer, s, t),
             LayerKind::Baked(s) => {
-                let seq = self.sequence(&self.resolve(&s.path))?;
+                let seq = self.sequence(&self.resolve(&s.path), s.fps)?;
                 let i = Self::baked_frame(s, layer, t, seq.len());
                 let img = self.source(&seq[i])?;
                 let size = [img.width() as f32, img.height() as f32];

@@ -215,6 +215,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 ui.close_menu();
                 crate::panels::add_image(app);
             }
+            if ui.button("🎞  Video…").clicked() {
+                ui.close_menu();
+                crate::panels::add_video(app);
+            }
             if ui.button("T  Text").clicked() {
                 ui.close_menu();
                 crate::panels::add_layer(app, "text", r#"{"type":"text","text":"New text","font":"serif","size":72,"color":[250,247,238,255],"box":{"fill":[14,14,14,255],"pad":[28,12]}}"#);

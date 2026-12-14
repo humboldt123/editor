@@ -168,6 +168,52 @@ pub fn add_image(app: &mut App) {
     }
 }
 
+/// A video as a baked layer: frames are pulled once at the video's own frame
+/// rate, sized to the canvas width, and the layer ends where the video does.
+pub fn add_video(app: &mut App) {
+    let dir = app.assets.root.join("renders");
+    let Some(p) = rfd::FileDialog::new().add_filter("video", &["mp4", "mov", "webm", "mkv", "gif"]).set_directory(dir).pick_file() else { return };
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,width,duration:format=duration", "-of", "default=nw=1"])
+        .arg(&p)
+        .output();
+    let (mut fps, mut w, mut dur) = (30.0f32, 0.0f32, 0.0f32);
+    if let Ok(o) = probe {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            let (k, v) = line.split_once('=').unwrap_or(("", ""));
+            match k {
+                "r_frame_rate" => {
+                    if let Some((a, b)) = v.split_once('/') {
+                        let (a, b): (f32, f32) = (a.parse().unwrap_or(30.0), b.parse().unwrap_or(1.0));
+                        if b > 0.0 && a > 0.0 {
+                            fps = (a / b).min(60.0);
+                        }
+                    }
+                }
+                "width" => w = v.parse().unwrap_or(0.0),
+                "duration" => dur = dur.max(v.parse().unwrap_or(0.0)),
+                _ => {}
+            }
+        }
+    }
+    let rel = app.rel(&p);
+    let stem = p.file_stem().map_or("video".to_string(), |s| s.to_string_lossy().to_string());
+    let json = serde_json::json!({ "type": "baked", "path": rel, "fps": (fps * 1000.0).round() / 1000.0 }).to_string();
+    add_layer(app, &stem, &json);
+    if let Some(i) = app.selected {
+        let t_in = app.scene.layers[i].t_in;
+        let l = &mut app.scene.layers[i];
+        if w > 0.0 {
+            l.transform.scale = Track::constant(((app.scene.width as f32 / w) * 1000.0).round() / 1000.0);
+        }
+        if dur > 0.0 && t_in + dur < app.scene.duration {
+            l.t_out = Some(t_in + dur);
+        }
+        app.status = format!("extracting frames of {stem}… (once; cached in renders/cache/baked)");
+        app.edited();
+    }
+}
+
 // ---------------------------------------------------------------- inspector
 
 /// ◆ toggle + label for a keyframable property. Returns true if the toggle changed the track.
