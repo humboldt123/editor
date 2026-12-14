@@ -241,7 +241,7 @@ pub fn add_layer(app: &mut App, base: &str, json: &str) {
         l.t_in = 0.0;
     }
     if matches!(l.kind, LayerKind::Text(_)) {
-        l.shadow = Some(Shadow { dx: 8.0, dy: 10.0, alpha: 0.5, ..Default::default() });
+        l.shadow = Some(Shadow::new(8.0, 10.0, 0.5));
     }
     // new clips go on a fresh track above the selected one (or on top)
     let above = app.selected.map_or(app.scene.track_count().saturating_sub(1) as i64, |i| app.scene.track_of(i) as i64);
@@ -322,7 +322,7 @@ pub fn add_video(app: &mut App) {
 
 // ---------------------------------------------------------------- inspector
 
-const LABEL_W: f32 = 74.0;
+pub(crate) const LABEL_W: f32 = 74.0;
 
 /// Ask the app to move the playhead (from widgets that can't reach `App`).
 fn request_jump(ui: &egui::Ui, t: f32) {
@@ -332,7 +332,7 @@ pub fn take_jump(ctx: &egui::Context) -> Option<f32> {
     ctx.data_mut(|d| d.remove_temp::<f32>(egui::Id::new("jump_t")))
 }
 
-fn label(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn label(ui: &mut egui::Ui, text: &str) {
     ui.add_sized([LABEL_W, 20.0], egui::Label::new(RichText::new(text).color(T_SUBDUED).size(11.5)).truncate());
 }
 
@@ -387,11 +387,11 @@ fn key_nav<T: cutout_core::anim::Lerp + PartialEq>(ui: &mut egui::Ui, tr: &mut T
     changed
 }
 
-fn field<'a>(v: &'a mut f32, speed: f64, prefix: &str) -> egui::DragValue<'a> {
+pub(crate) fn field<'a>(v: &'a mut f32, speed: f64, prefix: &str) -> egui::DragValue<'a> {
     egui::DragValue::new(v).speed(speed).max_decimals(3).prefix(prefix)
 }
 
-fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>) -> bool {
+pub(crate) fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>) -> bool {
     let mut ch = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -414,7 +414,7 @@ fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32,
     ch
 }
 
-fn row_vec2(ui: &mut egui::Ui, name: &str, tr: &mut Track<Vec2>, t: f32, eps: f32, speed: f64) -> bool {
+pub(crate) fn row_vec2(ui: &mut egui::Ui, name: &str, tr: &mut Track<Vec2>, t: f32, eps: f32, speed: f64) -> bool {
     let mut ch = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -466,7 +466,7 @@ fn dial(ui: &mut egui::Ui, deg: &mut f32) -> bool {
 }
 
 /// An iOS-style switch with a label column, for on/off settings.
-fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
+pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
@@ -485,7 +485,7 @@ fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
     .inner
 }
 
-fn color_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 4]) -> bool {
+pub(crate) fn color_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 4]) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -499,7 +499,7 @@ fn color_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 4]) -> bool {
     .inner
 }
 
-fn rgb_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 3]) -> bool {
+pub(crate) fn rgb_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 3]) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -510,7 +510,7 @@ fn rgb_row(ui: &mut egui::Ui, name: &str, c: &mut [u8; 3]) -> bool {
     .inner
 }
 
-fn num(ui: &mut egui::Ui, name: &str, v: &mut f32, speed: f64) -> bool {
+pub(crate) fn num(ui: &mut egui::Ui, name: &str, v: &mut f32, speed: f64) -> bool {
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         label(ui, name);
@@ -727,6 +727,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         let tr = &mut l.transform;
         ch |= row_vec2(ui, "Position", &mut tr.position, t, eps, 1.0);
         ch |= row_f32(ui, "Scale", &mut tr.scale, t, eps, 0.005, -20.0..=20.0);
+        ch |= crate::shape_ui::stretch_row(ui, tr, t, eps);
         ch |= row_f32(ui, "Rotation", &mut tr.rotation, t, eps, 0.25, -3600.0..=3600.0);
         ch |= row_f32(ui, "Opacity", &mut tr.opacity, t, eps, 0.01, 0.0..=1.0);
         ch |= row_vec2(ui, "Anchor", &mut tr.anchor, t, eps, 0.005);
@@ -737,6 +738,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Solid(_) => (ph::SQUARE, "Solid"),
         LayerKind::Text(_) => (ph::TEXT_T, "Text"),
         LayerKind::Baked(_) => (ph::FILM_STRIP, "Frames"),
+        LayerKind::Shape(_) => (ph::BEZIER_CURVE, "Shape"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -780,17 +782,15 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             ch = true;
         }
         if let Some(s) = &mut l.shadow {
-            ui.horizontal(|ui| {
-                ui.add_space(24.0);
-                label(ui, "Offset");
-                ch |= ui.add_sized([62.0, 20.0], field(&mut s.dx, 0.5, "X  ")).changed();
-                ch |= ui.add_sized([62.0, 20.0], field(&mut s.dy, 0.5, "Y  ")).changed();
-            });
-            ch |= num(ui, "Opacity", &mut s.alpha, 0.01);
+            ch |= row_f32(ui, "Offset X", &mut s.dx, t, eps, 0.5, -2000.0..=2000.0);
+            ch |= row_f32(ui, "Offset Y", &mut s.dy, t, eps, 0.5, -2000.0..=2000.0);
+            ch |= row_f32(ui, "Opacity", &mut s.alpha, t, eps, 0.01, 0.0..=1.0);
             ch |= num(ui, "Blur", &mut s.blur, 0.1);
             ch |= rgb_row(ui, "Color", &mut s.color);
             s.blur = s.blur.clamp(0.0, 40.0);
         }
+        ui.add_space(4.0);
+        ch |= crate::shape_ui::blend_glow_ui(ui, l, t, eps);
     });
     section(ui, ph::WAVE_SINE, "Motion", |ui| {
         let mut del = None;
@@ -870,7 +870,10 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             ch |= adjust_ui(ui, &mut s.adjust);
         }
         LayerKind::Solid(s) => {
-            ch |= color_row(ui, "Color", &mut s.color);
+            if s.fill.as_ref().map_or(true, |f| f.is_color()) {
+                ch |= color_row(ui, "Color", &mut s.color);
+            }
+            ch |= crate::shape_ui::gradient_ui(ui, &mut s.fill, s.size, s.color);
             ch |= num(ui, "Width", &mut s.size[0], 1.0);
             ch |= num(ui, "Height", &mut s.size[1], 1.0);
             ch |= num(ui, "Corner radius", &mut s.radius, 0.5);
@@ -939,6 +942,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                 ch |= row_f32(ui, "Value", v, t, eps, 1.0, -1e9..=1e9);
             }
         }
+        LayerKind::Shape(s) => ch |= crate::shape_ui::shape_inspector(ui, s, t, eps),
         LayerKind::Baked(s) => {
             ui.label(RichText::new(&s.path).weak());
             ch |= num(ui, "Frame rate", &mut s.fps, 0.1);

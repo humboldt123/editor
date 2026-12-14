@@ -16,6 +16,8 @@ pub struct Tex {
     pub size: [f32; 2],
     pub levels: Vec<Level>,
     pub shadow: Option<Vec<Level>>,
+    /// Blurred alpha mask for the glow (its own blur radius).
+    pub glow: Option<Vec<Level>>,
 }
 
 pub struct Level {
@@ -27,7 +29,8 @@ pub struct Level {
 
 impl Tex {
     pub fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.data.len()).sum::<usize>() + self.shadow.as_ref().map_or(0, |s| s.iter().map(|l| l.data.len()).sum())
+        let masks = |m: &Option<Vec<Level>>| m.as_ref().map_or(0, |s| s.iter().map(|l| l.data.len()).sum::<usize>());
+        self.levels.iter().map(|l| l.data.len()).sum::<usize>() + masks(&self.shadow) + masks(&self.glow)
     }
 }
 
@@ -283,14 +286,19 @@ fn mip_chain(w: u32, h: u32, base: Vec<u8>, ch: usize) -> Vec<Level> {
 /// the layer's own rectangle inside it; `shadow_sigma` (texture px) adds the
 /// shadow mask.
 pub fn make_tex(img: &RgbaImage, origin: [f32; 2], size: [f32; 2], shadow_sigma: Option<f32>) -> Tex {
+    make_tex_glow(img, origin, size, shadow_sigma, None)
+}
+
+/// As make_tex, plus a glow mask blurred by `glow_sigma` texture px.
+pub fn make_tex_glow(img: &RgbaImage, origin: [f32; 2], size: [f32; 2], shadow_sigma: Option<f32>, glow_sigma: Option<f32>) -> Tex {
     let (w, h) = img.dimensions();
-    let shadow = shadow_sigma.map(|sigma| {
+    let mask = |sigma: f32| {
         let mut a: Vec<f32> = img.pixels().map(|p| p[3] as f32).collect();
         blur(&mut a, w as usize, h as usize, sigma);
         let base: Vec<u8> = a.iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect();
         mip_chain(w, h, base, 1)
-    });
-    Tex { w, h, origin, size, levels: mip_chain(w, h, premultiply(img), 4), shadow }
+    };
+    Tex { w, h, origin, size, levels: mip_chain(w, h, premultiply(img), 4), shadow: shadow_sigma.map(mask), glow: glow_sigma.map(mask) }
 }
 
 // ---------------------------------------------------------------------------

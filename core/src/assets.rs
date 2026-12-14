@@ -254,8 +254,16 @@ impl Assets {
 
     fn shadow_sigma(layer: &Layer) -> Option<f32> {
         let sh = layer.shadow.as_ref()?;
-        let max_scale = layer.transform.scale.keys.iter().map(|k| k.v.abs()).fold(0.05f32, f32::max);
+        let mut max_scale = layer.transform.scale.keys.iter().map(|k| k.v.abs()).fold(0.05f32, f32::max);
+        if let Some(xy) = &layer.transform.scale_xy {
+            max_scale *= xy.keys.iter().map(|k| k.v[0].abs().max(k.v[1].abs())).fold(0.05f32, f32::max);
+        }
         Some((sh.blur / max_scale).clamp(0.0, 40.0))
+    }
+
+    /// Glow blur in layer px.
+    fn glow_sigma(layer: &Layer) -> Option<f32> {
+        layer.glow.as_ref().map(|g| g.radius.clamp(0.0, 200.0))
     }
 
     /// Which baked frame shows at time t.
@@ -271,7 +279,10 @@ impl Assets {
 
     /// The texture key a layer shows at time t (cheap; no pixel work).
     pub fn key_for(&self, layer: &Layer, t: f32) -> Result<String> {
-        let style = serde_json::to_string(&(&layer.sticker, Self::shadow_sigma(layer).map(|s| (s * 100.0).round() as i32)))?;
+        let mut style = serde_json::to_string(&(&layer.sticker, Self::shadow_sigma(layer).map(|s| (s * 100.0).round() as i32)))?;
+        if let Some(g) = Self::glow_sigma(layer) {
+            style += &format!("|glow{}", (g * 100.0).round() as i32);
+        }
         Ok(match &layer.kind {
             LayerKind::Image(s) => format!("img|{}|{style}", serde_json::to_string(s)?),
             LayerKind::Solid(s) => format!("solid|{}|{style}", serde_json::to_string(s)?),
@@ -286,6 +297,7 @@ impl Assets {
                 let i = Self::baked_frame(s, layer, t, seq.len());
                 format!("baked|{}|{}|{style}", seq[i].display(), i)
             }
+            LayerKind::Shape(s) => format!("shape|{}|{style}", serde_json::to_string(&s.at(t))?),
         })
     }
 
@@ -385,6 +397,9 @@ impl Assets {
         if let Some(sig) = Self::shadow_sigma(layer) {
             p += (sig * 3.0).ceil() + 1.0;
         }
+        if let Some(sig) = Self::glow_sigma(layer) {
+            p += (sig * 3.0).ceil() + 1.0;
+        }
         p.ceil() as u32
     }
 
@@ -394,7 +409,7 @@ impl Assets {
         if let Some(s) = &layer.sticker {
             raster::sticker(&mut img, s);
         }
-        raster::make_tex(&img, [origin[0] + p as f32, origin[1] + p as f32], size, Self::shadow_sigma(layer))
+        raster::make_tex_glow(&img, [origin[0] + p as f32, origin[1] + p as f32], size, Self::shadow_sigma(layer), Self::glow_sigma(layer))
     }
 
     fn build(&self, layer: &Layer, t: f32) -> Result<Tex> {
@@ -408,6 +423,10 @@ impl Assets {
                 let img = self.source(&seq[i])?;
                 let size = [img.width() as f32, img.height() as f32];
                 Ok(Self::finish(layer, (*img).clone(), [0.0, 0.0], size))
+            }
+            LayerKind::Shape(s) => {
+                let (img, origin) = crate::shape::rasterize(&s.at(t)).ok_or_else(|| anyhow!("shape too large"))?;
+                Ok(Self::finish(layer, img, origin, s.box_size()))
             }
         }
     }
@@ -439,9 +458,14 @@ impl Assets {
         let (w, h) = (s.size[0].max(1.0).ceil() as u32, s.size[1].max(1.0).ceil() as u32);
         let mut pm = tiny_skia::Pixmap::new(w, h).unwrap();
         if let Some(path) = raster::rounded_rect_path(0.0, 0.0, w as f32, h as f32, s.radius) {
-            let mut p = tiny_skia::Paint::default();
-            p.set_color_rgba8(s.color[0], s.color[1], s.color[2], s.color[3]);
-            pm.fill_path(&path, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            match &s.fill {
+                Some(f) => crate::shape::fill_path(&mut pm, &path, f, [0.0, 0.0]),
+                None => {
+                    let mut p = tiny_skia::Paint::default();
+                    p.set_color_rgba8(s.color[0], s.color[1], s.color[2], s.color[3]);
+                    pm.fill_path(&path, &p, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+                }
+            }
         }
         Self::finish(layer, raster::pixmap_to_image(&pm), [0.0, 0.0], s.size)
     }

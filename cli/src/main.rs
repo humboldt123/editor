@@ -233,6 +233,7 @@ fn check(a: &Args) -> Result<()> {
                 warnings.push(format!("{}: key at {t:.2}s is outside 0..{:.2}s", l.id, scene.duration));
             }
         }
+        warnings.extend(cutout_core::shape::check_layer(l));
         if let LayerKind::Text(s) = &l.kind {
             let all = std::iter::once(s.text.as_str()).chain(s.lines.iter().map(|l| l.text.as_str()));
             for txt in all {

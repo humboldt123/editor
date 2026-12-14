@@ -128,6 +128,32 @@ fn grain_at(field: &[f32], gw: usize, gh: usize, px: f32, py: f32, res: f32) -> 
     top + (bot - top) * fy
 }
 
+/// A colored, blurred alpha mask (shadow or glow) under a layer: per pixel
+/// a = min(mask * alpha, 1) * opacity, blended "over". Same as fs_shadow.
+fn draw_mask(buf: &mut [[f32; 4]], w: u32, h: u32, it: &crate::plan::DrawItem, levels: &[Level], sd: &crate::plan::ShadowDraw) {
+    let (tw, th) = (it.tex.w as f32, it.tex.h as f32);
+    let inv = it.inv;
+    let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, sd.offset, w, h) else { return };
+    buf.par_chunks_mut(w as usize).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
+        for x in x0..x1 {
+            let p = inv.apply([x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1]]);
+            let (u, v) = (p[0] / tw, p[1] / th);
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                continue;
+            }
+            let a = (trilinear::<1>(levels, u, v, it.lod)[0] / 255.0 * sd.alpha).min(1.0) * it.opacity;
+            if a <= 0.0 {
+                continue;
+            }
+            let d = &mut row[x];
+            for c in 0..3 {
+                d[c] = sd.color[c] * a + d[c] * (1.0 - a);
+            }
+            d[3] = a + d[3] * (1.0 - a);
+        }
+    });
+}
+
 pub fn render(plan: &FramePlan) -> image::RgbaImage {
     let (w, h) = (plan.width, plan.height);
     let wu = w as usize;
@@ -139,30 +165,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
         let (tw, th) = (tex.w as f32, tex.h as f32);
         let inv = it.inv;
         let op = it.opacity;
-        // shadow first, offset in output space
+        // shadow first, offset in output space, then the glow
         if let (Some(sd), Some(sl)) = (&it.shadow, &tex.shadow) {
-            if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, sd.offset, w, h) {
-                let k = sd.alpha * op;
-                buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
-                    for x in x0..x1 {
-                        let p = inv.apply([x as f32 + 0.5 - sd.offset[0], y as f32 + 0.5 - sd.offset[1]]);
-                        let (u, v) = (p[0] / tw, p[1] / th);
-                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                            continue;
-                        }
-                        let a = trilinear::<1>(sl, u, v, it.lod)[0] / 255.0 * k;
-                        if a <= 0.0 {
-                            continue;
-                        }
-                        let d = &mut row[x];
-                        for c in 0..3 {
-                            d[c] = sd.color[c] * a + d[c] * (1.0 - a);
-                        }
-                        d[3] = a + d[3] * (1.0 - a);
-                    }
-                });
-            }
+            draw_mask(&mut buf, w, h, it, sl, sd);
         }
+        if let (Some(gd), Some(gl)) = (&it.glow, &tex.glow) {
+            draw_mask(&mut buf, w, h, it, gl, gd);
+        }
+        let blend = it.blend;
         if let Some((x0, y0, x1, y1)) = bbox(&it.m, tw, th, [0.0, 0.0], w, h) {
             buf.par_chunks_mut(wu).enumerate().skip(y0).take(y1 - y0).for_each(|(y, row)| {
                 for x in x0..x1 {
@@ -185,10 +195,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                         }
                     }
                     let d = &mut row[x];
-                    for c in 0..3 {
-                        d[c] = s[c] / 255.0 * op + d[c] * (1.0 - a);
+                    if blend.is_normal() {
+                        for c in 0..3 {
+                            d[c] = s[c] / 255.0 * op + d[c] * (1.0 - a);
+                        }
+                        d[3] = a + d[3] * (1.0 - a);
+                    } else {
+                        *d = blend.apply([s[0] / 255.0 * op, s[1] / 255.0 * op, s[2] / 255.0 * op, a], *d);
                     }
-                    d[3] = a + d[3] * (1.0 - a);
                 }
             });
         }

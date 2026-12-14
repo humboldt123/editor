@@ -101,6 +101,7 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Text(_) => Color32::from_rgb(150, 104, 58),
         LayerKind::Solid(_) => Color32::from_rgb(92, 92, 100),
         LayerKind::Baked(_) => Color32::from_rgb(112, 82, 150),
+        LayerKind::Shape(_) => Color32::from_rgb(64, 120, 84),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -109,6 +110,7 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Text(_) => ph::TEXT_T,
         LayerKind::Solid(_) => ph::SQUARE,
         LayerKind::Baked(_) => ph::FILM_STRIP,
+        LayerKind::Shape(_) => ph::BEZIER_CURVE,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
@@ -302,6 +304,14 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     ui.close_menu();
                     crate::panels::add_layer(app, "solid", r#"{"type":"solid","color":[214,52,40,255],"size":[400,400]}"#);
                 }
+                ui.menu_button(format!("{}  Shape", ph::BEZIER_CURVE), |ui| {
+                    for (name, json) in crate::shape_ui::PRESETS {
+                        if ui.button(*name).clicked() {
+                            ui.close_menu();
+                            crate::panels::add_layer(app, "shape", json);
+                        }
+                    }
+                });
             });
             divider(ui);
             let has = app.selected.is_some();
@@ -793,7 +803,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         }
                     }
                     let mut touched: Vec<(usize, PropId)> = sel.iter().map(|k| (k.layer, k.prop)).collect();
-                    touched.sort_by_key(|x| (x.0, x.1 as u8));
+                    touched.sort_by_key(|x| (x.0, x.1));
                     touched.dedup();
                     for (layer, prop) in touched {
                         if let Some(tr) = keys::track_mut(&mut app.scene, layer, prop) {
@@ -1626,6 +1636,7 @@ fn shift_layer(l: &mut Layer, d: f32) {
     for s in &mut l.shake {
         s.t += d;
     }
+    keys::shift_extra(l, d);
 }
 
 fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
@@ -1691,7 +1702,7 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
                 }
             }
         }
-        _ => {}
+        _ => keys::key_extra_here(l, prop, t, eps),
     }
 }
 

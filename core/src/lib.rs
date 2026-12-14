@@ -9,6 +9,7 @@ pub mod gpu;
 pub mod plan;
 pub mod raster;
 pub mod scene;
+pub mod shape;
 pub mod words;
 
 pub use anim::{Ease, Key, Track, Vec2};
