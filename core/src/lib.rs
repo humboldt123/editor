@@ -4,8 +4,10 @@
 pub mod anim;
 pub mod assets;
 pub mod cpu;
+pub mod dsp;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod mix;
 pub mod plan;
 pub mod raster;
 pub mod scene;

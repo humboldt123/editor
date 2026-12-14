@@ -3,6 +3,7 @@
 //!   cutout still  <scene.json> <t> <out.png> [--scale 0.5]
 //!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t] [--no-audio]
 //!   cutout check  <scene.json>
+//!   cutout mix    <scene.json> <out.wav>
 
 use anyhow::{anyhow, bail, Context, Result};
 use cutout_core::{plan, scene, Assets, LayerKind, Scene};
@@ -14,11 +15,14 @@ const USAGE: &str = "usage:
   cutout still  <scene.json> <t> <out.png> [--scale 0.5]
   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t] [--no-audio]
   cutout check  <scene.json>
+  cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
   --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
-              0.6 s fade-out at the end, 0.05 s fade-in when --from > 0)
+              0.6 s fade-out at the end, 0.05 s fade-in when --from > 0). Scenes with
+              sounds/music/vo/master/bed or layer audio get the full mix instead (AAC 256k
+              or master.bitrate, no extra fades)
   CUTOUT_VERBOSE=1 prints the ffmpeg command line.
   REEL_PRESET overrides the x264 preset (default veryfast).";
 
@@ -74,6 +78,7 @@ fn run() -> Result<()> {
         Some("render") if a.pos.len() == 3 => render(&a),
         Some("check") if a.pos.len() == 2 => check(&a),
         Some("bench") if a.pos.len() == 2 => bench(&a),
+        Some("mix") if a.pos.len() == 3 => mix_cmd(&a),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -115,7 +120,17 @@ fn render(a: &Args) -> Result<()> {
     cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }]);
     cmd.args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"]);
     let dur = n as f32 / fps; // exact length of the video we're about to write
-    let audio = if a.has("no-audio") { None } else { audio_input(&scene, &assets, from, dur) };
+    let mixed = !a.has("no-audio") && cutout_core::mix::uses_mix(&scene);
+    let mut _mix_tmp = None;
+    let audio = if a.has("no-audio") {
+        None
+    } else if mixed {
+        let (input, filter, tmp) = mix_input(&scene, &assets, from, dur)?;
+        _mix_tmp = Some(tmp);
+        Some((input, filter))
+    } else {
+        audio_input(&scene, &assets, from, dur)
+    };
     if let Some((input, filter)) = &audio {
         cmd.args(input);
         cmd.args(["-filter_complex", filter, "-map", "0:v", "-map", "[a]"]);
@@ -130,7 +145,8 @@ fn render(a: &Args) -> Result<()> {
         if alpha {
             cmd.args(["-c:a", "pcm_s16le"]);
         } else {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+            let br = if mixed { scene.master.as_ref().map_or("256k".to_string(), |m| m.bitrate.clone()) } else { "192k".into() };
+            cmd.args(["-c:a", "aac", "-b:a", &br]);
         }
         cmd.args(["-t", &format!("{dur:.4}")]);
     }
@@ -216,6 +232,60 @@ fn audio_input(scene: &Scene, assets: &Assets, from: f32, dur: f32) -> Option<(V
     Some((input, format!("[1:a]{}[a]", f.join(","))))
 }
 
+/// Mix the whole soundtrack, printing what the mixer measured.
+fn mix_scene(scene: &Scene, assets: &Assets) -> Result<cutout_core::mix::Mixed> {
+    let t0 = Instant::now();
+    let m = cutout_core::mix::mix(scene, &assets.root, &cutout_core::mix::Cache::new())?;
+    for w in &m.warnings {
+        eprintln!("warning: {w}");
+    }
+    let s = &m.stats;
+    let mut line = format!("mix: {:.2} s", m.samples.len() as f64 / 2.0 / cutout_core::mix::SR as f64);
+    if scene.music.is_some() {
+        line += &format!(
+            " | music {}base {:+.1} dB, speech {:.1} dBFS vs music {:.1} (SNR {:.1} dB), outro {:.1} dBFS (swell +{:.1})",
+            if s.draft { "(draft: no voice yet) " } else { "" },
+            s.base_db,
+            s.vo_active_db,
+            s.speech_music_db,
+            s.snr_db,
+            s.outro_music_db,
+            s.swell_boost_db
+        );
+    }
+    line += &format!(" | peak {:.2} dBFS{} | {:.1} s", s.peak_db, if s.limited { " (limited)" } else { "" }, t0.elapsed().as_secs_f64());
+    eprintln!("{line}");
+    Ok(m)
+}
+
+fn mix_cmd(a: &Args) -> Result<()> {
+    let (scene, assets) = open(&a.pos[1])?;
+    let m = mix_scene(&scene, &assets)?;
+    cutout_core::mix::write_wav(Path::new(&a.pos[2]), &m.samples)?;
+    eprintln!("wrote {}", a.pos[2]);
+    Ok(())
+}
+
+/// Like `audio_input`, for the full mix: a temp WAV (deleted on drop) cut to [from, from + dur].
+fn mix_input(scene: &Scene, assets: &Assets, from: f32, dur: f32) -> Result<(Vec<String>, String, TempFile)> {
+    let m = mix_scene(scene, assets)?;
+    let tmp = TempFile(std::env::temp_dir().join(format!("cutout_mix_{}.wav", std::process::id())));
+    cutout_core::mix::write_wav(&tmp.0, &m.samples)?;
+    let mut f = vec![format!("atrim=start={from:.4}:end={:.4},asetpts=PTS-STARTPTS,apad,atrim=end={dur:.4}", from + dur)];
+    if from > 0.0 {
+        f.push("afade=t=in:d=0.05".into());
+    }
+    let input = vec!["-i".into(), tmp.0.to_string_lossy().into_owned()];
+    Ok((input, format!("[1:a]{}[a]", f.join(",")), tmp))
+}
+
+struct TempFile(PathBuf);
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn check(a: &Args) -> Result<()> {
     let path = Path::new(&a.pos[1]);
     let (scene, mut assets) = open(&a.pos[1])?;
@@ -257,6 +327,9 @@ fn check(a: &Args) -> Result<()> {
     errs.sort();
     errs.dedup();
     problems.extend(errs);
+    let (aerrs, awarns) = cutout_core::mix::check(&scene, &assets.root);
+    problems.extend(aerrs);
+    warnings.extend(awarns);
     println!(
         "{}: v{} {}x{} @ {} fps, {:.2} s, {} layers (root {})",
         path.display(),

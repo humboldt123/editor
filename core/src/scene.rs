@@ -62,6 +62,22 @@ pub struct Scene {
     /// Caption words (takes/<slug>/words.json) shown on the timeline for snapping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<WordsRef>,
+    /// Sound effects at scene times (see `mix`). Any of sounds/music/vo/master/bed
+    /// (or a layer `audio`) switches `cutout render` to the full mix.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sounds: Vec<crate::mix::Sound>,
+    /// Music bed: offset, tape speed, ducking under the voice, swell, fades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<crate::mix::Music>,
+    /// Voice bus processing for `audio` and layer audio: high-pass and level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vo: Option<crate::mix::VoBus>,
+    /// Limiter ceiling and AAC bitrate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<crate::mix::Master>,
+    /// Room tone under everything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bed: Option<crate::mix::Bed>,
     /// Free-form notes: where the scene came from, credits for the post caption.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -179,6 +195,9 @@ pub struct Layer {
     /// Name of the folder this clip's track sits in on the timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Play this video layer's own sound (into the voice bus) from in to out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<crate::mix::LayerAudio>,
 }
 
 impl Layer {

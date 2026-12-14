@@ -1,0 +1,1035 @@
+//! The soundtrack: sound effects, a synced music bed that ducks under the
+//! voice, the voice bus and a master limiter, mixed from the scene's audio
+//! fields into stereo f32 at 48 kHz. A port of the reels repo's
+//! `music_mix.py` and `draft_reel.py mix_vo_sfx`, shared by `cutout render`,
+//! `cutout mix` and the editor's playback.
+//!
+//! Sources are decoded with an ffmpeg subprocess (`-f f32le`) and cached.
+
+use crate::anim::Track;
+use crate::dsp::{self, Sos};
+use crate::scene::{LayerKind, Scene};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const SR: u32 = 48000;
+const SRF: f64 = SR as f64;
+
+fn is_zero(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_true(b: &bool) -> bool {
+    *b
+}
+fn yes() -> bool {
+    true
+}
+fn zero_track() -> Track<f32> {
+    Track::constant(0.0)
+}
+fn is_zero_track(t: &Track<f32>) -> bool {
+    t.keys.len() == 1 && t.keys[0].v == 0.0
+}
+
+// ---------------------------------------------------------------- scene fields
+
+/// A sound effect at scene time `t` (draft_reel.py `put`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Sound {
+    pub path: String,
+    pub t: f32,
+    /// Peak level in dBFS when `norm` is peak (the default), else plain gain.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gain_db: f32,
+    #[serde(default, skip_serializing_if = "Norm::is_peak")]
+    pub norm: Norm,
+    /// Put the sound's loudest sample (not its start) at `t`: hits land on the beat.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub align_peak: bool,
+    /// Cut the sound to this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length: Option<f32>,
+    #[serde(default = "d_sfx_fade", skip_serializing_if = "is_sfx_fade")]
+    pub fade_in: f32,
+    #[serde(default = "d_sfx_fade", skip_serializing_if = "is_sfx_fade")]
+    pub fade_out: f32,
+}
+fn d_sfx_fade() -> f32 {
+    0.02
+}
+fn is_sfx_fade(v: &f32) -> bool {
+    *v == 0.02
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Norm {
+    /// Scale so the loudest sample sits at `gain_db` dBFS.
+    #[default]
+    Peak,
+    /// Use the file's own level, times `gain_db`.
+    None,
+}
+impl Norm {
+    pub fn is_peak(&self) -> bool {
+        *self == Norm::Peak
+    }
+}
+
+/// A music bed (music_mix.py), lined up on the scene and mixed under the voice.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Music {
+    pub path: String,
+    /// Seconds into the file (source time) that play at scene time 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub offset: f32,
+    /// Tape speed: 1.02 plays 2% faster and higher, like a turntable.
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// Level in dB over time, on top of the duck calibration: lifts, dips, mutes.
+    #[serde(default = "zero_track", skip_serializing_if = "is_zero_track")]
+    pub gain_db: Track<f32>,
+    #[serde(default = "d_mfade_in")]
+    pub fade_in: f32,
+    #[serde(default = "d_mfade_out")]
+    pub fade_out: f32,
+    /// Shape of the fade-out.
+    #[serde(default, skip_serializing_if = "FadeCurve::is_cosine")]
+    pub curve: FadeCurve,
+    /// Outro swell: from `t`, over `ramp`, bring the music up to `target_db`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swell: Option<Swell>,
+    /// Duck under the voice (and SFX), with a vocal-pocket EQ while it talks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duck: Option<Duck>,
+    #[serde(default, skip_serializing_if = "Stereo::is_default")]
+    pub stereo: Stereo,
+    /// Start the track over (from `offset`) if it runs out before the scene ends.
+    #[serde(default = "yes", skip_serializing_if = "is_true", rename = "loop")]
+    pub looped: bool,
+}
+fn d_one() -> f32 {
+    1.0
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+fn d_mfade_in() -> f32 {
+    0.06
+}
+fn d_mfade_out() -> f32 {
+    1.65
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FadeCurve {
+    #[default]
+    Cosine,
+    Linear,
+}
+impl FadeCurve {
+    pub fn is_cosine(&self) -> bool {
+        *self == FadeCurve::Cosine
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Swell {
+    pub t: f32,
+    #[serde(default = "d_swell_ramp")]
+    pub ramp: f32,
+    /// Music RMS (dBFS) to reach at the end; the boost stays within 3..11.5 dB.
+    #[serde(default = "d_swell_target")]
+    pub target_db: f32,
+}
+fn d_swell_ramp() -> f32 {
+    0.8
+}
+fn d_swell_target() -> f32 {
+    -15.3
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Duck {
+    /// How far the music dips while the voice is on.
+    #[serde(default = "d_depth")]
+    pub depth_db: f32,
+    #[serde(default = "d_attack")]
+    pub attack: f32,
+    #[serde(default = "d_release")]
+    pub release: f32,
+    /// Set the music's base level so speech sits this many dB over it. None: the file's own level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snr_db: Option<f32>,
+    /// Peaking EQ bands [hz, db, q] carved out of the music under speech (run forward and back, so twice as deep).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pocket: Vec<[f32; 3]>,
+    /// How much of the pocketed music replaces the full one under speech.
+    #[serde(default = "d_pocket_depth")]
+    pub pocket_depth: f32,
+    /// Scene spans [t0, t1] where someone talks. Only these duck (SFX tails don't); empty: everywhere.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<[f32; 2]>,
+    /// With no voice recorded yet (a draft), pretend speech at this dBFS fills the spans.
+    #[serde(default = "d_draft_vo", skip_serializing_if = "is_draft_vo")]
+    pub draft_vo_db: f32,
+}
+fn d_depth() -> f32 {
+    3.4
+}
+fn d_attack() -> f32 {
+    0.03
+}
+fn d_release() -> f32 {
+    0.24
+}
+fn d_pocket_depth() -> f32 {
+    0.85
+}
+fn d_draft_vo() -> f32 {
+    -14.8
+}
+fn is_draft_vo(v: &f32) -> bool {
+    *v == -14.8
+}
+impl Default for Duck {
+    fn default() -> Self {
+        Duck { depth_db: d_depth(), attack: d_attack(), release: d_release(), snr_db: Some(12.4), pocket: vec![[550.0, -2.5, 1.0], [1400.0, -3.5, 0.85]], pocket_depth: d_pocket_depth(), spans: vec![], draft_vo_db: d_draft_vo() }
+    }
+}
+
+/// Mid/side treatment: sub-`highpass` rumble cut from the mid, mono below
+/// `split` Hz, native side above it times `width`, plus a Haas copy of the
+/// mid delayed `haas_ms` (auto: 0.23 for narrow tracks, else 0.0138).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Stereo {
+    #[serde(default = "d_width")]
+    pub width: f32,
+    #[serde(default = "d_haas_ms")]
+    pub haas_ms: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub haas: Option<f32>,
+    #[serde(default = "d_hp45")]
+    pub highpass: f32,
+    #[serde(default = "d_split")]
+    pub split: f32,
+}
+fn d_width() -> f32 {
+    1.08
+}
+fn d_haas_ms() -> f32 {
+    7.5
+}
+fn d_hp45() -> f32 {
+    45.0
+}
+fn d_split() -> f32 {
+    350.0
+}
+impl Default for Stereo {
+    fn default() -> Self {
+        Stereo { width: d_width(), haas_ms: d_haas_ms(), haas: None, highpass: d_hp45(), split: d_split() }
+    }
+}
+impl Stereo {
+    pub fn is_default(&self) -> bool {
+        *self == Stereo::default()
+    }
+}
+
+/// The voice bus: the scene `audio` plus every layer's clip audio.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VoBus {
+    /// High-pass in Hz (0: off).
+    #[serde(default = "d_vo_hp")]
+    pub highpass: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize: Option<VoNorm>,
+}
+fn d_vo_hp() -> f32 {
+    80.0
+}
+impl Default for VoBus {
+    fn default() -> Self {
+        VoBus { highpass: d_vo_hp(), normalize: Some(VoNorm { rms_db: Some(-18.0), lufs: None }) }
+    }
+}
+
+/// One of: RMS of the non-silent samples to `rms_db` dBFS (draft_reel), or
+/// integrated loudness to `lufs` (a static gain, where talking_head used ffmpeg loudnorm).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VoNorm {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rms_db: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lufs: Option<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Master {
+    /// True-peak ceiling of the limiter, dBFS.
+    #[serde(default = "d_limiter")]
+    pub limiter_db: f32,
+    /// AAC bitrate for `cutout render`.
+    #[serde(default = "d_bitrate")]
+    pub bitrate: String,
+}
+fn d_limiter() -> f32 {
+    -2.1
+}
+fn d_bitrate() -> String {
+    "256k".into()
+}
+impl Default for Master {
+    fn default() -> Self {
+        Master { limiter_db: d_limiter(), bitrate: d_bitrate() }
+    }
+}
+
+/// Room tone looped under everything at a fixed RMS (when there's no music).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Bed {
+    pub path: String,
+    #[serde(default = "d_bed_db")]
+    pub rms_db: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_in: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_out: f32,
+}
+fn d_bed_db() -> f32 {
+    -38.0
+}
+
+/// A layer's own sound (a video clip's audio), into the voice bus.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LayerAudio {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gain_db: f32,
+    /// Linear fade at both cut edges, seconds.
+    #[serde(default = "d_clip_fade")]
+    pub fade: f32,
+}
+fn d_clip_fade() -> f32 {
+    0.012
+}
+impl Default for LayerAudio {
+    fn default() -> Self {
+        LayerAudio { gain_db: 0.0, fade: d_clip_fade() }
+    }
+}
+
+/// Does the scene use the mixer? If not, `cutout render` muxes `audio` the old way.
+pub fn uses_mix(s: &Scene) -> bool {
+    !s.sounds.is_empty() || s.music.is_some() || s.vo.is_some() || s.master.is_some() || s.bed.is_some() || s.layers.iter().any(|l| l.audio.is_some())
+}
+
+// ---------------------------------------------------------------- decoding
+
+/// Decoded sources, kept between mixes (the editor remixes on every change).
+#[derive(Default)]
+pub struct Cache {
+    map: Mutex<HashMap<String, Arc<Vec<f32>>>>,
+}
+impl Cache {
+    pub fn new() -> Cache {
+        Cache::default()
+    }
+    fn get(&self, key: String, f: impl FnOnce() -> Result<Vec<f32>>) -> Result<Arc<Vec<f32>>> {
+        if let Some(v) = self.map.lock().unwrap().get(&key) {
+            return Ok(v.clone());
+        }
+        let v = Arc::new(f()?);
+        self.map.lock().unwrap().insert(key, v.clone());
+        Ok(v)
+    }
+}
+
+/// Run ffmpeg and read interleaved stereo f32 at SR from its stdout.
+fn ffmpeg_stereo(pre: &[String], path: &Path, post: &[String]) -> Result<Vec<f32>> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(pre)
+        .arg("-i")
+        .arg(path)
+        .args(post)
+        .args(["-vn", "-f", "f32le", "-ac", "2", "-ar", &SR.to_string(), "-"])
+        .output()
+        .context("running ffmpeg (is it installed?)")?;
+    if !out.status.success() {
+        bail!("ffmpeg could not decode {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+fn sample_rate(path: &Path) -> Result<f64> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .context("running ffprobe")?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.trim().parse::<f64>().map_err(|_| anyhow!("{} has no audio stream", path.display()))
+}
+
+/// The whole file, stereo at SR.
+fn decode_file(cache: &Cache, path: &Path) -> Result<Arc<Vec<f32>>> {
+    cache.get(format!("file:{}", path.display()), || {
+        if !path.is_file() {
+            bail!("{} not found", path.display());
+        }
+        ffmpeg_stereo(&[], path, &[])
+    })
+}
+
+// ---------------------------------------------------------------- the mix
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub voice: bool,
+    pub draft: bool,
+    pub vo_active_db: f64,
+    pub base_db: f64,
+    pub speech_music_db: f64,
+    pub snr_db: f64,
+    pub outro_music_db: f64,
+    pub swell_boost_db: f64,
+    pub peak_db: f64,
+    pub limited: bool,
+}
+
+pub struct Mixed {
+    /// Interleaved stereo at SR, exactly the scene's duration.
+    pub samples: Vec<f32>,
+    pub stats: Stats,
+    pub warnings: Vec<String>,
+}
+
+fn db(x: f64) -> f64 {
+    20.0 * x.max(1e-12).log10()
+}
+fn undb(d: f64) -> f64 {
+    10f64.powf(d / 20.0)
+}
+/// numpy linspace(a, b, n)[i]
+fn lin(a: f64, b: f64, n: usize, i: usize) -> f64 {
+    if n <= 1 {
+        a
+    } else {
+        a + (b - a) * i as f64 / (n - 1) as f64
+    }
+}
+
+/// Add stereo `src` (interleaved) into l/r starting at output sample `at`
+/// (negative: skip the head), `len` frames, with linear edge fades and gain.
+fn place(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: i64, at: i64, len: usize, fade: usize, gain: f64) {
+    let frames = src.len() as i64 / 2;
+    let n = l.len() as i64;
+    let k = fade.min(len / 2);
+    for j in 0..len {
+        let (o, s) = (at + j as i64, src_from + j as i64);
+        if o < 0 || o >= n || s < 0 || s >= frames {
+            continue;
+        }
+        let mut g = gain;
+        if k > 0 && j < k {
+            g *= lin(0.0, 1.0, k, j);
+        }
+        if k > 0 && j >= len - k {
+            g *= lin(1.0, 0.0, k, j - (len - k));
+        }
+        l[o as usize] += src[s as usize * 2] as f64 * g;
+        r[o as usize] += src[s as usize * 2 + 1] as f64 * g;
+    }
+}
+
+/// Mix the scene's soundtrack. `root` resolves relative paths.
+pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
+    let resolve = |p: &str| -> PathBuf {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            pb
+        } else {
+            root.join(pb)
+        }
+    };
+    let n = (scene.duration as f64 * SRF).round().max(1.0) as usize;
+    let mut warnings = vec![];
+    let mut stats = Stats::default();
+
+    // ---- voice bus: the scene audio and clip audio
+    let (mut vl, mut vr) = (vec![0.0f64; n], vec![0.0f64; n]);
+    if let Some(a) = &scene.audio {
+        match decode_file(cache, &resolve(&a.path)) {
+            Ok(src) => {
+                let off = (a.offset as f64 * SRF).round() as i64;
+                place(&mut vl, &mut vr, &src, off.max(0), (-off).max(0), n, 0, 1.0);
+                stats.voice = true;
+            }
+            Err(e) => warnings.push(format!("audio: {e:#}")),
+        }
+    }
+    for layer in &scene.layers {
+        let Some(la) = &layer.audio else { continue };
+        if layer.hidden {
+            continue;
+        }
+        let LayerKind::Baked(b) = &layer.kind else {
+            warnings.push(format!("{}: only video (baked) layers have audio", layer.id));
+            continue;
+        };
+        let p = resolve(&b.path);
+        if p.is_dir() {
+            warnings.push(format!("{}: {} is a frame folder, it has no audio", layer.id, b.path));
+            continue;
+        }
+        // TODO(speed): when video layers get a playback `speed`, scale the source span (and resample) here
+        match decode_file(cache, &p) {
+            Ok(src) => {
+                let t_out = layer.end(scene.duration);
+                let len = ((t_out - layer.t_in).max(0.0) as f64 * SRF).round() as usize;
+                let from = (b.start as f64 * SRF).round() as i64;
+                let at = (layer.t_in as f64 * SRF).round() as i64;
+                place(&mut vl, &mut vr, &src, from, at, len, (la.fade as f64 * SRF) as usize, undb(la.gain_db as f64));
+                stats.voice = true;
+            }
+            Err(e) => warnings.push(format!("{}: {e:#}", layer.id)),
+        }
+    }
+    if let (Some(vo), true) = (&scene.vo, stats.voice) {
+        if vo.highpass > 0.0 {
+            let hp = [dsp::butter_hp(vo.highpass as f64, SRF)];
+            dsp::filter(&hp, &mut vl);
+            dsp::filter(&hp, &mut vr);
+        }
+        if let Some(nm) = &vo.normalize {
+            let g = if let Some(target) = nm.lufs {
+                let l = dsp::integrated_lufs(&[&vl, &vr], SRF);
+                (l > -69.0).then(|| undb(target as f64 - l))
+            } else if let Some(target) = nm.rms_db {
+                let (mut s, mut c) = (0.0, 0usize);
+                for i in 0..n {
+                    let m = 0.5 * (vl[i] + vr[i]);
+                    if m.abs() > 1e-4 {
+                        s += m * m;
+                        c += 1;
+                    }
+                }
+                (c > 0).then(|| undb(target as f64) / ((s / c as f64).sqrt() + 1e-9))
+            } else {
+                None
+            };
+            if let Some(g) = g {
+                vl.iter_mut().chain(vr.iter_mut()).for_each(|v| *v *= g);
+            }
+        }
+    }
+
+    // ---- sound effects (mono, centered)
+    let mut sfx = vec![0.0f64; n];
+    for s in &scene.sounds {
+        let src = match decode_file(cache, &resolve(&s.path)) {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("sound at {:.2}s: {e:#}", s.t));
+                continue;
+            }
+        };
+        let mut a: Vec<f64> = src.chunks_exact(2).map(|c| 0.5 * (c[0] as f64 + c[1] as f64)).collect();
+        if let Some(len) = s.length {
+            a.truncate((len as f64 * SRF) as usize);
+        }
+        let g = match s.norm {
+            Norm::Peak => undb(s.gain_db as f64) / (a.iter().fold(0.0f64, |m, v| m.max(v.abs())) + 1e-9),
+            Norm::None => undb(s.gain_db as f64),
+        };
+        a.iter_mut().for_each(|v| *v *= g);
+        let len = a.len();
+        for (fade, head) in [(s.fade_in, true), (s.fade_out, false)] {
+            let k = ((fade as f64 * SRF) as usize).min(len / 2);
+            for j in 0..k {
+                if head {
+                    a[j] *= lin(0.0, 1.0, k, j);
+                } else {
+                    a[len - k + j] *= lin(1.0, 0.0, k, j);
+                }
+            }
+        }
+        let pk = if s.align_peak { a.iter().enumerate().fold((0, 0.0f64), |b, (i, v)| if v.abs() > b.1 { (i, v.abs()) } else { b }).0 as f64 / SRF } else { 0.0 };
+        let st = ((s.t as f64 - pk) * SRF) as i64;
+        for (j, v) in a.iter().enumerate() {
+            let o = st + j as i64;
+            if o >= 0 && (o as usize) < n {
+                sfx[o as usize] += v;
+            }
+        }
+    }
+
+    // centered voice + SFX
+    let (mut l, mut r): (Vec<f64>, Vec<f64>) = ((0..n).map(|i| vl[i] + sfx[i]).collect(), (0..n).map(|i| vr[i] + sfx[i]).collect());
+    let center_mono: Vec<f64> = (0..n).map(|i| 0.5 * (vl[i] + vr[i]) + sfx[i]).collect();
+    drop((vl, vr, sfx));
+
+    // ---- music
+    if let Some(m) = &scene.music {
+        match music_bus(m, &resolve(&m.path), &center_mono, stats.voice, n, cache, &mut stats) {
+            Ok((ml, mr)) => {
+                for i in 0..n {
+                    l[i] += ml[i];
+                    r[i] += mr[i];
+                }
+            }
+            Err(e) => warnings.push(format!("music: {e:#}")),
+        }
+    }
+
+    // ---- room tone
+    if let Some(b) = &scene.bed {
+        match decode_file(cache, &resolve(&b.path)) {
+            Ok(src) => {
+                let mono: Vec<f64> = src.chunks_exact(2).map(|c| 0.5 * (c[0] as f64 + c[1] as f64)).collect();
+                if !mono.is_empty() {
+                    let rms = (mono.iter().map(|v| v * v).sum::<f64>() / mono.len() as f64).sqrt();
+                    let g = undb(b.rms_db as f64) / (rms + 1e-9);
+                    let (fi, fo) = (((b.fade_in as f64 * SRF) as usize).min(n / 4), ((b.fade_out as f64 * SRF) as usize).min(n / 2));
+                    for i in 0..n {
+                        let mut v = mono[i % mono.len()] * g;
+                        if i < fi {
+                            v *= lin(0.0, 1.0, fi, i);
+                        }
+                        if i + fo >= n && fo > 0 {
+                            v *= lin(1.0, 0.0, fo, i + fo - n);
+                        }
+                        l[i] += v;
+                        r[i] += v;
+                    }
+                }
+            }
+            Err(e) => warnings.push(format!("bed: {e:#}")),
+        }
+    }
+
+    // ---- master: true-peak limiter (music_mix.py), 2 ms lookahead, 80 ms release
+    let master = scene.master.clone().unwrap_or_default();
+    stats.limited = limit(&mut l, &mut r, undb(master.limiter_db as f64));
+    let peak = l.iter().chain(r.iter()).fold(0.0f64, |a, v| a.max(v.abs()));
+    stats.peak_db = db(peak);
+
+    let mut samples = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        samples.push(l[i].clamp(-1.0, 1.0) as f32);
+        samples.push(r[i].clamp(-1.0, 1.0) as f32);
+    }
+    Ok(Mixed { samples, stats, warnings })
+}
+
+/// The music bus, stereo, already ducked, levelled and faded.
+fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, cache: &Cache, stats: &mut Stats) -> Result<(Vec<f64>, Vec<f64>)> {
+    if !path.is_file() {
+        bail!("{} not found", path.display());
+    }
+    let speed = (m.speed as f64).clamp(0.25, 4.0);
+    let dur = n as f64 / SRF;
+    let need = dur + 2.5;
+    // tape speed: claim the samples run at rate*speed, then resample (asetrate + aresample)
+    let rate = sample_rate(path)?;
+    let key = format!("music:{}:{}:{}:{}", path.display(), m.offset, speed, need);
+    let src = cache.get(key, || {
+        ffmpeg_stereo(
+            &["-ss".into(), format!("{:.4}", m.offset.max(0.0))],
+            path,
+            &["-t".into(), format!("{:.3}", need / speed.min(1.0)), "-af".into(), format!("asetrate={:.3},aresample={SR}", rate * speed)],
+        )
+    })?;
+    let frames = src.len() / 2;
+    if frames == 0 {
+        bail!("{} decoded to nothing (offset past the end?)", path.display());
+    }
+    let get = |i: usize, c: usize| -> f64 {
+        if i < frames {
+            src[i * 2 + c] as f64
+        } else if m.looped {
+            src[(i % frames) * 2 + c] as f64
+        } else {
+            0.0
+        }
+    };
+
+    // ---- mid/side stage
+    let st = &m.stereo;
+    let mid_raw: Vec<f64> = (0..n).map(|i| 0.5 * (get(i, 0) + get(i, 1))).collect();
+    let side_raw: Vec<f64> = (0..n).map(|i| 0.5 * (get(i, 0) - get(i, 1))).collect();
+    let mid = if st.highpass > 0.0 { dsp::filtfilt(&[dsp::butter_hp(st.highpass as f64, SRF)], &mid_raw) } else { mid_raw };
+    let split = (st.split as f64).max(20.0);
+    let mid_low = dsp::filtfilt(&[dsp::butter_lp(split, SRF)], &mid);
+    let mid_hi: Vec<f64> = mid.iter().zip(&mid_low).map(|(a, b)| a - b).collect();
+    let side_hi = dsp::filtfilt(&[dsp::butter_hp(split, SRF)], &side_raw);
+    drop(side_raw);
+    let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len().max(1) as f64 + 1e-12).sqrt();
+    let narrow = rms(&side_hi) < 0.18 * rms(&mid_hi);
+    let (w, hz) = match st.haas {
+        Some(h) => (st.width as f64, h as f64),
+        None if narrow => (1.0, 0.23),
+        None => (st.width as f64, 0.06 * 0.23),
+    };
+    let d = (st.haas_ms as f64 / 1000.0 * SRF) as usize;
+    let side: Vec<f64> = (0..n).map(|i| w * side_hi[i] + if i >= d && d > 0 { hz * mid_hi[i - d] } else { 0.0 }).collect();
+    let full_l: Vec<f64> = (0..n).map(|i| mid[i] + side[i]).collect();
+    let full_r: Vec<f64> = (0..n).map(|i| mid[i] - side[i]).collect();
+    drop((mid, mid_low, mid_hi, side_hi, side));
+    let pow_half = |l: &[f64], r: &[f64], mask: Option<&[bool]>| -> f64 {
+        // music_mix.py measures sqrt(0.5 * mean(x**2)) over both channels
+        let (mut s, mut c) = (0.0, 0usize);
+        for i in 0..l.len() {
+            if mask.map_or(true, |mk| mk[i]) {
+                s += l[i] * l[i] + r[i] * r[i];
+                c += 2;
+            }
+        }
+        db((0.5 * s / c.max(1) as f64 + 1e-12).sqrt())
+    };
+
+    // ---- ducking: speech-band envelope of the center, gated to the spoken spans
+    let mut gain_db = vec![0.0f64; n];
+    let (mut ml, mut mr);
+    let mut speech_mask: Option<Vec<bool>> = None;
+    if let Some(dk) = &m.duck {
+        let gate = speech_gate(&dk.spans, n);
+        let bp: [Sos; 2] = [dsp::butter_hp(130.0, SRF), dsp::butter_lp(4200.0, SRF)];
+        let speech: Vec<f64> = dsp::filtfilt(&bp, center).iter().zip(&gate).map(|(a, g)| a * g).collect();
+        let hop = 240;
+        let n_env = n.div_ceil(hop);
+        let (att, rel) = ((-(hop as f64) / (dk.attack.max(1e-4) as f64 * SRF)).exp(), (-(hop as f64) / (dk.release.max(1e-4) as f64 * SRF)).exp());
+        let mut env = vec![0.0f64; n_env];
+        let mut prev = 0.0;
+        for (k, e) in env.iter_mut().enumerate() {
+            let blk = &speech[k * hop..((k + 1) * hop).min(n)];
+            let r = (blk.iter().map(|v| v * v).sum::<f64>() / hop as f64).sqrt();
+            let x = ((db(r + 1e-9) + 40.0) / 18.0).clamp(0.0, 1.0);
+            let c = if x > prev { att } else { rel };
+            prev = c * prev + (1.0 - c) * x;
+            *e = prev;
+        }
+        let mut vo_env: Vec<f64> = (0..n)
+            .map(|i| {
+                let k = i / hop;
+                if k + 1 >= n_env {
+                    env[n_env - 1]
+                } else {
+                    let f = (i % hop) as f64 / hop as f64;
+                    env[k] * (1.0 - f) + env[k + 1] * f
+                }
+            })
+            .collect();
+        let mut mask: Vec<bool> = vo_env.iter().map(|&e| e > 0.45).collect();
+        let any = |m: &[bool]| m.iter().any(|&b| b);
+        let rms_where = |x: &[f64], mk: Option<&[bool]>| {
+            let (mut s, mut c) = (0.0, 0usize);
+            for i in 0..x.len() {
+                if mk.map_or(true, |m| m[i]) {
+                    s += x[i] * x[i];
+                    c += 1;
+                }
+            }
+            (s / c.max(1) as f64 + 1e-12).sqrt()
+        };
+        let mut vo_db = db(if any(&mask) { rms_where(center, Some(&mask)) } else { rms_where(center, None) });
+        if !has_voice && vo_db < -26.0 && gate.iter().any(|&g| g > 0.5) {
+            // draft: no voice yet, so duck as if nominal speech filled the spans
+            vo_env = gate.iter().map(|g| 0.78 * g).collect();
+            mask = gate.iter().map(|&g| g > 0.5).collect();
+            vo_db = dk.draft_vo_db as f64;
+            stats.draft = true;
+        }
+        stats.vo_active_db = vo_db;
+        let pocket: Vec<Sos> = dk.pocket.iter().map(|b| dsp::peaking(b[0] as f64, b[1] as f64, b[2] as f64, SRF)).collect();
+        let (pl, pr) = if pocket.is_empty() { (full_l.clone(), full_r.clone()) } else { (dsp::filtfilt(&pocket, &full_l), dsp::filtfilt(&pocket, &full_r)) };
+        let depth = dk.pocket_depth as f64;
+        ml = (0..n).map(|i| full_l[i] * (1.0 - depth * vo_env[i]) + pl[i] * depth * vo_env[i]).collect::<Vec<_>>();
+        mr = (0..n).map(|i| full_r[i] * (1.0 - depth * vo_env[i]) + pr[i] * depth * vo_env[i]).collect::<Vec<_>>();
+        let has_mask = any(&mask);
+        let pock_db = pow_half(&pl, &pr, has_mask.then_some(&mask[..]));
+        let mean_env = if has_mask { mask.iter().zip(&vo_env).filter(|(m, _)| **m).map(|(_, e)| e).sum::<f64>() / mask.iter().filter(|m| **m).count() as f64 } else { 0.8 };
+        let base = match dk.snr_db {
+            Some(snr) => (vo_db - snr as f64) - pock_db + dk.depth_db as f64 * mean_env,
+            None => 0.0,
+        };
+        stats.base_db = base;
+        for i in 0..n {
+            gain_db[i] = base - dk.depth_db as f64 * vo_env[i];
+        }
+        speech_mask = has_mask.then_some(mask);
+    } else {
+        ml = full_l.clone();
+        mr = full_r.clone();
+    }
+
+    // ---- level over time (keyframes), swell, fades
+    if m.gain_db.is_animated() {
+        for (i, g) in gain_db.iter_mut().enumerate() {
+            *g += m.gain_db.eval(i as f32 / SR as f32) as f64;
+        }
+    } else {
+        let c = m.gain_db.keys[0].v as f64;
+        gain_db.iter_mut().for_each(|g| *g += c);
+    }
+    let nf_in = ((m.fade_in as f64 * SRF) as usize).min(n / 4);
+    let nf_out = ((m.fade_out as f64 * SRF) as usize).min(n / 3);
+    let mut tail = None;
+    if let Some(sw) = &m.swell {
+        let ramp = (sw.ramp as f64).max(0.05);
+        let pre_fade = ((0.5 * SRF) as i64).max(n as i64 - ((nf_out / 2) as i64).max((0.35 * SRF) as i64));
+        let i0 = (pre_fade - (0.15 * SRF) as i64).min((((sw.t as f64 + 0.65 * ramp) * SRF) as i64).max(0)).clamp(0, n as i64 - 1) as usize;
+        let i1 = ((i0 as i64 + (0.10 * SRF) as i64).max(pre_fade) as usize).clamp(i0 + 1, n);
+        let tail_db = pow_half(&full_l[i0..i1], &full_r[i0..i1], None);
+        let mut g: Vec<f64> = gain_db[i0..i1].to_vec();
+        g.sort_by(f64::total_cmp);
+        let med = if g.len() % 2 == 1 { g[g.len() / 2] } else { 0.5 * (g[g.len() / 2 - 1] + g[g.len() / 2]) };
+        let boost = (sw.target_db as f64 - (med + tail_db)).clamp(3.0, 11.5);
+        stats.swell_boost_db = boost;
+        for (i, gd) in gain_db.iter_mut().enumerate() {
+            let x = ((i as f64 / SRF - sw.t as f64) / ramp).clamp(0.0, 1.0);
+            *gd += boost * x * x * (3.0 - 2.0 * x);
+        }
+        tail = Some((i0, i1));
+    }
+    for i in 0..n {
+        let mut g = undb(gain_db[i]);
+        if i < nf_in {
+            g *= lin(0.0, 1.0, nf_in, i);
+        }
+        if nf_out > 0 && i + nf_out >= n {
+            let x = lin(0.0, 1.0, nf_out, i + nf_out - n);
+            g *= match m.curve {
+                FadeCurve::Cosine => 0.5 * (1.0 + (std::f64::consts::PI * x).cos()),
+                FadeCurve::Linear => 1.0 - x,
+            };
+        }
+        ml[i] *= g;
+        mr[i] *= g;
+    }
+    stats.speech_music_db = match &speech_mask {
+        Some(mk) => pow_half(&ml, &mr, Some(mk)),
+        None => -99.0,
+    };
+    stats.snr_db = stats.vo_active_db - stats.speech_music_db;
+    stats.outro_music_db = match tail {
+        Some((a, b)) => pow_half(&ml[a..b], &mr[a..b], None),
+        None => stats.speech_music_db,
+    };
+    Ok((ml, mr))
+}
+
+/// 0..1 gate over the spoken spans with 40 ms Hann-smoothed edges (music_mix.py `build_speech_gate`).
+fn speech_gate(spans: &[[f32; 2]], n: usize) -> Vec<f64> {
+    if spans.is_empty() {
+        return vec![1.0; n];
+    }
+    let mut ivs: Vec<(usize, usize)> = spans.iter().map(|s| (((s[0].max(0.0) as f64) * SRF) as usize, (((s[1] as f64) * SRF) as usize).min(n))).filter(|(a, b)| b > a).collect();
+    ivs.sort();
+    let mut merged: Vec<(usize, usize)> = vec![];
+    for (a, b) in ivs {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    // convolving a 0/1 signal with a kernel: sum of the kernel over each interval's reach
+    let win = (0.04 * SRF) as usize;
+    let k = dsp::hann_kernel(2 * win + 1);
+    let mut cum = vec![0.0; k.len() + 1];
+    for (i, v) in k.iter().enumerate() {
+        cum[i + 1] = cum[i] + v;
+    }
+    let mut gate = vec![0.0; n];
+    for &(a, b) in &merged {
+        let lo = a.saturating_sub(win);
+        let hi = (b + win).min(n);
+        for (i, g) in gate.iter_mut().enumerate().take(hi).skip(lo) {
+            // out[i] = sum over m in [a, b) of k[i - m + win]; j = i - m + win in (i - b + win, i - a + win]
+            let jlo = (i as i64 - b as i64 + win as i64 + 1).clamp(0, k.len() as i64) as usize;
+            let jhi = (i as i64 - a as i64 + win as i64 + 1).clamp(0, k.len() as i64) as usize;
+            *g += cum[jhi] - cum[jlo];
+        }
+    }
+    gate.iter_mut().for_each(|g| *g = g.clamp(0.0, 1.0));
+    gate
+}
+
+/// music_mix.py's master limiter. True when it had to act.
+fn limit(l: &mut [f64], r: &mut [f64], ceiling: f64) -> bool {
+    let n = l.len();
+    let peak = dsp::true_peak(l, r);
+    if peak.iter().fold(0.0f64, |a, &b| a.max(b)) <= ceiling {
+        return false;
+    }
+    let look = (0.002 * SRF) as usize;
+    let size = 2 * look + 1;
+    let req: Vec<f64> = dsp::running_max(&peak, size).iter().map(|&p| (ceiling / p.max(1e-12)).min(1.0)).collect();
+    // Hann-smoothed attack across the lookahead (only where some gain reduction is near)
+    let kern = dsp::hann_kernel(size);
+    let near = dsp::running_max(&req.iter().map(|v| 1.0 - v).collect::<Vec<_>>(), size);
+    let mut smooth = vec![0.0; n];
+    for i in 0..n {
+        let (lo, hi) = (i.saturating_sub(look), (i + look).min(n - 1));
+        let mut acc = 0.0;
+        if near[i] > 0.0 {
+            for (j, v) in req[lo..=hi].iter().enumerate() {
+                acc += v * kern[lo + j + look - i];
+            }
+        } else {
+            // all ones in reach: the kernel's sum over the in-range part (zero padding at the ends)
+            for j in lo..=hi {
+                acc += kern[j + look - i];
+            }
+        }
+        smooth[i] = acc.min(ceiling / peak[i].max(1e-12));
+    }
+    let hop = 24;
+    let n_l = n.div_ceil(hop);
+    let rel = (-(hop as f64) / (0.080 * SRF)).exp();
+    let mut env = vec![1.0; n_l];
+    let mut cur = 1.0f64;
+    for (k, e) in env.iter_mut().enumerate() {
+        let r_ = smooth[k * hop..((k + 1) * hop).min(n)].iter().fold(1.0f64, |a, &b| a.min(b));
+        cur = if r_ < cur { r_ } else { rel * cur + (1.0 - rel) * r_ };
+        *e = cur;
+    }
+    for i in 0..n {
+        let k = i / hop;
+        let g = if k + 1 >= n_l {
+            env[n_l - 1]
+        } else {
+            let f = (i % hop) as f64 / hop as f64;
+            env[k] * (1.0 - f) + env[k + 1] * f
+        };
+        let g = g.min(smooth[i]);
+        l[i] *= g;
+        r[i] *= g;
+    }
+    true
+}
+
+/// Write interleaved stereo f32 as a 32-bit float WAV.
+pub fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
+    use std::io::Write;
+    let mut f = std::io::BufWriter::new(std::fs::File::create(path).with_context(|| format!("writing {}", path.display()))?);
+    let data = (samples.len() * 4) as u32;
+    f.write_all(b"RIFF")?;
+    f.write_all(&(36 + data).to_le_bytes())?;
+    f.write_all(b"WAVEfmt ")?;
+    f.write_all(&16u32.to_le_bytes())?;
+    f.write_all(&3u16.to_le_bytes())?; // IEEE float
+    f.write_all(&2u16.to_le_bytes())?;
+    f.write_all(&SR.to_le_bytes())?;
+    f.write_all(&(SR * 8).to_le_bytes())?;
+    f.write_all(&8u16.to_le_bytes())?;
+    f.write_all(&32u16.to_le_bytes())?;
+    f.write_all(b"data")?;
+    f.write_all(&data.to_le_bytes())?;
+    for s in samples {
+        f.write_all(&s.to_le_bytes())?;
+    }
+    f.flush()?;
+    Ok(())
+}
+
+/// Problems with the scene's audio fields, for `cutout check`.
+pub fn check(scene: &Scene, root: &Path) -> (Vec<String>, Vec<String>) {
+    let (mut errs, mut warns) = (vec![], vec![]);
+    let exists = |p: &str| {
+        let pb = PathBuf::from(p);
+        if pb.is_absolute() {
+            pb.is_file()
+        } else {
+            root.join(pb).is_file()
+        }
+    };
+    for s in &scene.sounds {
+        if !exists(&s.path) {
+            errs.push(format!("sound at {:.2}s: missing {}", s.t, s.path));
+        }
+        if s.t < 0.0 || s.t > scene.duration {
+            warns.push(format!("sound {} at {:.2}s is outside 0..{:.2}s", s.path, s.t, scene.duration));
+        }
+        if s.length.is_some_and(|l| l <= 0.0) || s.fade_in < 0.0 || s.fade_out < 0.0 {
+            errs.push(format!("sound {} at {:.2}s: length and fades must be positive", s.path, s.t));
+        }
+    }
+    if let Some(m) = &scene.music {
+        if !exists(&m.path) {
+            errs.push(format!("music: missing {}", m.path));
+        }
+        if !(0.25..=4.0).contains(&m.speed) {
+            errs.push(format!("music: speed {} is outside 0.25..4", m.speed));
+        }
+        if let Some(d) = &m.duck {
+            for sp in &d.spans {
+                if sp[1] <= sp[0] {
+                    warns.push(format!("music duck span [{:.2}, {:.2}] is empty", sp[0], sp[1]));
+                }
+            }
+            for b in &d.pocket {
+                if b[0] <= 0.0 || b[0] >= SR as f32 / 2.0 || b[2] <= 0.0 {
+                    errs.push(format!("music pocket band {b:?}: need 0 < hz < 24000 and q > 0"));
+                }
+            }
+        }
+    }
+    if let Some(v) = &scene.vo {
+        if v.normalize.as_ref().is_some_and(|n| n.rms_db.is_some() && n.lufs.is_some()) {
+            warns.push("vo.normalize has both rms_db and lufs; lufs wins".into());
+        }
+        if scene.audio.is_none() && !scene.layers.iter().any(|l| l.audio.is_some()) {
+            warns.push("vo is set but there's no voice: no scene audio and no layer audio".into());
+        }
+    }
+    if let Some(b) = &scene.bed {
+        if !exists(&b.path) {
+            errs.push(format!("bed: missing {}", b.path));
+        }
+    }
+    for l in &scene.layers {
+        if l.audio.is_some() && !matches!(&l.kind, LayerKind::Baked(b) if !root.join(&b.path).is_dir() && !Path::new(&b.path).is_dir()) {
+            warns.push(format!("{}: audio only plays from video-file layers", l.id));
+        }
+    }
+    (errs, warns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gate_is_smooth_and_full_inside() {
+        let g = speech_gate(&[[1.0, 2.0]], 3 * SR as usize);
+        assert!(g[(1.5 * SRF) as usize] > 0.999);
+        assert!(g[(0.5 * SRF) as usize] < 1e-9);
+        let e = (1.0 * SRF) as usize;
+        assert!((g[e] - 0.5).abs() < 0.01, "{}", g[e]);
+    }
+    #[test]
+    fn scene_fields_round_trip() {
+        let s: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [],
+            "sounds": [{"path": "a.wav", "t": 0.5, "gain_db": -20, "align_peak": true}],
+            "music": {"path": "m.mp3", "offset": 1.25, "gain_db": [{"t": 0, "v": 0}, {"t": 1, "v": 2}], "duck": {"snr_db": 12.4}},
+            "master": {}}"#)
+        .unwrap();
+        assert!(uses_mix(&s));
+        assert_eq!(s.sounds[0].fade_in, 0.02);
+        assert_eq!(s.music.as_ref().unwrap().fade_out, 1.65);
+        let back: Scene = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.sounds, s.sounds);
+        assert_eq!(back.music, s.music);
+        let plain: Scene = serde_json::from_str(r#"{"duration": 2, "layers": [], "audio": {"path": "a.mp3"}}"#).unwrap();
+        assert!(!uses_mix(&plain));
+        assert!(!serde_json::to_string(&plain).unwrap().contains("sounds"));
+    }
+}
