@@ -661,6 +661,7 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
             }
         }
     });
+    ch |= mix_sections(ui, s, &root, t, eps, &mut app.tl.sound);
     section(ui, ph::NOTE_PENCIL, "Notes", |ui| {
         ch |= ui.add(egui::TextEdit::multiline(&mut s.notes).desired_rows(4).desired_width(f32::INFINITY)).changed();
     });
@@ -801,6 +802,20 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         ui.add_space(4.0);
         ch |= crate::shape_ui::blend_glow_ui(ui, l, t, eps);
     });
+    if let LayerKind::Baked(_) = &l.kind {
+        section(ui, ph::SPEAKER_HIGH, "Sound", |ui| {
+            let mut on = l.audio.is_some();
+            if switch(ui, &mut on, "Play the clip's audio") {
+                l.audio = on.then(cutout_core::mix::LayerAudio::default);
+                ch = true;
+            }
+            if let Some(a) = &mut l.audio {
+                ch |= num(ui, "Gain (dB)", &mut a.gain_db, 0.1);
+                ch |= num(ui, "Edge fade (s)", &mut a.fade, 0.001);
+                a.fade = a.fade.clamp(0.0, 1.0);
+            }
+        });
+    }
     section(ui, ph::WAVE_SINE, "Motion", |ui| {
         let mut del = None;
         for (k, w) in l.wobble.iter_mut().enumerate() {
@@ -1031,6 +1046,243 @@ fn marks_ui(ui: &mut egui::Ui, marks: &mut Vec<cutout_core::marks::Mark>, t: f32
         if ui.button(format!("{}  Highlight", ph::PLUS)).on_hover_text("Highlighter over line boxes (draw them on the stage with the Mark tool, M)").clicked() {
             marks.push(cutout_core::marks::Mark::new(vec![]));
             ch = true;
+        }
+    });
+    ch
+}
+
+/// Scene inspector sections for the mixer: music, voice, sounds, master.
+/// Any of these switches playback and export to the full mix.
+fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path::Path, t: f32, eps: f32, sel: &mut Option<usize>) -> bool {
+    use cutout_core::mix::{Bed, Duck, FadeCurve, Master, Music, Norm, Sound, Swell, VoBus, VoNorm};
+    let mut ch = false;
+    let dur = s.duration;
+    fn secs(v: &mut f32, speed: f64) -> egui::DragValue<'_> {
+        egui::DragValue::new(v).speed(speed).max_decimals(3).suffix(" s")
+    }
+    section(ui, ph::MUSIC_NOTES, "Music", |ui| {
+        ch |= path_row(ui, ph::MUSIC_NOTES, "Track", s.music.as_ref().map(|m| m.path.clone()), root, &["mp3", "wav", "m4a", "aac", "flac", "ogg"], |p| {
+            s.music = p.map(|path| Music {
+                path,
+                offset: 0.0,
+                speed: 1.0,
+                gain_db: Track::constant(0.0),
+                fade_in: 0.06,
+                fade_out: 1.65,
+                curve: FadeCurve::Cosine,
+                swell: None,
+                duck: Some(Duck::default()),
+                stereo: Default::default(),
+                looped: true,
+            });
+        });
+        let Some(m) = &mut s.music else { return };
+        ch |= num(ui, "Offset (s)", &mut m.offset, 0.01);
+        ch |= num(ui, "Speed", &mut m.speed, 0.0005);
+        m.speed = m.speed.clamp(0.25, 4.0);
+        ch |= row_f32(ui, "Level (dB)", &mut m.gain_db, t, eps, 0.1, -60.0..=24.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Fade in · out");
+            ch |= ui.add_sized([62.0, 20.0], secs(&mut m.fade_in, 0.01)).changed();
+            ch |= ui.add_sized([62.0, 20.0], secs(&mut m.fade_out, 0.01)).changed();
+            m.fade_in = m.fade_in.max(0.0);
+            m.fade_out = m.fade_out.max(0.0);
+        });
+        let mut lin = m.curve == FadeCurve::Linear;
+        if switch(ui, &mut lin, "Linear fade-out (else cosine)") {
+            m.curve = if lin { FadeCurve::Linear } else { FadeCurve::Cosine };
+            ch = true;
+        }
+        ch |= switch(ui, &mut m.looped, "Loop if the track runs out");
+        let mut dk = m.duck.is_some();
+        if switch(ui, &mut dk, "Duck under the voice") {
+            m.duck = dk.then(Duck::default);
+            ch = true;
+        }
+        if let Some(d) = &mut m.duck {
+            ch |= num(ui, "Duck depth (dB)", &mut d.depth_db, 0.05);
+            let mut cal = d.snr_db.is_some();
+            if switch(ui, &mut cal, "Set level from the voice") {
+                d.snr_db = cal.then_some(12.4);
+                ch = true;
+            }
+            if let Some(v) = &mut d.snr_db {
+                ch |= num(ui, "Speech over music", v, 0.05);
+            }
+            ch |= num(ui, "Pocket depth", &mut d.pocket_depth, 0.01);
+            d.pocket_depth = d.pocket_depth.clamp(0.0, 1.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Attack · release");
+                ch |= ui.add_sized([62.0, 20.0], secs(&mut d.attack, 0.002)).changed();
+                ch |= ui.add_sized([62.0, 20.0], secs(&mut d.release, 0.005)).changed();
+            });
+            let mut del = None;
+            for (k, b) in d.pocket.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    label(ui, if k == 0 { "Pocket EQ" } else { "" });
+                    ch |= ui.add_sized([56.0, 20.0], egui::DragValue::new(&mut b[0]).speed(5.0).range(20.0..=20000.0).max_decimals(0).suffix(" Hz")).changed();
+                    ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(&mut b[1]).speed(0.05).range(-24.0..=12.0).max_decimals(1).suffix(" dB")).changed();
+                    ch |= ui.add_sized([40.0, 20.0], egui::DragValue::new(&mut b[2]).speed(0.01).range(0.1..=10.0).max_decimals(2).prefix("Q ")).changed();
+                    if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).clicked() {
+                        del = Some(k);
+                    }
+                });
+            }
+            if let Some(k) = del {
+                d.pocket.remove(k);
+                ch = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                if ui.button(format!("{}  EQ band", ph::PLUS)).clicked() {
+                    d.pocket.push([1400.0, -3.0, 0.9]);
+                    ch = true;
+                }
+                let spans = if d.spans.is_empty() { "ducks everywhere".to_string() } else { format!("{} spoken spans", d.spans.len()) };
+                ui.label(RichText::new(spans).size(11.0).color(T_SUBDUED)).on_hover_text("duck.spans in the scene JSON: only these stretches duck the music");
+            });
+        }
+        let mut sw = m.swell.is_some();
+        if switch(ui, &mut sw, "Outro swell") {
+            m.swell = sw.then(|| Swell { t: (dur - 1.65).max(0.0), ramp: 0.8, target_db: -15.3 });
+            ch = true;
+        }
+        if let Some(w) = &mut m.swell {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "From · ramp");
+                ch |= ui.add_sized([62.0, 20.0], secs(&mut w.t, 0.01)).changed();
+                ch |= ui.add_sized([62.0, 20.0], secs(&mut w.ramp, 0.01)).changed();
+            });
+            ch |= num(ui, "Up to (dBFS)", &mut w.target_db, 0.1);
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Stereo");
+            ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut m.stereo.width).speed(0.01).range(0.0..=3.0).max_decimals(2).prefix("× ")).on_hover_text("Width of the track's own stereo above the split").changed();
+            ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut m.stereo.haas_ms).speed(0.1).range(0.0..=40.0).max_decimals(1).suffix(" ms")).on_hover_text("Haas delay").changed();
+        });
+    });
+    section(ui, ph::MICROPHONE, "Voice", |ui| {
+        let mut on = s.vo.is_some();
+        if switch(ui, &mut on, "Clean up the voice (audio + clip audio)") {
+            s.vo = on.then(VoBus::default);
+            ch = true;
+        }
+        if let Some(v) = &mut s.vo {
+            ch |= num(ui, "High-pass (Hz)", &mut v.highpass, 1.0);
+            v.highpass = v.highpass.clamp(0.0, 1000.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Level");
+                let mode = match &v.normalize {
+                    None => 0,
+                    Some(VoNorm { lufs: Some(_), .. }) => 2,
+                    Some(_) => 1,
+                };
+                let mut m = mode;
+                egui::ComboBox::from_id_salt("vo_norm").width(86.0).selected_text(["as recorded", "RMS", "LUFS"][mode]).show_ui(ui, |ui| {
+                    for (k, n) in ["as recorded", "RMS", "LUFS"].iter().enumerate() {
+                        ui.selectable_value(&mut m, k, *n);
+                    }
+                });
+                if m != mode {
+                    v.normalize = match m {
+                        1 => Some(VoNorm { rms_db: Some(-18.0), lufs: None }),
+                        2 => Some(VoNorm { rms_db: None, lufs: Some(-14.0) }),
+                        _ => None,
+                    };
+                    ch = true;
+                }
+                if let Some(n) = &mut v.normalize {
+                    if let Some(x) = n.lufs.as_mut().or(n.rms_db.as_mut()) {
+                        ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(x).speed(0.1).range(-60.0..=0.0).max_decimals(1)).changed();
+                    }
+                }
+            });
+        }
+    });
+    section(ui, ph::LIGHTNING, "Sounds", |ui| {
+        let mut del = None;
+        for (k, snd) in s.sounds.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                let name = snd.path.rsplit('/').next().unwrap_or(&snd.path).to_string();
+                let picked = *sel == Some(k);
+                let l = ui.add_sized([LABEL_W, 20.0], egui::Label::new(RichText::new(name).size(11.5).color(if picked { ACCENT } else { T_SUBDUED })).truncate().sense(Sense::click()));
+                if l.on_hover_text(&snd.path).clicked() {
+                    *sel = Some(k);
+                    request_jump(ui, snd.t);
+                }
+                ch |= ui.add_sized([56.0, 20.0], egui::DragValue::new(&mut snd.t).speed(0.01).range(0.0..=dur).max_decimals(2).suffix(" s")).changed();
+                ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(&mut snd.gain_db).speed(0.1).range(-80.0..=12.0).max_decimals(1).suffix(" dB")).on_hover_text(if snd.norm == Norm::Peak { "Peak level" } else { "Gain" }).changed();
+                if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).clicked() {
+                    del = Some(k);
+                }
+            });
+            if *sel == Some(k) {
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0 + LABEL_W);
+                    ch |= ui.checkbox(&mut snd.align_peak, "Peak on time").changed();
+                    let mut cut = snd.length.is_some();
+                    if ui.checkbox(&mut cut, "Cut").changed() {
+                        snd.length = cut.then_some(1.0);
+                        ch = true;
+                    }
+                    if let Some(len) = &mut snd.length {
+                        ch |= ui.add_sized([50.0, 20.0], egui::DragValue::new(len).speed(0.01).range(0.01..=60.0).max_decimals(2).suffix(" s")).changed();
+                    }
+                });
+            }
+        }
+        if let Some(k) = del {
+            s.sounds.remove(k);
+            *sel = None;
+            ch = true;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            if ui.button(format!("{}  Sound at playhead…", ph::PLUS)).clicked() {
+                let dir = if root.join("assets/audio/sfx").is_dir() { root.join("assets/audio/sfx") } else { root.to_path_buf() };
+                if let Some(p) = rfd::FileDialog::new().add_filter("Sound", &["wav", "mp3", "m4a", "aac", "flac", "ogg"]).set_directory(dir).pick_file() {
+                    let path = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+                    s.sounds.push(Sound { path, t, gain_db: -22.0, norm: Norm::Peak, align_peak: false, length: None, fade_in: 0.02, fade_out: 0.02 });
+                    *sel = Some(s.sounds.len() - 1);
+                    ch = true;
+                }
+            }
+        });
+    });
+    section(ui, ph::SLIDERS_HORIZONTAL, "Master", |ui| {
+        ch |= path_row(ui, ph::WIND, "Room tone", s.bed.as_ref().map(|b| b.path.clone()), root, &["wav", "mp3", "m4a"], |p| {
+            s.bed = p.map(|path| Bed { path, rms_db: -38.0, fade_in: 0.0, fade_out: 0.0 });
+        });
+        if let Some(b) = &mut s.bed {
+            ch |= num(ui, "Room tone RMS", &mut b.rms_db, 0.1);
+        }
+        let mut on = s.master.is_some();
+        if switch(ui, &mut on, "Limiter and AAC settings") {
+            s.master = on.then(Master::default);
+            ch = true;
+        }
+        if let Some(m) = &mut s.master {
+            ch |= num(ui, "Ceiling (dBFS)", &mut m.limiter_db, 0.05);
+            m.limiter_db = m.limiter_db.clamp(-24.0, 0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "AAC bitrate");
+                egui::ComboBox::from_id_salt("bitrate").width(86.0).selected_text(m.bitrate.clone()).show_ui(ui, |ui| {
+                    for b in ["128k", "192k", "256k", "320k"] {
+                        if ui.selectable_label(m.bitrate == b, b).clicked() {
+                            m.bitrate = b.into();
+                            ch = true;
+                        }
+                    }
+                });
+            });
         }
     });
     ch

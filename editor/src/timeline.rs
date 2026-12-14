@@ -47,6 +47,8 @@ pub struct TlState {
     drop_track: Option<(u32, bool)>,
     /// Selected caption word (index into app.words).
     pub word: Option<usize>,
+    /// Selected sound effect (index into scene.sounds).
+    pub sound: Option<usize>,
 }
 
 enum TlDrag {
@@ -56,6 +58,7 @@ enum TlDrag {
     Marquee { start: Pos2, add: bool },
     Track { from: u32, start_y: f32, moved: bool },
     Word { i: usize, edge: Edge, start_x: f32, orig: (f32, f32) },
+    Sound { i: usize, start_x: f32, orig: f32 },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +88,7 @@ enum Hit {
     KeyNav(RowKind, i8),
     Head(RowKind),
     Word(usize, Edge),
+    Sound(usize),
     Empty,
 }
 
@@ -548,6 +552,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                     }
                 }
             }
+            let ay = area.min.y + RULER_H + if app.words.is_empty() { 0.0 } else { crate::audio::WORDS_H };
+            if app.audio.is_some() && pos.x >= left && pos.y >= ay && pos.y < ay + crate::audio::AUDIO_H {
+                if let Some(i) = crate::audio::sound_at(app, left, pos.x) {
+                    return Hit::Sound(i);
+                }
+            }
             return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
         }
         let Some(row) = row_at(&rows, pos.y) else { return Hit::Empty };
@@ -599,6 +609,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         match hit_at(app, h) {
             Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) | Hit::Word(_, Edge::In) | Hit::Word(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
             Hit::Keys(_) | Hit::Caret(_) | Hit::Eye(_) | Hit::Lock(_) | Hit::KeyNav(..) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
+            Hit::Sound(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
             _ => {}
         }
     }
@@ -607,6 +618,13 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
             match hit_at(app, pos) {
                 Hit::Ruler => app.tl.drag = Some(TlDrag::Scrub),
+                Hit::Sound(i) => {
+                    app.tl.sound = Some(i);
+                    app.tl.word = None;
+                    app.selected = None;
+                    app.tl.clips.clear();
+                    app.tl.drag = Some(TlDrag::Sound { i, start_x: pos.x, orig: app.scene.sounds[i].t });
+                }
                 Hit::Word(i, edge) => {
                     app.tl.word = Some(i);
                     app.selected = None;
@@ -783,6 +801,18 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                     }
                     app.tl.drag = Some(TlDrag::Word { i, edge, start_x, orig });
                 }
+            }
+            Some(TlDrag::Sound { i, start_x, orig }) => {
+                if i < app.scene.sounds.len() && (pos.x - start_x).abs() > 2.0 {
+                    let (t, s) = snap(app, orig + (pos.x - start_x) / pps, &[], pps, snap_on);
+                    let t = (t * 1000.0).round() / 1000.0;
+                    if t != app.scene.sounds[i].t {
+                        app.scene.sounds[i].t = t.clamp(0.0, app.scene.duration);
+                        app.tl.snap_line = s;
+                        app.edited();
+                    }
+                }
+                app.tl.drag = Some(TlDrag::Sound { i, start_x, orig });
             }
             Some(TlDrag::Scrub) => {
                 let t = app.tl.t_of(left, pos.x);
@@ -1688,6 +1718,11 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
             PropId::Focus => {
                 if let Some(f) = &mut app.scene.camera.focus {
                     add(f, t, eps)
+                }
+            }
+            PropId::MusicGain => {
+                if let Some(m) = &mut app.scene.music {
+                    add(&mut m.gain_db, t, eps)
                 }
             }
             _ => {}

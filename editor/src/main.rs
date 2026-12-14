@@ -509,7 +509,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
         audio::sync(self);
-        let off = self.scene.audio.as_ref().map_or(0.0, |a| a.offset);
+        if self.audio.as_ref().is_some_and(|a| a.busy()) {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        }
+        let off = audio::offset(self);
         self.beats = self.audio.as_ref().map_or(vec![], |a| a.beats().iter().map(|b| b - off).collect());
 
         // playback clock: the audio device's position when there is audio
@@ -767,7 +770,7 @@ impl App {
     }
 
     pub fn toggle_play(&mut self) {
-        let off = self.scene.audio.as_ref().map_or(0.0, |a| a.offset);
+        let off = audio::offset(self);
         self.playing = match self.playing {
             Some(_) => {
                 if let Some(a) = &self.audio {

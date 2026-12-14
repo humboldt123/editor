@@ -34,6 +34,8 @@ pub enum PropId {
     ShadowY,
     ShadowAlpha,
     GlowAlpha,
+    /// The scene's music level (dB), shown with the camera rows.
+    MusicGain,
 }
 
 impl PropId {
@@ -62,6 +64,7 @@ impl PropId {
             PropId::ShadowY => "Shadow Y",
             PropId::ShadowAlpha => "Shadow",
             PropId::GlowAlpha => "Glow",
+            PropId::MusicGain => "Music dB",
         }
     }
 }
@@ -311,6 +314,9 @@ pub fn camera_props(s: &Scene) -> Vec<PropId> {
     if s.camera.focus.is_some() {
         v.push(PropId::Focus);
     }
+    if s.music.is_some() {
+        v.push(PropId::MusicGain);
+    }
     v
 }
 
@@ -319,6 +325,7 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
         return match p {
             PropId::Zoom => Some(&s.camera.zoom),
             PropId::Focus => s.camera.focus.as_ref().map(|t| t as &dyn KeyOps),
+            PropId::MusicGain => s.music.as_ref().map(|m| &m.gain_db as &dyn KeyOps),
             _ => None,
         };
     }
@@ -354,6 +361,7 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         return match p {
             PropId::Zoom => Some(&mut s.camera.zoom),
             PropId::Focus => s.camera.focus.as_mut().map(|t| t as &mut dyn KeyOps),
+            PropId::MusicGain => s.music.as_mut().map(|m| &mut m.gain_db as &mut dyn KeyOps),
             _ => None,
         };
     }
