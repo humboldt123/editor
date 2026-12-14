@@ -115,6 +115,45 @@ pub struct ShapeSpec {
     /// Gaussian feather in layer px (soft scrims and glows).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub blur: f32,
+    /// Dashed stroke: on, off, on, off… lengths in layer px.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dash: Vec<f32>,
+    /// Where the dash pattern starts along the path (keyframeable: marching ants).
+    #[serde(default = "zero_track", skip_serializing_if = "is_zero_track")]
+    pub dash_offset: Track<f32>,
+    /// Boolean ops on the fill, applied in order to the coverage: each is a
+    /// shape (same fields: path, size, points, radius…) plus `op` and an
+    /// `offset` in this layer's px. The stroke still follows the base path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<ShapeOp>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum BoolOp {
+    #[default]
+    Union,
+    Subtract,
+    Intersect,
+    Xor,
+}
+
+/// One boolean op (see `ShapeSpec::ops`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ShapeOp {
+    #[serde(default)]
+    pub op: BoolOp,
+    #[serde(default = "zero_size", skip_serializing_if = "is_zero_size")]
+    pub offset: Track<Vec2>,
+    #[serde(flatten)]
+    pub shape: ShapeSpec,
+}
+
+fn zero_track() -> Track<f32> {
+    Track::constant(0.0)
+}
+fn is_zero_track(t: &Track<f32>) -> bool {
+    t.is_const(&0.0)
 }
 fn d_stroke_w() -> Track<f32> {
     Track::constant(4.0)
@@ -147,6 +186,9 @@ impl Default for ShapeSpec {
             join: Join::Miter,
             trim: one_track(),
             blur: 0.0,
+            dash: vec![],
+            dash_offset: zero_track(),
+            ops: vec![],
         }
     }
 }
@@ -537,6 +579,11 @@ pub struct ShapeAt<'a> {
     /// Scene time, for fills that move (0 otherwise, so the texture key holds still).
     #[serde(skip_serializing_if = "is_zero")]
     pub time: f32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dash_offset: f32,
+    /// Boolean op shapes at this time, with their offsets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<(BoolOp, Vec2, ShapeAt<'a>)>,
 }
 
 impl ShapeSpec {
@@ -559,7 +606,8 @@ impl ShapeSpec {
             })
             .collect();
         let time = if self.fill.as_ref().map_or(false, |f| f.animated()) { t } else { 0.0 };
-        ShapeAt { spec: self, points, trim: self.trim.eval(t).clamp(0.0, 1.0), stroke_width: self.stroke_width.eval(t).max(0.0), size: self.box_size_at(t), time }
+        let ops = self.ops.iter().map(|o| (o.op, o.offset.eval(t), o.shape.at(t))).collect();
+        ShapeAt { spec: self, points, trim: self.trim.eval(t).clamp(0.0, 1.0), stroke_width: self.stroke_width.eval(t).max(0.0), size: self.box_size_at(t), time, dash_offset: self.dash_offset.eval(t), ops }
     }
     /// The layer box: `size`, or for point shapes with no size, the extent of
     /// every key of every point (so the anchor doesn't drift while it morphs).
@@ -581,6 +629,9 @@ impl ShapeSpec {
     }
     pub fn animated(&self) -> bool {
         self.trim.is_animated() || self.trim.has_expr() || self.size.is_animated() || self.size.has_expr() || self.fill.as_ref().map_or(false, |f| f.animated()) || self.stroke_width.is_animated() || self.stroke_width.has_expr() || self.points.iter().any(|p| p.is_animated() || p.has_expr())
+            || self.dash_offset.is_animated()
+            || self.dash_offset.has_expr()
+            || self.ops.iter().any(|o| o.offset.is_animated() || o.offset.has_expr() || o.shape.animated())
     }
 }
 
@@ -776,7 +827,12 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
         + sp.blur * 3.0
         + 2.0;
     let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, size[0], size[1]);
-    for q in polys.iter().flat_map(|p| p.pts.iter()) {
+    let op_polys: Vec<(BoolOp, Vec<Poly>)> = s
+        .ops
+        .iter()
+        .map(|(op, d, a)| (*op, flatten(a).into_iter().map(|p| Poly { pts: p.pts.iter().map(|q| [q[0] + d[0], q[1] + d[1]]).collect(), closed: true }).collect()))
+        .collect();
+    for q in polys.iter().flat_map(|p| p.pts.iter()).chain(op_polys.iter().filter(|o| matches!(o.0, BoolOp::Union | BoolOp::Xor)).flat_map(|o| o.1.iter()).flat_map(|p| p.pts.iter())) {
         x0 = x0.min(q[0]);
         y0 = y0.min(q[1]);
         x1 = x1.max(q[0]);
@@ -792,8 +848,39 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
     let off = [-x0, -y0];
     if let Some(fill) = &sp.fill {
         let closed: Vec<Poly> = polys.iter().map(|p| Poly { pts: p.pts.clone(), closed: true }).collect();
-        if let Some(path) = to_path(&closed, off[0], off[1]) {
-            fill_path(&mut pm, &path, fill, off, s.time);
+        if op_polys.is_empty() {
+            if let Some(path) = to_path(&closed, off[0], off[1]) {
+                fill_path(&mut pm, &path, fill, off, s.time);
+            }
+        } else {
+            // combine coverages, then paint the fill through the result
+            let cover = |ps: &[Poly]| -> Vec<f32> {
+                let mut m = tiny_skia::Mask::new(w, h).unwrap();
+                if let Some(path) = to_path(ps, off[0], off[1]) {
+                    m.fill_path(&path, tiny_skia::FillRule::Winding, true, tiny_skia::Transform::identity());
+                }
+                m.data().iter().map(|&v| v as f32 / 255.0).collect()
+            };
+            let mut a = cover(&closed);
+            for (op, ps) in &op_polys {
+                let b = cover(ps);
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x = match op {
+                        BoolOp::Union => *x + y - *x * y,
+                        BoolOp::Subtract => *x * (1.0 - y),
+                        BoolOp::Intersect => *x * y,
+                        BoolOp::Xor => *x + y - 2.0 * *x * y,
+                    };
+                }
+            }
+            if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
+                fill_path(&mut pm, &tiny_skia::PathBuilder::from_rect(rect), fill, off, s.time);
+            }
+            for (px, k) in pm.data_mut().chunks_exact_mut(4).zip(a) {
+                for c in px.iter_mut() {
+                    *c = (*c as f32 * k).round() as u8;
+                }
+            }
         }
     }
     if let (Some(c), true) = (sp.stroke, sw > 0.0 && s.trim > 0.0) {
@@ -813,6 +900,15 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
                     Join::Miter => tiny_skia::LineJoin::Miter,
                     Join::Round => tiny_skia::LineJoin::Round,
                     Join::Bevel => tiny_skia::LineJoin::Bevel,
+                },
+                dash: if !sp.dash.is_empty() && sp.dash.iter().all(|d| *d >= 0.0) && sp.dash.iter().any(|d| *d > 0.0) {
+                    let mut d = sp.dash.clone();
+                    if d.len() % 2 == 1 {
+                        d.extend_from_within(..);
+                    }
+                    tiny_skia::StrokeDash::new(d, s.dash_offset)
+                } else {
+                    None
                 },
                 ..Default::default()
             };

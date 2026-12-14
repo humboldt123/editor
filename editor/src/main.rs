@@ -6,6 +6,7 @@ mod ai;
 mod audio;
 mod captions_ui;
 mod cover;
+mod fx_ui;
 mod insert;
 mod keys;
 mod overlay;
@@ -338,7 +339,7 @@ impl App {
         let sel = self.selected.and_then(|i| self.scene.layers.get(i));
         let keys = self.tl.sel.iter().filter_map(|k| {
             let l = self.scene.layers.get(k.layer)?;
-            Some(format!("{} {} key #{}", l.id, k.prop.label().to_lowercase(), k.idx + 1))
+            Some(format!("{} {} key #{}", l.id, keys::prop_label(&self.scene, k.layer, k.prop).to_lowercase(), k.idx + 1))
         });
         ai::AiContext {
             root: self.assets.root.clone(),

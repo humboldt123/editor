@@ -189,6 +189,59 @@ fn pose_raw(layer: &Layer, t: f32) -> Pose {
     p
 }
 
+/// The pose including `follow` (needs the scene to find the path layer).
+pub fn pose_in(scene: &Scene, layer: &Layer, t: f32) -> Pose {
+    let mut p = pose(layer, t);
+    if let Some(f) = &layer.follow {
+        follow(scene, layer, f, &mut p, t);
+    }
+    p
+}
+
+fn follow(scene: &Scene, layer: &Layer, f: &crate::fx::Follow, p: &mut Pose, t: f32) {
+    let sc = crate::expr::scope();
+    let dur = layer.t_out.map_or(sc.scene_dur - layer.t_in, |o| o - layer.t_in);
+    let prog = crate::expr::with_scope(crate::expr::Scope { layer_in: layer.t_in, dur, ..sc }, || f.progress.eval(t));
+    let frac = if f.looped { prog.rem_euclid(1.0) } else { prog.clamp(0.0, 1.0) };
+    let mut pts: Vec<Vec2> = match &f.path {
+        crate::fx::FollowPath::Points(v) => v.clone(),
+        crate::fx::FollowPath::Layer(id) => {
+            let Some(pl) = scene.layer(id).filter(|pl| pl.id != layer.id) else { return };
+            let LayerKind::Shape(sh) = &pl.kind else { return };
+            let at = crate::expr::with_scope(layer_scope(scene, pl, 0, 1), || sh.at(t));
+            let Some(mut poly) = crate::shape::outline(&at).into_iter().next() else { return };
+            use crate::shape::PathKind as K;
+            if matches!(sh.path, K::Rect | K::Ellipse | K::Polygon) || sh.closed {
+                if let Some(first) = poly.first().copied() {
+                    poly.push(first);
+                }
+            }
+            let pp = crate::expr::with_scope(layer_scope(scene, pl, 0, 1), || pose(pl, t));
+            let m = layer_to_canvas(scene, pl, &pp, at.size, t);
+            poly.iter().map(|q| m.apply(*q)).collect()
+        }
+    };
+    if f.closed && matches!(f.path, crate::fx::FollowPath::Points(_)) {
+        if let Some(first) = pts.first().copied() {
+            pts.push(first);
+        }
+    }
+    let Some((mut pt, ang)) = crate::fx::along(&pts, frac) else { return };
+    let mut ang = ang;
+    if layer.parent.is_some() {
+        let (pf, _) = parent_frame(scene, layer, t);
+        if let Some(inv) = pf.invert() {
+            pt = inv.apply(pt);
+            let d = inv.apply_vec([ang.to_radians().cos(), ang.to_radians().sin()]);
+            ang = d[1].atan2(d[0]).to_degrees();
+        }
+    }
+    p.position = pt;
+    if f.orient {
+        p.rotation += ang;
+    }
+}
+
 /// Layer-local px (0..size) -> canvas px.
 pub fn local_to_canvas(p: &Pose, size: Vec2) -> Affine {
     Affine::translate(p.position[0], p.position[1])
@@ -412,7 +465,7 @@ pub fn parent_frame(scene: &Scene, layer: &Layer, t: f32) -> (Affine, f32) {
     let mut m = Affine::IDENTITY;
     let mut op = 1.0;
     for p in chain.iter().rev() {
-        let pp = pose(p, t);
+        let pp = pose_in(scene, p, t);
         m = m
             .then_after(&Affine::translate(pp.position[0], pp.position[1]))
             .then_after(&Affine::rotate(pp.rotation))
@@ -495,7 +548,19 @@ fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera:
                         let opacity = p.opacity * pop;
                         if opacity > 0.0 && (!fx.is_empty() || !masks.is_empty()) {
                             match whole_frame(assets, &mut items, &fx, &masks, t, res, ow, oh, background, &format!("adj|{}", layer.id)) {
-                                Ok(it) => items.push(DrawItem { layer: i, opacity, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), ..it }),
+                                Ok(it) => {
+                                    let it = DrawItem { layer: i, opacity, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), ..it };
+                                    // a track matte limits where the adjusted copy shows (text-shaped inverts)
+                                    let it = if layer.matte.is_some() {
+                                        let mut only_matte = layer.clone();
+                                        only_matte.effects.clear();
+                                        only_matte.mask = Default::default();
+                                        fx_item(&mut cx, assets, &only_matte, it, t, 1.0)
+                                    } else {
+                                        Some(it)
+                                    };
+                                    items.extend(it);
+                                }
                                 Err(e) => cx.errors.push(format!("layer \"{}\": {e:#}", layer.id)),
                             }
                         }
@@ -607,7 +672,7 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
     if !layer.visible_at(tt) {
         return None;
     }
-    let mut p = pose(layer, tt);
+    let mut p = pose_in(scene, layer, tt);
     if let Some(o) = off {
         p.position = [p.position[0] + o.position[0], p.position[1] + o.position[1]];
         p.rotation += o.rotation;

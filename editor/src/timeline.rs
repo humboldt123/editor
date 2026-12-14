@@ -1378,7 +1378,7 @@ fn paint(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, row
                 let kc = if animated { ACCENT } else { Color32::from_rgb(110, 118, 122) };
                 key_shape(&pr, pos2(lx + 41.0, cy), 4.5, Ease::Linear, if at_key { kc } else { hb }, Stroke::new(1.2f32, kc));
                 pr.text(pos2(lx + 59.0, cy), egui::Align2::CENTER_CENTER, ph::CARET_RIGHT, small.clone(), nav);
-                pr.text(pos2(lx + 74.0, cy), egui::Align2::LEFT_CENTER, prop.label(), small.clone(), T_SUBDUED);
+                pr.text(pos2(lx + 74.0, cy), egui::Align2::LEFT_CENTER, layer.map_or(prop.label().to_string(), |l| keys::prop_label(&app.scene, l, *prop)), small.clone(), T_SUBDUED);
                 if let Some(tr) = tr {
                     pr.text(pos2(left - 8.0, cy), egui::Align2::RIGHT_CENTER, tr.value_text(app.t), mono.clone(), T_DEFAULT);
                 }
@@ -1759,7 +1759,7 @@ fn toggle_key(app: &mut App, layer: usize, prop: PropId) {
 fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
     use cutout_core::anim::Track;
     fn add<T: cutout_core::anim::Lerp + PartialEq>(tr: &mut Track<T>, t: f32, eps: f32) {
-        let v = tr.eval(t);
+        let v = tr.eval_keys(t); // the keys alone: an expression keeps working on top
         if !tr.is_animated() && tr.keys[0].t == 0.0 && t > eps {
             tr.keys[0].ease = Ease::Smooth;
         }
@@ -1778,6 +1778,7 @@ fn insert_current(app: &mut App, layer: usize, prop: PropId, t: f32, eps: f32) {
                     add(&mut m.gain_db, t, eps)
                 }
             }
+            PropId::Effect(..) => keys::key_effect_here(&mut app.scene.post, prop, t, eps),
             _ => {}
         }
         return;
@@ -1839,7 +1840,7 @@ fn curve_window(app: &mut App, ctx: &egui::Context) {
         let (t0, t1) = (tr.time(k.idx), tr.time(k.idx + 1));
         let ease = tr.ease(k.idx);
         let who = if k.layer == CAMERA { "camera".to_string() } else { app.scene.layers.get(k.layer).map_or(String::new(), |l| l.id.clone()) };
-        ui.label(format!("{who} · {} · {:.2}s → {:.2}s ({:.0} frames)", k.prop.label(), t0, t1, (t1 - t0) * app.scene.fps));
+        ui.label(format!("{who} · {} · {:.2}s → {:.2}s ({:.0} frames)", keys::prop_label(&app.scene, k.layer, k.prop), t0, t1, (t1 - t0) * app.scene.fps));
         ui.label(egui::RichText::new(format!("{}  →  {}", tr.value_text(t0), tr.value_text(t1))).monospace().weak());
         let size = vec2(260.0, 260.0);
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());

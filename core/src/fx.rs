@@ -221,7 +221,13 @@ pub const EFFECTS: &[EffectDef] = &[
         name: "color_key",
         label: "Color key",
         help: "Make one color transparent (green screen)",
-        params: &[color("color", [0, 255, 0, 255], ""), num("tolerance", 0.15, 0.0, 1.0, "distance that keys fully"), num("softness", 0.1, 0.0, 1.0, "fade beyond the tolerance")],
+        params: &[
+            color("color", [0, 255, 0, 255], ""),
+            num("tolerance", 0.15, 0.0, 1.0, "distance that keys fully"),
+            num("softness", 0.1, 0.0, 1.0, "fade beyond the tolerance"),
+            pxn("dilate", 0.0, -32.0, 32.0, "grow the keyed-out area by this many px (eats fringes; negative shrinks it)"),
+            pxn("blur", 0.0, 0.0, 32.0, "soften the key's edge (Gaussian sigma, px)"),
+        ],
     },
     EffectDef {
         name: "luma_key",
@@ -759,6 +765,66 @@ impl Sampling {
     }
 }
 
+/// `follow`: put the layer at a point along a path.
+///
+/// ```json
+/// "follow": {"path": "orbit", "progress": "t/3", "orient": true, "loop": true}
+/// "follow": {"path": [[100,800],[540,300],[980,800]], "progress": [{"t":0,"v":0},{"t":2,"v":1,"ease":"in_out"}]}
+/// ```
+/// `path` is a shape layer's id (its outline, with the layer's transform and
+/// parents, in canvas px) or a polyline of canvas px. `progress` 0..1 is the
+/// fraction of the path's length (`loop` wraps it, otherwise it's clamped).
+/// `orient` adds the path's direction (degrees) to the rotation. A follower
+/// with a parent gets the point in its parent's frame.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Follow {
+    pub path: FollowPath,
+    #[serde(default = "zero_progress")]
+    pub progress: Track<f32>,
+    #[serde(default, skip_serializing_if = "crate::scene::is_false")]
+    pub orient: bool,
+    #[serde(default, rename = "loop", skip_serializing_if = "crate::scene::is_false")]
+    pub looped: bool,
+    /// Close a polyline path back to its start.
+    #[serde(default, skip_serializing_if = "crate::scene::is_false")]
+    pub closed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum FollowPath {
+    Layer(String),
+    Points(Vec<Vec2>),
+}
+
+fn zero_progress() -> Track<f32> {
+    Track::constant(0.0)
+}
+
+/// The point and direction (degrees) `frac` of the way along a polyline.
+pub fn along(pts: &[Vec2], frac: f32) -> Option<(Vec2, f32)> {
+    let seg_len = |a: Vec2, b: Vec2| ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    let total: f32 = pts.windows(2).map(|w| seg_len(w[0], w[1])).sum();
+    if pts.len() < 2 || total <= 0.0 {
+        return pts.first().map(|p| (*p, 0.0));
+    }
+    let mut left = total * frac.clamp(0.0, 1.0);
+    let last = pts.len() - 2;
+    for (i, w) in pts.windows(2).enumerate() {
+        let l = seg_len(w[0], w[1]);
+        if l <= 0.0 && i < last {
+            continue;
+        }
+        if left <= l || i == last {
+            let k = (left / l.max(1e-9)).clamp(0.0, 1.0);
+            let ang = (w[1][1] - w[0][1]).atan2(w[1][0] - w[0][0]).to_degrees();
+            return Some(([w[0][0] + (w[1][0] - w[0][0]) * k, w[0][1] + (w[1][1] - w[0][1]) * k], ang));
+        }
+        left -= l;
+    }
+    None
+}
+
 /// A group layer: children (`parent` = this id) ride on its transform. With
 /// `unit`, they are drawn together into one picture of `size` (the group's
 /// anchor point is their origin) that gets this layer's sticker, shadow,
@@ -767,7 +833,10 @@ impl Sampling {
 pub struct GroupSpec {
     #[serde(default = "d_group_size")]
     pub size: Vec2,
-    #[serde(default, skip_serializing_if = "crate::scene::is_false")]
+    /// Draw the children as one picture (`isolate` is the same thing): one
+    /// sticker/shadow for the lot, and add/screen blends inside mix with each
+    /// other only, then the stack lands once. Comps are always isolated.
+    #[serde(default, alias = "isolate", skip_serializing_if = "crate::scene::is_false")]
     pub unit: bool,
 }
 fn d_group_size() -> Vec2 {
@@ -1782,11 +1851,59 @@ fn run(img: &Img, e: &EffectAt, mode: EdgeMode, cx: &FxCtx) -> Option<Vec<[f32; 
             let key = e.c("color");
             let tol = e.n("tolerance");
             let soft = e.n("softness").max(1e-4);
-            map_color(img, |_, _, c, a| {
-                let d = (((c[0] - key[0]).powi(2) + (c[1] - key[1]).powi(2) + (c[2] - key[2]).powi(2)) / 3.0).sqrt();
-                let k = ((d - tol) / soft).clamp(0.0, 1.0);
-                [c[0], c[1], c[2], a * k]
-            })
+            let (dil, bl) = (e.n("dilate"), e.n("blur"));
+            if dil.abs() < 0.5 && bl < 0.05 {
+                return Some(map_color(img, |_, _, c, a| {
+                    let d = (((c[0] - key[0]).powi(2) + (c[1] - key[1]).powi(2) + (c[2] - key[2]).powi(2)) / 3.0).sqrt();
+                    let k = ((d - tol) / soft).clamp(0.0, 1.0);
+                    [c[0], c[1], c[2], a * k]
+                }));
+            }
+            // the key as its own matte: 1 keeps, 0 keys out (transparent pixels count as keyed)
+            let (w, h) = (img.w, img.h);
+            let mut m: Vec<f32> = img
+                .px
+                .iter()
+                .map(|p| {
+                    if p[3] <= 1e-6 {
+                        return 0.0;
+                    }
+                    let c = [p[0] / p[3], p[1] / p[3], p[2] / p[3]];
+                    let d = (((c[0] - key[0]).powi(2) + (c[1] - key[1]).powi(2) + (c[2] - key[2]).powi(2)) / 3.0).sqrt();
+                    ((d - tol) / soft).clamp(0.0, 1.0)
+                })
+                .collect();
+            let r = dil.abs().round() as i64;
+            if r > 0 {
+                // a round min (grow the hole) or max filter, separable-ish: rows then columns of a disc
+                let grow = dil > 0.0;
+                let pick = |a: f32, b: f32| if grow { a.min(b) } else { a.max(b) };
+                let src = m.clone();
+                let offs: Vec<(i64, i64)> = (-r..=r).flat_map(|dy| (-r..=r).map(move |dx| (dx, dy))).filter(|(dx, dy)| dx * dx + dy * dy <= r * r).collect();
+                use rayon::prelude::*;
+                m.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    for (x, v) in row.iter_mut().enumerate() {
+                        let mut acc = src[y * w + x];
+                        for (dx, dy) in &offs {
+                            let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                            let s = if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 { 0.0 } else { src[yy as usize * w + xx as usize] };
+                            acc = pick(acc, s);
+                        }
+                        *v = acc;
+                    }
+                });
+            }
+            if bl >= 0.05 {
+                crate::raster::blur(&mut m, w, h, bl);
+            }
+            img.px
+                .iter()
+                .zip(m)
+                .map(|(p, k)| {
+                    let k = k.clamp(0.0, 1.0);
+                    [p[0] * k, p[1] * k, p[2] * k, p[3] * k]
+                })
+                .collect()
         }
         "luma_key" => {
             let th = e.n("threshold");

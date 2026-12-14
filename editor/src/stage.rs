@@ -41,27 +41,45 @@ struct Drag {
     start_rot: f32,
     anchor_screen: Pos2,
     start_pan: egui::Vec2,
+    /// The frame the layer's position lives in (its parents), at the start.
+    parent: Affine,
+    /// Canvas delta -> position delta in that frame.
+    to_local: Affine,
     /// With several clips selected, a move shifts each one's whole position
-    /// track (every key) instead of keying the playhead: their original keys.
-    group: Vec<(usize, Vec<Vec2>)>,
+    /// track (every key) instead of keying the playhead: their original keys
+    /// and their canvas -> parent-frame map.
+    group: Vec<(usize, Vec<Vec2>, Affine)>,
 }
 
-/// Shift a whole position track by d (all keys, or the constant).
-fn offset_track(app: &mut App, i: usize, orig: &[Vec2], d: Vec2) {
+/// Shift a whole position track by the canvas delta d (all keys, or the
+/// constant), through `to_local` into the layer's parent frame.
+fn offset_track(app: &mut App, i: usize, orig: &[Vec2], to_local: &Affine, d: Vec2) {
+    let d = to_local.apply_vec(d);
     for (k, v) in app.scene.layers[i].transform.position.keys.iter_mut().zip(orig) {
         k.v = [round2(v[0] + d[0]), round2(v[1] + d[1])];
     }
 }
 
-fn group_of_selection(app: &App, lead: usize) -> Vec<(usize, Vec<Vec2>)> {
+/// The layer's parent frame and the map from a canvas delta to a delta of
+/// its position (the inverse of the frame's linear part).
+fn parent_maps(app: &App, i: usize) -> (Affine, Affine) {
+    let (pf, _) = plan::parent_frame(&app.scene, &app.scene.layers[i], app.t);
+    let lin = Affine { c: 0.0, f: 0.0, ..pf };
+    (pf, lin.invert().unwrap_or(Affine::IDENTITY))
+}
+
+fn group_of_selection(app: &App, lead: usize) -> Vec<(usize, Vec<Vec2>, Affine)> {
     if app.tl.clips.len() < 2 || !app.tl.clips.contains(&lead) {
         return vec![];
     }
-    app.tl
-        .clips
+    let picked: Vec<usize> = app.tl.clips.iter().copied().filter(|&i| i < app.scene.layers.len() && !app.scene.layers[i].locked).collect();
+    // a child whose parent moves too already rides along
+    let has_moving_parent = |i: usize| picked.iter().any(|&j| j != i && crate::fx_ui::descends_from(&app.scene, &app.scene.layers[i], &app.scene.layers[j].id));
+    picked
         .iter()
-        .filter(|&&i| i < app.scene.layers.len() && !app.scene.layers[i].locked)
-        .map(|&i| (i, app.scene.layers[i].transform.position.keys.iter().map(|k| k.v).collect()))
+        .copied()
+        .filter(|&i| !has_moving_parent(i))
+        .map(|i| (i, app.scene.layers[i].transform.position.keys.iter().map(|k| k.v).collect(), parent_maps(app, i).1))
         .collect()
 }
 
@@ -93,13 +111,24 @@ impl View {
 const HANDLE: f32 = 6.0;
 const ROT_ARM: f32 = 34.0;
 
-/// The selected layer's outline corners (canvas px) and anchor at time t.
+/// The selected layer's outline corners (canvas px) and anchor at time t,
+/// through its parents.
 fn layer_corners(app: &App, i: usize) -> Option<([Vec2; 4], Vec2, plan::Pose)> {
     let l = app.scene.layers.get(i)?;
     let size = layer_size(app, i)?;
-    let p = plan::pose(l, app.t);
-    // follows the projected quad when the layer is turned in 3D
-    Some((plan::layer_quad(&p, size, l.perspective), p.position, p))
+    let p = plan::pose_in(&app.scene, l, app.t);
+    if l.parent.is_none() {
+        // follows the projected quad when the layer is turned in 3D
+        return Some((plan::layer_quad(&p, size, l.perspective), p.position, p));
+    }
+    let (pf, _) = plan::parent_frame(&app.scene, l, app.t);
+    let quad = if plan::is_3d(&p) {
+        plan::layer_quad(&p, size, l.perspective).map(|q| pf.apply(q))
+    } else {
+        let m = plan::layer_to_canvas(&app.scene, l, &p, size, app.t);
+        [[0.0, 0.0], [size[0], 0.0], [size[0], size[1]], [0.0, size[1]]].map(|q| m.apply(q))
+    };
+    Some((quad, pf.apply(p.position), p))
 }
 
 /// The layer's own size, from the texture the last frame drew (or built now).
@@ -112,6 +141,8 @@ fn layer_size(app: &App, i: usize) -> Option<Vec2> {
     match &app.scene.layers[i].kind {
         cutout_core::LayerKind::Solid(s) => Some(s.size),
         cutout_core::LayerKind::Shape(s) => Some(s.box_size()),
+        cutout_core::LayerKind::Group(g) => Some(g.size),
+        cutout_core::LayerKind::Shader(s) => Some(s.size),
         _ => None,
     }
 }
@@ -237,8 +268,10 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
             if kind != Kind::Pan {
                 layer = app.selected.unwrap_or(layer);
             }
-            let l = &app.scene.layers[layer.min(app.scene.layers.len().saturating_sub(1))];
-            let p = plan::pose(l, app.t);
+            let li = layer.min(app.scene.layers.len().saturating_sub(1));
+            let (parent, to_local) = parent_maps(app, li);
+            let l = &app.scene.layers[li];
+            let p = plan::pose_in(&app.scene, l, app.t);
             app.stage.drag = Some(Drag {
                 kind,
                 layer,
@@ -249,8 +282,10 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                 start_scale: l.transform.scale.eval(app.t),
                 start_xy: l.transform.scale_xy.as_ref().map_or([1.0, 1.0], |s| s.eval(app.t)),
                 start_rot: l.transform.rotation.eval(app.t),
-                anchor_screen: view.to_screen(p.position),
+                anchor_screen: view.to_screen(parent.apply(p.position)),
                 start_pan: app.stage.pan,
+                parent,
+                to_local,
                 group: if kind == Kind::Move { group_of_selection(app, layer) } else { vec![] },
             });
         }
@@ -283,12 +318,14 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                     app.stage.guides = guides;
                 }
                 if d.group.is_empty() {
-                    let v = [round2(d.start_pos[0] + delta[0]), round2(d.start_pos[1] + delta[1])];
+                    // a child moves in its parent's frame
+                    let dl = d.to_local.apply_vec(delta);
+                    let v = [round2(d.start_pos[0] + dl[0]), round2(d.start_pos[1] + dl[1])];
                     app.scene.layers[d.layer].transform.position.set_at(t, v, eps, Ease::Smooth);
                 } else {
                     let group = d.group.clone();
-                    for (i, orig) in &group {
-                        offset_track(app, *i, orig, delta);
+                    for (i, orig, to_local) in &group {
+                        offset_track(app, *i, orig, to_local, delta);
                     }
                 }
                 app.edited();
@@ -399,14 +436,15 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
                     d[1] += step
                 }
             });
-            let group = group_of_selection(app, i);
+            let group = if d != [0.0, 0.0] { group_of_selection(app, i) } else { vec![] };
             if d != [0.0, 0.0] && !group.is_empty() {
-                for (j, orig) in &group {
-                    offset_track(app, *j, orig, d);
+                for (j, orig, to_local) in &group {
+                    offset_track(app, *j, orig, to_local, d);
                 }
                 app.edited();
             } else if d != [0.0, 0.0] {
                 let eps = app.frame_dt() * 0.5;
+                let d = parent_maps(app, i).1.apply_vec(d);
                 let tr = &mut app.scene.layers[i].transform.position;
                 let v = tr.eval(app.t);
                 tr.set_at(app.t, [v[0] + d[0], v[1] + d[1]], eps, Ease::Smooth);
@@ -587,13 +625,18 @@ fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 fn snap_move(app: &App, d: &Drag, delta: Vec2, thresh: f32) -> (Vec2, Vec<Guide>) {
     let (cw, ch) = (app.scene.width as f32, app.scene.height as f32);
     let Some(size) = layer_size(app, d.layer) else { return ([0.0, 0.0], vec![]) };
-    let mut p = d.start_pose;
-    p.position = [p.position[0] + delta[0], p.position[1] + delta[1]];
-    let pts = plan::layer_quad(&p, size, app.scene.layers[d.layer].perspective);
+    // the box where it started, on the canvas, moved by the canvas delta
+    let p = d.start_pose;
+    let pts = plan::layer_quad(&p, size, app.scene.layers[d.layer].perspective).map(|q| {
+        let c = d.parent.apply(q);
+        [c[0] + delta[0], c[1] + delta[1]]
+    });
+    let a = d.parent.apply(p.position);
+    let anchor = [a[0] + delta[0], a[1] + delta[1]];
     let (x0, x1) = (pts.iter().map(|q| q[0]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[0]).fold(f32::MIN, f32::max));
     let (y0, y1) = (pts.iter().map(|q| q[1]).fold(f32::MAX, f32::min), pts.iter().map(|q| q[1]).fold(f32::MIN, f32::max));
-    let xs = [p.position[0], (x0 + x1) / 2.0, x0, x1];
-    let ys = [p.position[1], (y0 + y1) / 2.0, y0, y1];
+    let xs = [anchor[0], (x0 + x1) / 2.0, x0, x1];
+    let ys = [anchor[1], (y0 + y1) / 2.0, y0, y1];
     let tx = [cw / 2.0, 0.0, cw];
     let ty = [ch / 2.0, 0.0, ch, ch * 0.8];
     let best = |vals: &[f32], targets: &[f32]| -> Option<(f32, f32)> {

@@ -407,7 +407,7 @@ fn key_nav<T: cutout_core::anim::Lerp + PartialEq>(ui: &mut egui::Ui, tr: &mut T
             }
             Some(_) => {}
             None => {
-                let v = tr.eval(t);
+                let v = tr.eval_keys(t); // the keys alone: an expression keeps working on top
                 if !animated && tr.keys[0].t == 0.0 && t > eps {
                     tr.keys[0].ease = Ease::Smooth;
                 }
@@ -427,11 +427,26 @@ pub(crate) fn field<'a>(v: &'a mut f32, speed: f64, prefix: &str) -> egui::DragV
 }
 
 pub(crate) fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>) -> bool {
+    row_f32_ex(ui, name, "", tr, t, eps, speed, range, None)
+}
+
+/// A keyframeable number row: ◀ ◆ ▶, the name (hover: `help`), ƒ, then the
+/// value (and a slider over `slider` if given), or the expression when it has one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn row_f32_ex(ui: &mut egui::Ui, name: &str, help: &str, tr: &mut Track<f32>, t: f32, eps: f32, speed: f64, range: std::ops::RangeInclusive<f32>, slider: Option<std::ops::RangeInclusive<f32>>) -> bool {
     let mut ch = false;
+    let mut errs = vec![];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ch |= key_nav(ui, tr, t, eps);
-        label(ui, name);
+        label_help(ui, name, help);
+        ch |= expr_toggle(ui, tr, t);
+        if tr.has_expr() {
+            let (c, e) = expr_fields(ui, tr, t);
+            ch |= c;
+            errs = e;
+            return;
+        }
         let mut v = tr.eval(t);
         let resp = ui.add_sized([86.0, 20.0], field(&mut v, speed, "").range(range.clone()));
         let mut moved = resp.changed();
@@ -440,21 +455,37 @@ pub(crate) fn row_f32(ui: &mut egui::Ui, name: &str, tr: &mut Track<f32>, t: f32
         }
         if name == "Opacity" {
             moved |= ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).changed();
+        } else if let Some(sl) = &slider {
+            ui.spacing_mut().slider_width = (ui.available_width() - 24.0).clamp(30.0, 90.0);
+            moved |= ui.add(egui::Slider::new(&mut v, sl.clone()).show_value(false).clamping(egui::SliderClamping::Never)).changed();
         }
         if moved {
             tr.set_at(t, v.clamp(*range.start(), *range.end()), eps, Ease::Smooth);
             ch = true;
         }
     });
+    expr_errors(ui, &errs);
     ch
 }
 
 pub(crate) fn row_vec2(ui: &mut egui::Ui, name: &str, tr: &mut Track<Vec2>, t: f32, eps: f32, speed: f64) -> bool {
+    row_vec2_ex(ui, name, "", tr, t, eps, speed)
+}
+
+pub(crate) fn row_vec2_ex(ui: &mut egui::Ui, name: &str, help: &str, tr: &mut Track<Vec2>, t: f32, eps: f32, speed: f64) -> bool {
     let mut ch = false;
+    let mut errs = vec![];
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ch |= key_nav(ui, tr, t, eps);
-        label(ui, name);
+        label_help(ui, name, help);
+        ch |= expr_toggle(ui, tr, t);
+        if tr.has_expr() {
+            let (c, e) = expr_fields(ui, tr, t);
+            ch |= c;
+            errs = e;
+            return;
+        }
         let mut v = tr.eval(t);
         let a = ui.add_sized([62.0, 20.0], field(&mut v[0], speed, "X  "));
         let b = ui.add_sized([62.0, 20.0], field(&mut v[1], speed, "Y  "));
@@ -463,7 +494,93 @@ pub(crate) fn row_vec2(ui: &mut egui::Ui, name: &str, tr: &mut Track<Vec2>, t: f
             ch = true;
         }
     });
+    expr_errors(ui, &errs);
     ch
+}
+
+/// The row label, with a tooltip when there is help text.
+fn label_help(ui: &mut egui::Ui, text: &str, help: &str) {
+    let r = ui.add_sized([LABEL_W, 20.0], egui::Label::new(RichText::new(text).color(T_SUBDUED).size(11.5)).truncate());
+    if !help.is_empty() {
+        r.on_hover_text(help);
+    }
+}
+
+/// A number as short expression text (no trailing zeros).
+fn num_text(v: f32) -> String {
+    let s = format!("{v:.3}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" { "0".into() } else { s.to_string() }
+}
+
+/// The ƒ button: on seeds an expression (the current value, or `value` when
+/// the track is keyed so the keys keep driving it); off drops the expression
+/// and leaves the keys.
+fn expr_toggle<T: cutout_core::anim::Lerp>(ui: &mut egui::Ui, tr: &mut Track<T>, t: f32) -> bool {
+    use cutout_core::expr::{ExprSrc, NumOrStr};
+    let on = tr.has_expr();
+    let col = if on { ACCENT } else { Color32::from_rgb(110, 118, 122) };
+    let tip = if on { "Expression (on): click to go back to the keyed value" } else { "Expression" };
+    if !ui.add(egui::Button::new(RichText::new("ƒ").size(13.0).italics().color(col)).frame(false).min_size(vec2(12.0, 20.0))).on_hover_text(tip).clicked() {
+        return false;
+    }
+    if on {
+        tr.set_expr(None);
+    } else {
+        let v = tr.eval(t);
+        let comp = |i: usize| if tr.is_animated() { "value".to_string() } else { num_text(v.comp(i)) };
+        let src = if T::dims() == 1 { ExprSrc::One(comp(0)) } else { ExprSrc::Many((0..T::dims()).map(|i| NumOrStr::Str(comp(i))).collect()) };
+        tr.set_expr(Some(src));
+    }
+    true
+}
+
+/// The expression's source (one field, or one per component), then its value
+/// at the playhead. Returns (changed, errors marked under their source).
+fn expr_fields<T: cutout_core::anim::Lerp + crate::keys::ValueText>(ui: &mut egui::Ui, tr: &mut Track<T>, t: f32) -> (bool, Vec<String>) {
+    use cutout_core::expr::{ExprSrc, NumOrStr};
+    let Some(e) = tr.expr.clone() else { return (false, vec![]) };
+    let mut ch = false;
+    let edit = |ui: &mut egui::Ui, s: &mut String, w: f32| ui.add(egui::TextEdit::singleline(s).code_editor().desired_width(w).hint_text("expression")).on_hover_text("t: scene time · lt: layer time · value: the keyed value · wiggle(f, a), noise(x), ...").changed();
+    match &e.src {
+        ExprSrc::One(src) => {
+            let mut s = src.clone();
+            if edit(ui, &mut s, 120.0) {
+                tr.set_expr(Some(ExprSrc::One(s)));
+                ch = true;
+            }
+        }
+        ExprSrc::Many(v) => {
+            let mut comps = v.clone();
+            let mut any = false;
+            for c in comps.iter_mut() {
+                let mut s = match c {
+                    NumOrStr::Str(s) => s.clone(),
+                    NumOrStr::Num(x) => num_text(*x),
+                };
+                if edit(ui, &mut s, 58.0) {
+                    *c = NumOrStr::Str(s);
+                    any = true;
+                }
+            }
+            if any {
+                tr.set_expr(Some(ExprSrc::Many(comps)));
+                ch = true;
+            }
+        }
+    }
+    ui.label(RichText::new(format!("= {}", tr.eval(t).text())).weak().monospace().size(10.5)).on_hover_text("Value at the playhead");
+    let errs = tr.expr.as_ref().map_or(vec![], |e| e.errors().into_iter().map(|(src, err)| err.marked(&src)).collect());
+    (ch, errs)
+}
+
+fn expr_errors(ui: &mut egui::Ui, errs: &[String]) {
+    for e in errs {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(e).color(Color32::from_rgb(220, 90, 80)).monospace().size(10.5));
+        });
+    }
 }
 
 /// A small knob: drag around it to rotate (shift snaps to 15°).
@@ -556,9 +673,14 @@ pub(crate) fn num(ui: &mut egui::Ui, name: &str, v: &mut f32, speed: f64) -> boo
 
 /// A collapsible inspector section with an icon and a small caps title.
 fn section<R>(ui: &mut egui::Ui, icon: &str, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    section_ex(ui, icon, title, true, add)
+}
+
+/// As `section`, closed at first unless `open`.
+fn section_ex<R>(ui: &mut egui::Ui, icon: &str, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     ui.add_space(2.0);
     let id = ui.make_persistent_id(("sec", title));
-    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
     let open = state.is_open();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
     let p = ui.painter();
@@ -600,8 +722,15 @@ pub fn inspector(app: &mut App, ctx: &egui::Context) {
                 let word = crate::words_edit::inspector(app, ui);
                 let changed = match app.selected {
                     _ if word => false,
-                    Some(i) if i < app.scene.layers.len() => layer_inspector(app, ui, i),
-                    _ => scene_inspector(app, ui),
+                    // expressions shown in the rows see this layer's lt and dur
+                    Some(i) if i < app.scene.layers.len() => {
+                        let sc = cutout_core::plan::layer_scope(&app.scene, &app.scene.layers[i], 0, 1);
+                        cutout_core::expr::with_scope(sc, || layer_inspector(app, ui, i))
+                    }
+                    _ => {
+                        let sc = cutout_core::expr::Scope { scene_dur: app.scene.duration, dur: app.scene.duration, fps: app.scene.fps, ..cutout_core::expr::scope() };
+                        cutout_core::expr::with_scope(sc, || scene_inspector(app, ui))
+                    }
                 };
                 if changed {
                     app.edited();
@@ -619,6 +748,16 @@ fn title_row(ui: &mut egui::Ui, icon: &str, col: Color32, add: impl FnOnce(&mut 
 }
 
 fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let before = fx_shape(&app.scene.post, 0);
+    let ch = scene_inspector_inner(app, ui);
+    if fx_shape(&app.scene.post, 0) != before {
+        app.tl.sel.clear();
+        app.tl.curve = None;
+    }
+    ch
+}
+
+fn scene_inspector_inner(app: &mut App, ui: &mut egui::Ui) -> bool {
     let t = app.t;
     let eps = app.frame_dt() * 0.5;
     let root = app.assets.root.clone();
@@ -679,6 +818,13 @@ fn scene_inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
         ch |= num(ui, "Grain fps", &mut s.effects.grain_fps, 0.5);
         ch |= num(ui, "Vignette", &mut s.effects.vignette, 0.01);
     });
+    section(ui, ph::MAGIC_WAND, "Post effects", |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new("Run over the whole frame, after every layer").color(T_SUBDUED).size(11.0));
+        });
+        ch |= crate::fx_ui::effects_ui(ui, &mut s.post, t, eps, "post");
+    });
     section(ui, ph::WAVEFORM, "Audio and words", |ui| {
         ch |= path_row(ui, ph::MUSIC_NOTES, "Audio", s.audio.as_ref().map(|a| a.path.clone()), &root, &["mp3", "wav", "m4a", "mp4", "aac"], |p| {
             s.audio = p.map(|path| scene::AudioRef { path, offset: 0.0 });
@@ -733,6 +879,10 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     let root = app.assets.root.clone();
     let taken: Vec<String> = app.scene.layers.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.id.clone()).collect();
     let track = app.scene.track_of(i);
+    let lsize = crate::fx_ui::layer_box(app, i);
+    let parents = crate::fx_ui::parent_candidates(&app.scene, i);
+    let mut reparent = None;
+    let before = fx_shape(&app.scene.layers[i].effects, app.scene.layers[i].mask.len());
     let l = &mut app.scene.layers[i];
     let mut ch = false;
     let col = crate::timeline::type_color(l).gamma_multiply(1.8);
@@ -806,6 +956,9 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             ch |= row_f32(ui, "Saturation", &mut g.saturation, t, eps, 0.01, 0.0..=4.0);
             ch |= row_f32(ui, "Tint", &mut g.tint, t, eps, 0.01, 0.0..=1.0);
             ch |= rgb_row(ui, "Tint color", &mut g.tint_color);
+            if l.sticker.is_some() {
+                ch |= switch(ui, &mut l.grade_before_sticker, "Grade before the sticker outline");
+            }
         }
     });
     section(ui, ph::STACK, "Look", |ui| {
@@ -842,6 +995,30 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         }
         ui.add_space(4.0);
         ch |= crate::shape_ui::blend_glow_ui(ui, l, t, eps);
+        let mut nearest = l.sampling == cutout_core::fx::Sampling::Nearest;
+        if switch(ui, &mut nearest, "Pixel art (nearest)") {
+            l.sampling = if nearest { cutout_core::fx::Sampling::Nearest } else { cutout_core::fx::Sampling::Linear };
+            ch = true;
+        }
+    });
+    section(ui, ph::MAGIC_WAND, "Effects", |ui| {
+        ch |= crate::fx_ui::effects_ui(ui, &mut l.effects, t, eps, "layer_fx");
+    });
+    section_ex(ui, ph::SELECTION, "Masks", !l.mask.is_empty() || l.matte.is_some(), |ui| {
+        ch |= crate::fx_ui::masks_ui(ui, &mut l.mask, lsize, t, eps);
+        ui.add_space(4.0);
+        ch |= crate::fx_ui::matte_ui(ui, &mut l.matte, &taken);
+    });
+    section_ex(ui, ph::TREE_STRUCTURE, "Parent and copies", l.parent.is_some() || l.repeat.is_some(), |ui| {
+        reparent = crate::fx_ui::parent_ui(ui, l.parent.as_deref(), &parents);
+        if l.parent.as_ref().map_or(false, |p| !parents.contains(p)) {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                ui.label(RichText::new(format!("{}  no layer \"{}\"", ph::WARNING, l.parent.as_deref().unwrap_or(""))).color(Color32::from_rgb(220, 90, 80)).size(11.0));
+            });
+        }
+        ui.add_space(4.0);
+        ch |= crate::fx_ui::repeat_ui(ui, &mut l.repeat, t, eps);
     });
     if let LayerKind::Baked(_) = &l.kind {
         section(ui, ph::SPEAKER_HIGH, "Sound", |ui| {
@@ -907,7 +1084,22 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             }
         });
     });
+    if let Some(p) = reparent {
+        crate::fx_ui::reparent(&mut app.scene, i, p, t);
+        ch = true;
+    }
+    if fx_shape(&app.scene.layers[i].effects, app.scene.layers[i].mask.len()) != before {
+        // effect and mask rows are by index: selected keys may point elsewhere now
+        app.tl.sel.clear();
+        app.tl.curve = None;
+    }
     ch
+}
+
+/// The effect kinds in order and the mask count (what the timeline's effect
+/// and mask rows are numbered by).
+fn fx_shape(fx: &[cutout_core::fx::Effect], masks: usize) -> (Vec<String>, usize) {
+    (fx.iter().map(|e| e.kind.clone()).collect(), masks)
 }
 
 fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::Path, t: f32, eps: f32) -> bool {
@@ -1052,6 +1244,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             if ui.button(format!("{}  Open this scene", ph::ARROW_SQUARE_OUT)).on_hover_text("Edit the nested scene (or double-click the clip)").clicked() {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("open_comp"), true));
             }
+            ch |= crate::fx_ui::comp_params_ui(ui, s, root, t, eps);
         }
         LayerKind::Adjustment(_) => {
             ui.label(RichText::new("Runs its effects over everything below it.").weak());

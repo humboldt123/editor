@@ -299,6 +299,9 @@ pub struct Layer {
     /// Apply `grade` to the picture before the sticker outline, so the white edge stays white.
     #[serde(default, skip_serializing_if = "is_false")]
     pub grade_before_sticker: bool,
+    /// Travel along a path (motes, comets): replaces the position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<crate::fx::Follow>,
     /// Fields this build doesn't know (notes, tool metadata), kept as written.
     #[serde(flatten, skip_serializing)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -307,7 +310,7 @@ pub struct Layer {
 /// Layer fields at the top level (not the kind's).
 const LAYER_FIELDS: &[&str] = &[
     "id", "transform", "in", "out", "sticker", "shadow", "grade", "blend", "glow", "wobble", "shake", "perspective", "edge_shade", "hidden", "locked", "track", "group", "audio", "effects", "mask", "matte", "repeat", "sampling",
-    "parent", "grade_before_sticker", "type",
+    "parent", "grade_before_sticker", "follow", "type",
 ];
 
 impl<'de> Deserialize<'de> for Layer {
