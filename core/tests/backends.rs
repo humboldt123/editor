@@ -16,7 +16,15 @@ fn cpu_and_gpu_agree_on_teacher() {
         eprintln!("no test scene at {} (set CUTOUT_TEST_SCENE): skipping", path.display());
         return;
     }
-    let scene = Scene::load(&path).unwrap();
+    let mut scene = Scene::load(&path).unwrap();
+    // grade every other layer so the color maths is compared too
+    for (i, l) in scene.layers.iter_mut().enumerate().filter(|(i, _)| i % 2 == 1) {
+        let mut g = cutout_core::scene::Grade::default();
+        g.tint = cutout_core::Track::constant(0.35);
+        g.saturation = cutout_core::Track::constant(if i % 4 == 1 { 0.2 } else { 1.6 });
+        g.contrast = cutout_core::Track::constant(1.2);
+        l.grade = Some(g);
+    }
     let mut assets = Assets::new(scene::find_root(&path));
     let Ok(mut gpu) = Gpu::headless() else {
         eprintln!("no GPU adapter: skipping the CPU/GPU comparison");

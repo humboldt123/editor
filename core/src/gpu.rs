@@ -18,7 +18,9 @@ struct DrawU {
     tex: [f32; 4],
     sh: [f32; 4],
     off: [f32; 4],
-    _pad: [[f32; 4]; 9], // to 256 bytes (dynamic offset alignment)
+    gr0: [f32; 4], // brightness, contrast, saturation, tint
+    gr1: [f32; 4], // tint rgb, 1 when graded
+    _pad: [[f32; 4]; 7], // to 256 bytes (dynamic offset alignment)
 }
 
 #[repr(C)]
@@ -342,7 +344,9 @@ impl Gpu {
                 tex: [it.tex.w as f32, it.tex.h as f32, it.lod, it.opacity],
                 sh: [0.0; 4],
                 off: [0.0, 0.0, ow, oh],
-                _pad: [[0.0; 4]; 9],
+                gr0: it.grade.map_or([1.0, 1.0, 1.0, 0.0], |g| [g[0], g[1], g[2], g[3]]),
+                gr1: it.grade.map_or([0.0; 4], |g| [g[4], g[5], g[6], 1.0]),
+                _pad: [[0.0; 4]; 7],
             };
             if let Some(s) = &it.shadow {
                 slots.push(DrawU { sh: [s.color[0], s.color[1], s.color[2], s.alpha], off: [s.offset[0], s.offset[1], ow, oh], ..base });

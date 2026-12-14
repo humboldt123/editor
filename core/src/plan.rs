@@ -155,6 +155,8 @@ pub struct DrawItem {
     /// Mip level to sample (fractional = blend two levels).
     pub lod: f32,
     pub shadow: Option<ShadowDraw>,
+    /// Layer color grade at this time (see scene::Grade::at).
+    pub grade: Option<[f32; 7]>,
 }
 
 pub struct FramePlan {
@@ -225,7 +227,7 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
             let off = view.apply_vec([s.dx, s.dy]);
             ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha }
         });
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow });
+        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity, shadow, grade: layer.grade.as_ref().and_then(|g| g.at(t)) });
     }
     let fx = &scene.effects;
     FramePlan {

@@ -26,7 +26,8 @@ torn-strip boxes and `{value}` counters) and `baked` (a PNG folder or a video
 file; video frames are pulled once into `renders/cache/baked/`). Every layer has
 keyframed position, scale, rotation, anchor, opacity and z, `in`/`out`, a
 timeline `track` and optional `group`, sticker outline, drop shadow, `wobble`
-and `shake`. Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
+and `shake`, and a `grade` (brightness, contrast, saturation, tint toward
+`tint_color`, all keyframeable, applied at draw time). Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
 hold in out inout smooth back` or `{"bezier": [x1, y1, x2, y2]}`; a key's ease
 shapes the move leaving it. Defined in `core/src/scene.rs` and `core/src/anim.rs`.
 

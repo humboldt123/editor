@@ -16,6 +16,10 @@ pub enum PropId {
     Value,
     Zoom,
     Focus,
+    Brightness,
+    Contrast,
+    Saturation,
+    Tint,
 }
 
 impl PropId {
@@ -30,6 +34,10 @@ impl PropId {
             PropId::Value => "Counter",
             PropId::Zoom => "Zoom",
             PropId::Focus => "Focus",
+            PropId::Brightness => "Brightness",
+            PropId::Contrast => "Contrast",
+            PropId::Saturation => "Saturation",
+            PropId::Tint => "Tint",
         }
     }
 }
@@ -139,6 +147,9 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
             v.push(PropId::Value);
         }
     }
+    if l.grade.is_some() {
+        v.extend([PropId::Brightness, PropId::Contrast, PropId::Saturation, PropId::Tint]);
+    }
     v
 }
 
@@ -171,6 +182,10 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
             LayerKind::Text(t) => t.value.as_ref()?,
             _ => return None,
         },
+        PropId::Brightness => &l.grade.as_ref()?.brightness,
+        PropId::Contrast => &l.grade.as_ref()?.contrast,
+        PropId::Saturation => &l.grade.as_ref()?.saturation,
+        PropId::Tint => &l.grade.as_ref()?.tint,
         _ => return None,
     })
 }
@@ -184,6 +199,13 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
         };
     }
     let l = s.layers.get_mut(layer)?;
+    match p {
+        PropId::Brightness => return Some(&mut l.grade.as_mut()?.brightness),
+        PropId::Contrast => return Some(&mut l.grade.as_mut()?.contrast),
+        PropId::Saturation => return Some(&mut l.grade.as_mut()?.saturation),
+        PropId::Tint => return Some(&mut l.grade.as_mut()?.tint),
+        _ => {}
+    }
     let tr = &mut l.transform;
     Some(match p {
         PropId::Position => &mut tr.position,

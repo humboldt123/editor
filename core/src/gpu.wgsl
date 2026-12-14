@@ -10,6 +10,8 @@ struct Draw {
     tex: vec4<f32>,  // tex w, tex h, lod, opacity
     sh: vec4<f32>,   // shadow rgb, shadow alpha
     off: vec4<f32>,  // offset x y (out px), out w, out h
+    gr0: vec4<f32>,  // brightness, contrast, saturation, tint amount
+    gr1: vec4<f32>,  // tint rgb, 1 when graded
 };
 
 @group(0) @binding(0) var<uniform> d: Draw;
@@ -33,7 +35,15 @@ fn tex_uv(pos: vec2<f32>) -> vec2<f32> {
 
 @fragment
 fn fs_layer(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), d.tex.z);
+    var s = textureSampleLevel(t_color, samp, tex_uv(pos.xy), d.tex.z);
+    if (d.gr1.w > 0.0 && s.a > 0.0) {
+        // same maths as scene::grade_rgb, on straight alpha
+        var c = (s.rgb / s.a * d.gr0.x - 0.5) * d.gr0.y + 0.5;
+        let l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        c = vec3(l) + (c - vec3(l)) * d.gr0.z;
+        c = clamp(mix(c, d.gr1.rgb, d.gr0.w), vec3(0.0), vec3(1.0));
+        s = vec4(c * s.a, s.a);
+    }
     return s * d.tex.w;
 }
 

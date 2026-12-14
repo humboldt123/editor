@@ -160,6 +160,9 @@ pub struct Layer {
     pub sticker: Option<Sticker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow: Option<Shadow>,
+    /// Color applied at draw time, so it can be keyed (flash red, drain to grey).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<Grade>,
     /// Sine wobble added on top of the keyframes (the kit's idle bob and sway).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wobble: Vec<Wobble>,
@@ -353,6 +356,52 @@ pub struct Transform {
     #[serde(default = "zero_track")]
     pub z: Track<f32>,
 }
+/// Per-layer color: brightness and contrast, saturation (0 = grey), and a mix
+/// toward `tint_color` (0..1; subliminal's `tinted()`). All keyframeable.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Grade {
+    #[serde(default = "one_track")]
+    pub brightness: Track<f32>,
+    #[serde(default = "one_track")]
+    pub contrast: Track<f32>,
+    #[serde(default = "one_track")]
+    pub saturation: Track<f32>,
+    #[serde(default = "zero_track")]
+    pub tint: Track<f32>,
+    #[serde(default = "tint_red")]
+    pub tint_color: [u8; 3],
+}
+fn tint_red() -> [u8; 3] {
+    [214, 40, 40]
+}
+impl Default for Grade {
+    fn default() -> Self {
+        Grade { brightness: one_track(), contrast: one_track(), saturation: one_track(), tint: zero_track(), tint_color: tint_red() }
+    }
+}
+impl Grade {
+    /// [brightness, contrast, saturation, tint, r, g, b] at t, or None when it changes nothing.
+    pub fn at(&self, t: f32) -> Option<[f32; 7]> {
+        let v = [self.brightness.eval(t), self.contrast.eval(t), self.saturation.eval(t), self.tint.eval(t).clamp(0.0, 1.0)];
+        if (v[0] - 1.0).abs() < 1e-4 && (v[1] - 1.0).abs() < 1e-4 && (v[2] - 1.0).abs() < 1e-4 && v[3] < 1e-4 {
+            return None;
+        }
+        let c = self.tint_color.map(|x| x as f32 / 255.0);
+        Some([v[0], v[1], v[2], v[3], c[0], c[1], c[2]])
+    }
+}
+
+/// Apply a grade to straight-alpha rgb in 0..1 (the GPU shader does the same).
+pub fn grade_rgb(c: [f32; 3], g: &[f32; 7]) -> [f32; 3] {
+    let mut c = c.map(|x| ((x * g[0]) - 0.5) * g[1] + 0.5);
+    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    for (i, x) in c.iter_mut().enumerate() {
+        *x = l + (*x - l) * g[2];
+        *x = (*x * (1.0 - g[3]) + g[4 + i] * g[3]).clamp(0.0, 1.0);
+    }
+    c
+}
+
 fn one_track() -> Track<f32> {
     Track::constant(1.0)
 }

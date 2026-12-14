@@ -741,6 +741,20 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
     });
+    section(ui, ph::PALETTE, "Color", |ui| {
+        let mut on = l.grade.is_some();
+        if switch(ui, &mut on, "Color grade") {
+            l.grade = on.then(cutout_core::scene::Grade::default);
+            ch = true;
+        }
+        if let Some(g) = &mut l.grade {
+            ch |= row_f32(ui, "Brightness", &mut g.brightness, t, eps, 0.01, 0.0..=4.0);
+            ch |= row_f32(ui, "Contrast", &mut g.contrast, t, eps, 0.01, 0.0..=4.0);
+            ch |= row_f32(ui, "Saturation", &mut g.saturation, t, eps, 0.01, 0.0..=4.0);
+            ch |= row_f32(ui, "Tint", &mut g.tint, t, eps, 0.01, 0.0..=1.0);
+            ch |= rgb_row(ui, "Tint color", &mut g.tint_color);
+        }
+    });
     section(ui, ph::STACK, "Look", |ui| {
         let mut st = l.sticker.is_some();
         if switch(ui, &mut st, "Sticker outline") {

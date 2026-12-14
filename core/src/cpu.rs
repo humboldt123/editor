@@ -176,6 +176,14 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                     if a <= 0.0 {
                         continue;
                     }
+                    let mut s = s;
+                    if let Some(g) = &it.grade {
+                        let sa = s[3].max(1e-6);
+                        let c = crate::scene::grade_rgb([s[0] / sa, s[1] / sa, s[2] / sa], g);
+                        for k in 0..3 {
+                            s[k] = c[k] * sa;
+                        }
+                    }
                     let d = &mut row[x];
                     for c in 0..3 {
                         d[c] = s[c] / 255.0 * op + d[c] * (1.0 - a);
