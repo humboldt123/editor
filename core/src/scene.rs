@@ -1172,12 +1172,15 @@ impl Scene {
     }
 }
 
-/// The repo root: the nearest ancestor holding both assets/ and scripts/.
+/// The asset root scene paths are relative to: the nearest ancestor with
+/// assets/ and scripts/ (a repo), library.json or project.json.
 pub fn find_root(start: &Path) -> PathBuf {
     let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     let mut p: Option<&Path> = Some(if start.is_file() { start.parent().unwrap() } else { &start });
     while let Some(d) = p {
-        if d.join("assets").is_dir() && d.join("scripts").is_dir() {
+        // a repo (assets + scripts), a workspace or standalone project with
+        // its own library, or a project made by the editor with its own assets
+        if d.join("assets").is_dir() && (d.join("scripts").is_dir() || d.join(crate::library::FILE_NAME).is_file() || d.join(crate::project::MANIFEST).is_file()) {
             return d.to_path_buf();
         }
         p = d.parent();

@@ -10,6 +10,8 @@
 //!   cutout library <scene.json>
 //!   cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [-o sheet.png]
 //!   cutout new component <name>
+//!   cutout cover <project-dir|cover.json> [-o out.png] [--scale s]
+//!   cutout projects [editing-root] [--thumbs]
 
 use anyhow::{anyhow, bail, Context, Result};
 use cutout_core::{plan, scene, Assets, LayerKind, Scene};
@@ -38,6 +40,12 @@ const USAGE: &str = "usage:
                                              JSON (colors [r,g,b,a] or keys) or text
   cutout new component <name> [--dir d]      start a component file (default: the project's
                                              scripts/cutout/components/, else ./components/)
+  cutout cover <project-dir|cover.json> [-o out.png] [--scale s]
+                                             render a project's cover (its one-frame cover.json) to PNG;
+                                             default renders/cutout/<name>_cover.png
+  cutout projects [editing-root] [--thumbs]  list workspaces and projects (default ~/Documents/Editing);
+                                             --thumbs renders the project browser's cover thumbnails
+                                             (cached in <root>/renders/cache/covers/)
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
   --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
@@ -109,6 +117,8 @@ fn run() -> Result<()> {
         Some("detach-audio") if a.pos.len() >= 3 => detach_audio(&a),
         Some("preview") if a.pos.len() >= 2 => preview(&a),
         Some("new") if a.pos.len() == 3 && a.pos[1] == "component" => new_component(&a),
+        Some("cover") if a.pos.len() >= 2 => cover(&a),
+        Some("projects") if a.pos.len() <= 2 => projects(&a),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -781,6 +791,76 @@ fn new_component(a: &Args) -> Result<()> {
     std::fs::write(&path, cutout_core::component::scaffold(name))?;
     println!("{}", path.display());
     eprintln!("next: cutout preview {} --frames 8 -o /tmp/{slug}.png", path.display());
+    Ok(())
+}
+
+fn cover(a: &Args) -> Result<()> {
+    use cutout_core::project::{Project, COVER};
+    let (pos, out) = out_path(a);
+    let target = PathBuf::from(&pos[1]);
+    // a project folder, its timeline, or any cover-like scene file
+    let (file, default_out) = match Project::of(&target) {
+        Some(p) if target.is_dir() || target == p.cover || target == p.timeline => (p.cover.clone(), p.cover_export_path()),
+        _ if target.is_file() => (target.clone(), target.with_extension("png")),
+        _ => bail!("no project at {} (a folder with <name>.json or project.json)", target.display()),
+    };
+    if !file.is_file() {
+        bail!("{} has no {COVER}", target.display());
+    }
+    let out = if out == target { default_out } else { out };
+    let scale = a.num("scale")?.unwrap_or(1.0);
+    let t0 = Instant::now();
+    let scene = Scene::load(&file)?;
+    let mut assets = Assets::new(scene::find_root(&file));
+    let (img, errs) = cutout_core::render_still(&scene, &mut assets, 0.0, scale);
+    for e in &errs {
+        eprintln!("warning: {e}");
+    }
+    if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d)?;
+    }
+    img.save(&out).with_context(|| format!("writing {}", out.display()))?;
+    eprintln!("wrote {} ({}x{}) in {:.0} ms", out.display(), img.width(), img.height(), t0.elapsed().as_secs_f64() * 1000.0);
+    Ok(())
+}
+
+fn projects(a: &Args) -> Result<()> {
+    use cutout_core::project::{self, GroupKind};
+    let root = match a.pos.get(1) {
+        Some(r) => PathBuf::from(r),
+        None => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents/Editing"),
+    };
+    let root = std::fs::canonicalize(&root).with_context(|| format!("{}", root.display()))?;
+    for w in project::scan(&root) {
+        let kind = match w.kind {
+            GroupKind::Workspace => "workspace",
+            GroupKind::Folder => "folder",
+        };
+        println!("{}  ({kind}, {})", w.name, w.dir.display());
+        if let Some(l) = &w.library {
+            println!("  library {}", l.strip_prefix(&w.dir).unwrap_or(l).display());
+        }
+        for p in &w.projects {
+            println!(
+                "  {:<22} {:>5}  {}x{}  {}{}{}  {}",
+                p.name,
+                project::duration_label(p.duration),
+                p.width,
+                p.height,
+                if p.has_cover() { "cover" } else { "no cover" },
+                if p.standalone() { ", standalone" } else { "" },
+                if p.has_manifest { ", project.json" } else { "" },
+                p.dir.strip_prefix(&root).unwrap_or(&p.dir).display()
+            );
+            if a.has("thumbs") {
+                let t0 = Instant::now();
+                match project::thumbnail(p, project::THUMB_PX) {
+                    Ok(f) => println!("    thumbnail {} ({:.0} ms)", f.display(), t0.elapsed().as_secs_f64() * 1000.0),
+                    Err(e) => println!("    thumbnail failed: {e:#}"),
+                }
+            }
+        }
+    }
     Ok(())
 }
 

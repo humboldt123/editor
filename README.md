@@ -22,8 +22,54 @@ cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto
 cutout library scene.json                 # the shelves and parts the Insert panel shows
 cutout preview scene-or-component.json [--params k=v …] [--times 0,1,2 | --frames 8] -o sheet.png   # contact sheet
 cutout new component "Progress ring"      # scaffold scripts/cutout/components/progress_ring.json
-cutout-editor scene.json
+cutout cover <project-dir|cover.json> [-o out.png] [--scale s]   # the project's cover; default renders/cutout/<name>_cover.png
+cutout projects [editing-root] [--thumbs] # workspaces and projects under ~/Documents/Editing (--thumbs: render the browser's thumbnails)
+cutout-editor [scene.json | project-folder]   # no argument: the project browser
 ```
+
+## Projects and workspaces
+
+The editor's project browser (on launch without a scene, ⌘O, or the folder
+button) scans an editing folder, `~/Documents/Editing` by default (click the
+path in the browser to change it; kept in `~/Library/Application
+Support/cutout/settings.json` with the recent list). Defined in
+`core/src/project.rs`.
+
+- A **project** is a folder holding a timeline named after it
+  (`subliminal/subliminal.json`), or a `project.json` manifest naming one
+  (`{"name", "timeline", "cover", "created"}`, written for projects made in the
+  editor; the reels don't need one). It may have `cover.json`, `inserts/` and
+  its own `assets/`.
+- A **workspace** is a folder whose projects share assets and a library: it has
+  `library.json` (top level, or `scripts/cutout/library.json` as the reels repo
+  keeps it) or `assets/` + `scripts/`. Its projects are cards in one section;
+  "New project…" makes one in `scripts/cutout/scenes/<slug>/` (or the workspace
+  top when it has no scenes folder): `<slug>.json`, empty `<slug>_words.json`
+  with a captions layer bound to the scene's words, `cover.json`, `inserts/`.
+- A **standalone** project (a vlog) has its own `assets/` and `library.json`:
+  it is its own asset root (`scene::find_root` stops at a folder with `assets/`
+  and `scripts/`, `library.json` or `project.json`) and its library wins over any
+  workspace around it. Projects not in a workspace are grouped by their folder
+  (`vlogs/`). "New standalone project…" makes `assets/{footage,images,backdrops,sfx,music}`,
+  `parts/`, a library with those shelves, the timeline and a cover.
+- Templates: vertical reel 1080×1920, horizontal video 1920×1080, square; 30 fps.
+- The scan goes six folders deep and skips hidden folders, `renders`, `takes`,
+  `assets`, `inserts`, `parts`, `components`, `node_modules`.
+
+**Covers.** Every card shows the project's cover: `cover.json` rendered small on
+the CPU off the UI thread and cached in `<root>/renders/cache/covers/<slug>_<hash>.png`,
+the hash covering cover.json and the mtimes of every file it names (so editing
+an image it uses re-renders it); without a cover, the timeline's middle frame.
+In the editor, the **Timeline | Cover** tabs in the toolbar switch the stage to
+the cover, a one-frame scene edited with the same tools (layers, inspector,
+Insert panel, components; made from a title template if missing). Over it the
+stage shades what Instagram's profile grid crops away (3:4, 1080×1440 centered)
+and dashes the feed's 4:5; wide covers get YouTube's duration-badge corner. The
+menu next to the tabs has **Cover from frame** (the timeline's layers on screen
+at the playhead, retimed so the cover's frame is that frame, keys kept;
+undoable) and **Export cover…** (full-size PNG at
+`renders/cutout/<name>_cover.png`, next to the video; Export does the same in
+the Cover tab). `cutout-editor path/to/cover.json` opens straight into the tab.
 
 ## Scene format
 

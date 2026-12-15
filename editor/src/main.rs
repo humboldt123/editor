@@ -1,6 +1,8 @@
 //! cutout-editor: drag, keyframe and time cutout scenes on the GPU.
 //!
-//!   cutout-editor [scene.json]
+//!   cutout-editor [scene.json | project-folder]
+//!
+//! Without a scene it opens the project browser.
 
 mod ai;
 mod audio;
@@ -13,6 +15,7 @@ mod keys;
 mod overlay;
 mod words_edit;
 mod panels;
+mod projects;
 mod proxy;
 mod shape_ui;
 mod stage;
@@ -95,6 +98,8 @@ pub struct App {
     pub comp_trail: Vec<PathBuf>,
     /// The Insert panel (⌘I): media shelves, parts, effects.
     pub insert: insert::InsertState,
+    /// The project browser (⌘O) and the Cover tab.
+    pub browser: projects::Browser,
     /// CUTOUT_AUTOPLAY: start playing once the scene has loaded.
     autoplay: bool,
     /// CUTOUT_QUIT_AFTER: close the window at this time.
@@ -203,6 +208,7 @@ impl App {
             transcript: None,
             comp_trail: vec![],
             insert: Default::default(),
+            browser: Default::default(),
             autoplay: diag::autoplay(),
             quit_at: diag::quit_after().map(|s| Instant::now() + Duration::from_secs_f32(s)),
             stats: Default::default(),
@@ -212,8 +218,25 @@ impl App {
             proxies: Default::default(),
             proxy_scan: None,
         };
-        if let Some(p) = arg {
-            app.open(&p);
+        match arg {
+            Some(p) => {
+                // a project folder opens its timeline
+                let p = match cutout_core::project::Project::of(&p).filter(|_| p.is_dir()) {
+                    Some(pr) => pr.timeline,
+                    None => p,
+                };
+                app.open(&p);
+                if let Some(pr) = cutout_core::project::Project::of(&p) {
+                    let canon = |x: &Path| std::fs::canonicalize(x).unwrap_or(x.to_path_buf());
+                    if canon(&pr.timeline) == canon(&p) {
+                        app.browser.remember(&pr.timeline);
+                    } else if canon(&pr.cover) == canon(&p) {
+                        // a project's cover.json opens in the Cover tab
+                        app.browser.cover = Some(projects::CoverMode { timeline: pr.timeline.clone(), cover: p.clone(), t: 0.0 });
+                    }
+                }
+            }
+            None => app.browser.show(),
         }
         app
     }
@@ -664,6 +687,11 @@ impl eframe::App for App {
                 ctx.request_repaint_after(q - Instant::now());
             }
         }
+        projects::poll(self, ctx);
+        if self.browser.open {
+            projects::browser(self, ctx);
+            return;
+        }
 
         if self.assets.collect() {
             self.drawn = None;
@@ -839,7 +867,7 @@ impl App {
     }
 
     fn keyboard(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() || self.browser.open {
             return;
         }
         use egui::{Key, Modifiers};
@@ -881,7 +909,7 @@ impl App {
             self.save();
         }
         if open {
-            self.open_dialog();
+            self.browser.show();
         }
         if play {
             self.toggle_play();
@@ -914,6 +942,9 @@ impl App {
 
     /// Render the scene as it is in the editor (saved or not) with `cutout render`.
     pub fn start_export(&mut self) {
+        if projects::in_cover(self) {
+            return projects::export_cover(self);
+        }
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or("untitled".into(), |s| s.to_string_lossy().to_string());
         let dir = self.assets.root.join("renders/cutout");
         let _ = std::fs::create_dir_all(&dir);
