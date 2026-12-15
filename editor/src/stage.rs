@@ -201,9 +201,13 @@ pub fn stage(app: &mut App, ui: &mut egui::Ui) {
     if let Some(id) = app.tex_id {
         painter.image(id, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
-    if app.show_safe {
+    // covers show without the app's chrome (the profile grid has none): just the crop guide
+    if app.show_safe && !crate::projects::in_cover(app) {
         let title = app.path.as_ref().and_then(|p| p.file_stem()).map_or("Untitled".to_string(), |s| s.to_string_lossy().replace('_', " "));
         crate::overlay::draw(&painter, view.rect, app.overlay, (cw, ch), "vishnusreels", &title, app.t, app.scene.duration);
+    }
+    if crate::projects::in_cover(app) {
+        crate::projects::cover_guide(&painter, view.rect, (cw, ch));
     }
 
     // ------------------------------------------------ input
