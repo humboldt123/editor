@@ -214,6 +214,7 @@ enum Func {
     Fbm,
     Rand,
     NpRand,
+    NpNormal,
     Wiggle,
     Linear,
     Prog,
@@ -266,6 +267,7 @@ const FUNCS: &[(&str, Func, usize, usize)] = &[
     ("fbm", Func::Fbm, 1, 4),
     ("rand", Func::Rand, 0, 4),
     ("nprand", Func::NpRand, 1, 2),
+    ("npnormal", Func::NpNormal, 1, 4),
     ("wiggle", Func::Wiggle, 2, 4),
     ("linear", Func::Linear, 5, 5),
     ("prog", Func::Prog, 3, 3),
@@ -776,8 +778,12 @@ fn call(f: Func, a: &[f64], vars: &Vars, s: Option<&dyn Sampler>) -> f64 {
         Func::Rand => rand(a),
         Func::NpRand => {
             // np.random.default_rng(seed).random(k + 1)[k]
-            let k = a.get(1).copied().unwrap_or(0.0).clamp(0.0, 4096.0) as usize;
-            np_uniforms(x.max(0.0) as u64, k + 1)[k]
+            np_uniform_at(x.max(0.0) as u64, a.get(1).copied().unwrap_or(0.0).max(0.0) as u64)
+        }
+        Func::NpNormal => {
+            // np.random.default_rng(seed).normal(mu, sigma, k + 1)[k]
+            let z = np_normal_at(x.max(0.0) as u64, a.get(1).copied().unwrap_or(0.0).max(0.0) as u64);
+            a.get(2).copied().unwrap_or(0.0) + a.get(3).copied().unwrap_or(1.0) * z
         }
         Func::Wiggle => {
             // amp * smooth noise at freq Hz; each vector component (and seed) wanders on its own
@@ -922,11 +928,76 @@ impl ExprSrc {
     /// `"[x, y]"` in one string becomes one expression per component.
     pub fn normalized(self) -> ExprSrc {
         match self {
-            ExprSrc::One(s) => match split_list(&s) {
+            ExprSrc::One(s) => match vec_parts(&s) {
                 Some(parts) => ExprSrc::Many(parts.into_iter().map(|p| p.parse::<f32>().map(NumOrStr::Num).unwrap_or(NumOrStr::Str(p))).collect()),
                 None => ExprSrc::One(s),
             },
             m => m,
+        }
+    }
+}
+
+/// A vector expression's components: `"[a, b]"`, or a ternary with vector
+/// branches (`"c ? [a, b] : [d, e]"` -> `["(c) ? (a) : (d)", …]`, a scalar
+/// branch counting for every component), nested and in parentheses too.
+fn vec_parts(s: &str) -> Option<Vec<String>> {
+    let s = s.trim();
+    if let Some(p) = split_list(s) {
+        return Some(p);
+    }
+    // the top-level `?` and its `:`
+    let (mut depth, mut q, mut colon, mut nest) = (0i32, None, None, 0);
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '?' if depth == 0 => {
+                if q.is_none() {
+                    q = Some(i);
+                } else {
+                    nest += 1;
+                }
+            }
+            ':' if depth == 0 && q.is_some() => {
+                if nest == 0 {
+                    colon = Some(i);
+                    break;
+                }
+                nest -= 1;
+            }
+            _ => {}
+        }
+    }
+    match (q, colon) {
+        (Some(q), Some(c)) => {
+            let (cond, a, b) = (s[..q].trim(), s[q + 1..c].trim(), s[c + 1..].trim());
+            let (va, vb) = (vec_parts(a), vec_parts(b));
+            let n = match (&va, &vb) {
+                (Some(x), Some(y)) if x.len() != y.len() => return None,
+                (Some(x), _) => x.len(),
+                (_, Some(y)) => y.len(),
+                _ => return None,
+            };
+            let pick = |v: &Option<Vec<String>>, whole: &str, i: usize| v.as_ref().map_or(whole.to_string(), |v| v[i].clone());
+            Some((0..n).map(|i| format!("({cond}) ? ({}) : ({})", pick(&va, a, i), pick(&vb, b, i))).collect())
+        }
+        _ => {
+            // "( … )" around the whole thing
+            let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+            let mut d = 0i32;
+            for ch in inner.chars() {
+                match ch {
+                    '(' => d += 1,
+                    ')' => {
+                        d -= 1;
+                        if d < 0 {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            vec_parts(inner)
         }
     }
 }
@@ -1250,69 +1321,178 @@ mod tests {
 // numpy's default_rng (SeedSequence + PCG64), so per-frame jitter ported from
 // the Python kits lands on the same numbers.
 
-/// The first `n` values of `np.random.default_rng(seed).random()` (uniform 0..1).
-pub fn np_uniforms(seed: u64, n: usize) -> Vec<f64> {
-    const INIT_A: u32 = 0x43b0d7e5;
-    const MULT_A: u32 = 0x931e8875;
-    const INIT_B: u32 = 0x8b51f9dd;
-    const MULT_B: u32 = 0x58f38ded;
-    const MIX_L: u32 = 0xca01f9dd;
-    const MIX_R: u32 = 0x4973f715;
-    let hashmix = |v: u32, h: &mut u32| {
-        let mut v = v ^ *h;
-        *h = h.wrapping_mul(MULT_A);
-        v = v.wrapping_mul(*h);
-        v ^ (v >> 16)
-    };
-    let mix = |x: u32, y: u32| {
-        let r = MIX_L.wrapping_mul(x).wrapping_sub(MIX_R.wrapping_mul(y));
-        r ^ (r >> 16)
-    };
-    // the seed as little-endian 32-bit words
-    let entropy: Vec<u32> = if seed >> 32 == 0 { vec![seed as u32] } else { vec![seed as u32, (seed >> 32) as u32] };
-    let mut pool = [0u32; 4];
-    let mut h = INIT_A;
-    for i in 0..4 {
-        pool[i] = hashmix(entropy.get(i).copied().unwrap_or(0), &mut h);
+/// numpy's `default_rng(seed)` bit generator: PCG64 seeded through SeedSequence.
+#[derive(Clone, Copy, Debug)]
+pub struct NpRng {
+    state: u128,
+    inc: u128,
+}
+
+const PCG_MULT: u128 = (2549297995355413924u128 << 64) + 4865540595714422341u128;
+
+impl NpRng {
+    pub fn new(seed: u64) -> NpRng {
+        const INIT_A: u32 = 0x43b0d7e5;
+        const MULT_A: u32 = 0x931e8875;
+        const INIT_B: u32 = 0x8b51f9dd;
+        const MULT_B: u32 = 0x58f38ded;
+        const MIX_L: u32 = 0xca01f9dd;
+        const MIX_R: u32 = 0x4973f715;
+        let hashmix = |v: u32, h: &mut u32| {
+            let mut v = v ^ *h;
+            *h = h.wrapping_mul(MULT_A);
+            v = v.wrapping_mul(*h);
+            v ^ (v >> 16)
+        };
+        let mix = |x: u32, y: u32| {
+            let r = MIX_L.wrapping_mul(x).wrapping_sub(MIX_R.wrapping_mul(y));
+            r ^ (r >> 16)
+        };
+        // the seed as little-endian 32-bit words
+        let entropy: Vec<u32> = if seed >> 32 == 0 { vec![seed as u32] } else { vec![seed as u32, (seed >> 32) as u32] };
+        let mut pool = [0u32; 4];
+        let mut h = INIT_A;
+        for i in 0..4 {
+            pool[i] = hashmix(entropy.get(i).copied().unwrap_or(0), &mut h);
+        }
+        for s in 0..4 {
+            for d in 0..4 {
+                if s != d {
+                    pool[d] = mix(pool[d], hashmix(pool[s], &mut h));
+                }
+            }
+        }
+        for e in entropy.iter().skip(4) {
+            for d in 0..4 {
+                pool[d] = mix(pool[d], hashmix(*e, &mut h));
+            }
+        }
+        // generate_state(4, uint64)
+        let mut hb = INIT_B;
+        let mut words = [0u32; 8];
+        for (i, w) in words.iter_mut().enumerate() {
+            let mut v = pool[i % 4] ^ hb;
+            hb = hb.wrapping_mul(MULT_B);
+            v = v.wrapping_mul(hb);
+            *w = v ^ (v >> 16);
+        }
+        let st: Vec<u64> = (0..4).map(|k| words[2 * k] as u64 | (words[2 * k + 1] as u64) << 32).collect();
+        let initstate = (st[0] as u128) << 64 | st[1] as u128;
+        let initseq = (st[2] as u128) << 64 | st[3] as u128;
+        let inc = (initseq << 1) | 1;
+        let mut state: u128 = 0;
+        state = state.wrapping_mul(PCG_MULT).wrapping_add(inc);
+        state = state.wrapping_add(initstate);
+        state = state.wrapping_mul(PCG_MULT).wrapping_add(inc);
+        NpRng { state, inc }
     }
-    for s in 0..4 {
-        for d in 0..4 {
-            if s != d {
-                pool[d] = mix(pool[d], hashmix(pool[s], &mut h));
+    /// `bit_generator.random_raw()`.
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_mul(PCG_MULT).wrapping_add(self.inc);
+        let x = ((self.state >> 64) as u64) ^ (self.state as u64);
+        x.rotate_right((self.state >> 122) as u32)
+    }
+    /// `random()`: uniform in [0, 1).
+    pub fn next_double(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 * (1.0 / 9007199254740992.0)
+    }
+    /// Skip `delta` 64-bit outputs (PCG jump-ahead, O(log delta); numpy's `advance`).
+    pub fn advance(&mut self, mut delta: u128) {
+        let (mut cur_mult, mut cur_plus) = (PCG_MULT, self.inc);
+        let (mut acc_mult, mut acc_plus) = (1u128, 0u128);
+        while delta > 0 {
+            if delta & 1 == 1 {
+                acc_mult = acc_mult.wrapping_mul(cur_mult);
+                acc_plus = acc_plus.wrapping_mul(cur_mult).wrapping_add(cur_plus);
+            }
+            cur_plus = cur_mult.wrapping_add(1).wrapping_mul(cur_plus);
+            cur_mult = cur_mult.wrapping_mul(cur_mult);
+            delta >>= 1;
+        }
+        self.state = acc_mult.wrapping_mul(self.state).wrapping_add(acc_plus);
+    }
+    /// `standard_normal()`: numpy's ziggurat on doubles (draws a variable
+    /// number of outputs, so the k-th normal needs the k before it).
+    pub fn next_normal(&mut self) -> f64 {
+        use crate::npzig::{FI_BITS, KI, WI_BITS};
+        const R: f64 = 3.6541528853610087963519472518;
+        const INV_R: f64 = 0.27366123732975827203338247596;
+        loop {
+            let r = self.next_u64();
+            let idx = (r & 0xff) as usize;
+            let r = r >> 8;
+            let sign = r & 1;
+            let rabs = (r >> 1) & 0x000f_ffff_ffff_ffff;
+            let mut x = rabs as f64 * f64::from_bits(WI_BITS[idx]);
+            if sign & 1 == 1 {
+                x = -x;
+            }
+            if rabs < KI[idx] {
+                return x;
+            }
+            if idx == 0 {
+                loop {
+                    let xx = -INV_R * (-self.next_double()).ln_1p();
+                    let yy = -(-self.next_double()).ln_1p();
+                    if yy + yy > xx * xx {
+                        return if (rabs >> 8) & 1 == 1 { -(R + xx) } else { R + xx };
+                    }
+                }
+            } else {
+                let (f0, f1) = (f64::from_bits(FI_BITS[idx - 1]), f64::from_bits(FI_BITS[idx]));
+                if (f0 - f1) * self.next_double() + f1 < (-0.5 * x * x).exp() {
+                    return x;
+                }
             }
         }
     }
-    for e in entropy.iter().skip(4) {
-        for d in 0..4 {
-            pool[d] = mix(pool[d], hashmix(*e, &mut h));
+}
+
+/// The first `n` values of `np.random.default_rng(seed).random()` (uniform 0..1).
+pub fn np_uniforms(seed: u64, n: usize) -> Vec<f64> {
+    let mut r = NpRng::new(seed);
+    (0..n).map(|_| r.next_double()).collect()
+}
+
+/// `np.random.default_rng(seed).random(k + 1)[k]`, for any k (jumps ahead).
+pub fn np_uniform_at(seed: u64, k: u64) -> f64 {
+    thread_local! {
+        static INIT: std::cell::RefCell<std::collections::HashMap<u64, NpRng>> = Default::default();
+    }
+    let mut r = INIT.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() > 256 {
+            c.clear();
         }
+        *c.entry(seed).or_insert_with(|| NpRng::new(seed))
+    });
+    r.advance(k as u128);
+    r.next_double()
+}
+
+/// Most normals kept per seed (`npnormal` indexes past this give NaN).
+pub const NP_NORMAL_MAX: u64 = 1 << 25;
+
+/// `np.random.default_rng(seed).standard_normal(k + 1)[k]`. The draws are
+/// generated in order and kept per seed (a few seeds at a time).
+pub fn np_normal_at(seed: u64, k: u64) -> f64 {
+    if k >= NP_NORMAL_MAX {
+        return f64::NAN;
     }
-    // generate_state(4, uint64)
-    let mut hb = INIT_B;
-    let mut words = [0u32; 8];
-    for (i, w) in words.iter_mut().enumerate() {
-        let mut v = pool[i % 4] ^ hb;
-        hb = hb.wrapping_mul(MULT_B);
-        v = v.wrapping_mul(hb);
-        *w = v ^ (v >> 16);
+    thread_local! {
+        static NORMALS: std::cell::RefCell<std::collections::HashMap<u64, (NpRng, Vec<f64>)>> = Default::default();
     }
-    let st: Vec<u64> = (0..4).map(|k| words[2 * k] as u64 | (words[2 * k + 1] as u64) << 32).collect();
-    let initstate = (st[0] as u128) << 64 | st[1] as u128;
-    let initseq = (st[2] as u128) << 64 | st[3] as u128;
-    const MULT: u128 = (2549297995355413924u128 << 64) + 4865540595714422341u128;
-    let inc = (initseq << 1) | 1;
-    let mut state: u128 = 0;
-    state = state.wrapping_mul(MULT).wrapping_add(inc);
-    state = state.wrapping_add(initstate);
-    state = state.wrapping_mul(MULT).wrapping_add(inc);
-    (0..n)
-        .map(|_| {
-            state = state.wrapping_mul(MULT).wrapping_add(inc);
-            let x = ((state >> 64) as u64) ^ (state as u64);
-            let r = x.rotate_right((state >> 122) as u32);
-            (r >> 11) as f64 * (1.0 / 9007199254740992.0)
-        })
-        .collect()
+    NORMALS.with(|c| {
+        let mut c = c.borrow_mut();
+        if !c.contains_key(&seed) && c.len() >= 8 {
+            c.clear();
+        }
+        let (r, v) = c.entry(seed).or_insert_with(|| (NpRng::new(seed), vec![]));
+        while v.len() as u64 <= k {
+            v.push(r.next_normal());
+        }
+        v[k as usize]
+    })
 }
 
 #[cfg(test)]
@@ -1350,6 +1530,11 @@ thread_local! {
 /// nothing drawn rather than a wrong number).
 pub fn param(k: &str) -> f64 {
     PARAMS.with(|p| p.borrow().get(k).copied().unwrap_or(f64::NAN))
+}
+
+/// Are no `p.` values set (outside any component)?
+pub fn params_unset() -> bool {
+    PARAMS.with(|p| p.borrow().is_empty())
 }
 
 /// Evaluate `f` with these `p.` values.

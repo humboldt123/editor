@@ -55,9 +55,9 @@ pub struct CaptionsSpec {
     pub font: String,
     #[serde(default = "d_size")]
     pub size: f32,
-    #[serde(default = "d_color")]
+    #[serde(default = "d_color", deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
-    #[serde(default = "d_fill")]
+    #[serde(default = "d_fill", deserialize_with = "crate::scene::de_rgba")]
     pub fill: Rgba,
     /// Drawn over the box's outer edge as is (not blended onto the fill), like PIL's outline.
     #[serde(default = "d_outline")]

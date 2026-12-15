@@ -18,6 +18,7 @@ pub mod library;
 pub mod loudnorm;
 pub mod marks;
 pub mod mix;
+mod npzig;
 pub mod parts;
 pub mod plan;
 pub mod raster;

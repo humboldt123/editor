@@ -673,6 +673,13 @@ pub fn comp_params_ui(ui: &mut egui::Ui, c: &mut cutout_core::media::CompSpec, r
                             new = Some(Value::String(s));
                         }
                     }
+                    ParamKind::List => {
+                        ui.add_space(24.0);
+                        label_tip(ui, &name, &p.key);
+                        if let Some(x) = crate::insert::json_list_edit(ui, ("list_param", &p.key), &v, 150.0) {
+                            new = Some(x);
+                        }
+                    }
                     ParamKind::Bool => {
                         let mut b = bool_of(&v);
                         if switch(ui, &mut b, &name) {

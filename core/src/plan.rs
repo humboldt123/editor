@@ -191,6 +191,14 @@ fn pose_raw(layer: &Layer, t: f32) -> Pose {
 
 /// The pose including `follow` (needs the scene to find the path layer).
 pub fn pose_in(scene: &Scene, layer: &Layer, t: f32) -> Pose {
+    // called from outside a plan (the editor's handles): a component's params still apply
+    if !scene.params.is_empty() && crate::expr::params_unset() {
+        return crate::component::with_scene_params(scene, t, || pose_follow(scene, layer, t));
+    }
+    pose_follow(scene, layer, t)
+}
+
+fn pose_follow(scene: &Scene, layer: &Layer, t: f32) -> Pose {
     let mut p = pose(layer, t);
     if let Some(f) = &layer.follow {
         follow(scene, layer, f, &mut p, t);
@@ -285,7 +293,7 @@ pub fn layer_quad(p: &Pose, size: Vec2, focal: f32) -> [Vec2; 4] {
 /// a focus point, clamped so the frame never leaves the canvas).
 pub fn camera(scene: &Scene, t: f32) -> Affine {
     let sc = crate::expr::Scope { scene_dur: scene.duration, dur: scene.duration, fps: scene.fps, ..crate::expr::scope() };
-    crate::expr::with_scope(sc, || camera_raw(scene, t))
+    crate::component::with_scene_params(scene, t, || crate::expr::with_scope(sc, || camera_raw(scene, t)))
 }
 
 fn camera_raw(scene: &Scene, t: f32) -> Affine {
@@ -470,9 +478,22 @@ pub fn parent_frame(scene: &Scene, layer: &Layer, t: f32) -> (Affine, f32) {
             .then_after(&Affine::translate(pp.position[0], pp.position[1]))
             .then_after(&Affine::rotate(pp.rotation))
             .then_after(&Affine::scale(pp.scale * pp.scale_xy[0], pp.scale * pp.scale_xy[1]));
+        // a group's children live in its own px, from its top-left
+        if let Some(o) = group_origin(scene, p, &pp) {
+            m = m.then_after(&Affine::translate(-o[0], -o[1]));
+        }
         op *= pp.opacity;
     }
     (m, op)
+}
+
+/// For a group whose children are in its own px: where its anchor point is in
+/// them (the children's frame is shifted back by this from the anchor).
+fn group_origin(scene: &Scene, layer: &Layer, p: &Pose) -> Option<Vec2> {
+    match &layer.kind {
+        LayerKind::Group(g) if g.corner_origin(scene.version) => Some([p.anchor[0] * g.size[0].max(1.0), p.anchor[1] * g.size[1].max(1.0)]),
+        _ => None,
+    }
 }
 
 /// Layer px -> canvas px including parents (what the stage outline uses).
@@ -525,6 +546,12 @@ struct Ctx<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, pre: &Affine, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
+    // every expression in a component (camera, layers, effects, post) reads its params
+    crate::component::with_scene_params(scene, t, || build_params(scene, assets, t, res, use_camera, pre, errors, stack))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_params(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, pre: &Affine, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
     let ow = ((scene.width as f32 * res).round() as u32).max(1);
     let oh = ((scene.height as f32 * res).round() as u32).max(1);
     let cam = if use_camera { camera(scene, t) } else { Affine::IDENTITY };
@@ -534,9 +561,7 @@ fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera:
     let background = [bg[0] as f32 / 255.0 * ba, bg[1] as f32 / 255.0 * ba, bg[2] as f32 / 255.0 * ba, ba];
     let base_scope = crate::expr::Scope { scene_dur: scene.duration, fps: scene.fps, ..Default::default() };
     let mut items: Vec<DrawItem> = vec![];
-    // a component's params (instances set them as the defaults)
-    let pvals = (!scene.params.is_empty()).then(|| crate::component::numeric(&crate::component::resolve(&scene.params, &Default::default(), t)));
-    let mut body = || crate::expr::with_scope(base_scope, || {
+    crate::expr::with_scope(base_scope, || {
         let hidden = hidden_mattes(scene);
         let mut cx = Ctx { scene, view, stack, errors, mattes: vec![] };
         for i in draw_order(scene, t) {
@@ -598,10 +623,6 @@ fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera:
             }
         }
     });
-    match pvals {
-        Some(p) => crate::expr::with_params(p, &mut body),
-        None => body(),
-    }
     let fx = &scene.effects;
     FramePlan {
         width: ow,
@@ -716,12 +737,22 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
                         (k, tex)
                     })
                 }),
-                LayerKind::Group(g) => group_tex(cx, assets, layer, g, tt).map(Some),
+                LayerKind::Group(g) => {
+                    // drawn at the size it's shown (1/8 steps): crisp when big, the sticker's rim and noise in proportion when small
+                    let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
+                    kt = if shown.is_finite() { ((shown * 8.0).ceil() / 8.0).clamp(0.125, 6.0) } else { 1.0 };
+                    group_tex(cx, assets, layer, g, tt, kt).map(Some)
+                }
                 _ => {
                     // shown bigger than 1:1? text and stickers are rebuilt at that size
                     let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
                     kt = crate::assets::raster_bucket(layer, shown);
-                    crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt))
+                    // highlighter marks are sized for the scale the image is shown at (camera aside)
+                    let marks = match &layer.kind {
+                        LayerKind::Image(im) if !im.marks.is_empty() => Some(crate::marks::shown_for(layer, p.scale, off.map_or(1.0, |o| o.scale), p.scale_xy, pf.det())),
+                        _ => None,
+                    };
+                    crate::marks::with_shown_scale(marks, || crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt)))
                 }
             };
             let (key, tex) = match got {
@@ -778,9 +809,9 @@ fn make_item(layer: &Layer, i: usize, key: String, tex: Arc<Tex>, p: &Pose, lvie
     })
 }
 
-/// A `unit` group's picture: its children drawn together (CPU) at layer px,
-/// the group's anchor point at their origin, then its sticker/shadow/glow.
-fn group_tex(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, g: &crate::fx::GroupSpec, t: f32) -> Result<(String, Arc<Tex>)> {
+/// A `unit` group's picture: its children drawn together (CPU) at layer px
+/// (v1 files: the group's anchor point at their origin), then its sticker/shadow/glow.
+fn group_tex(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, g: &crate::fx::GroupSpec, t: f32, k: f32) -> Result<(String, Arc<Tex>)> {
     let scene = cx.scene;
     // the group's descendants, in scene order; its direct children lose the parent link
     let mut ids: Vec<&str> = vec![layer.id.as_str()];
@@ -814,17 +845,23 @@ fn group_tex(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, g: &crate::fx::Gr
         post: vec![],
         ..scene.clone_shallow()
     };
-    let anchor = layer.transform.anchor.eval(t);
-    let pre = Affine::translate(anchor[0] * w, anchor[1] * h);
+    // children in the group's px already sit in the picture; anchor-measured ones move by the anchor
+    let pre = if g.corner_origin(scene.version) {
+        Affine::IDENTITY
+    } else {
+        let anchor = layer.transform.anchor.eval(t);
+        Affine::translate(anchor[0] * w, anchor[1] * h)
+    };
     let mut errs = vec![];
-    let plan = build_inner(&sub, assets, t, 1.0, false, &pre, &mut errs, cx.stack);
+    // k picture px per group px
+    let plan = build_inner(&sub, assets, t, k, false, &pre, &mut errs, cx.stack);
     for e in errs {
         cx.errors.push(format!("in group \"{}\": {e}", layer.id));
     }
-    let key = format!("group|{}|{:016x}|{}", layer.id, crate::comp::plan_hash(&plan), assets.key_style(layer, t)?);
+    let key = format!("group|{}|{:016x}|{}|x{k}", layer.id, crate::comp::plan_hash(&plan), assets.key_style(layer, t)?);
     let tex = assets.cached_or_build(&key, |_| {
         let img = crate::cpu::render(&plan);
-        Ok(Assets::finish_t(layer, img, [0.0, 0.0], [w, h], t))
+        Ok(crate::assets::with_raster_k(k, || Assets::with_prescaled(|| Assets::finish_t(layer, img, [0.0, 0.0], [w * k, h * k], t))))
     })?;
     Ok((key, tex))
 }

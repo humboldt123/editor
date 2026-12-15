@@ -1169,8 +1169,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                     ch |= ui.selectable_value(&mut s.font, "mono".to_string(), "mono (Latin Modern Mono)").changed();
                 });
             });
-            ch |= num(ui, "Size", &mut s.size, 0.5);
-            s.size = s.size.clamp(4.0, 600.0);
+            ch |= row_f32(ui, "Size", &mut s.size, t, eps, 0.5, 4.0..=600.0);
             ch |= num(ui, "Line height", &mut s.line_height, 0.01);
             ch |= color_row(ui, "Color", &mut s.color);
             let mut has_box = s.bx.is_some();
