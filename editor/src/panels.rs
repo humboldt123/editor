@@ -66,6 +66,28 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
                     ui.add_space(6.0);
                     icon_toggle(ui, &mut app.show_ai, ph::SPARKLE, "Ask Claude to edit this scene (⌘J)");
                     ui.add_space(4.0);
+                    // playback: stage resolution while playing, and proxies
+                    let res_label = format!("{}  {}", ph::MONITOR_PLAY, app.play_res.label());
+                    ui.menu_button(RichText::new(res_label).size(11.5).color(T_DEFAULT), |ui| {
+                        ui.label(RichText::new("Playback resolution").color(T_SUBDUED).size(10.5));
+                        for r in crate::PlayRes::ALL {
+                            let tip = match r {
+                                crate::PlayRes::Auto => "Half size, a quarter when half can't keep up",
+                                crate::PlayRes::Full => "Full size (paused is always full)",
+                                crate::PlayRes::Half => "Half size while playing",
+                                crate::PlayRes::Quarter => "Quarter size while playing",
+                            };
+                            if ui.selectable_label(app.play_res == r, r.label()).on_hover_text(tip).clicked() {
+                                app.play_res = r;
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut app.use_proxies, "Use proxies").on_hover_text("Play video from low-res copies in renders/proxies (made in the background when a scene opens). Paused frames and exports use the originals.");
+                    })
+                    .response
+                    .on_hover_text("Playback resolution and proxies");
+                    ui.add_space(4.0);
                     ui.label(RichText::new(format!("{:.1} ms", app.draw_ms)).color(T_SUBDUED).monospace().size(10.5)).on_hover_text("Last full-resolution stage draw");
                     ui.add_space(6.0);
                     let o = app.overlay.resolve(app.scene.width as f32, app.scene.height as f32);
@@ -143,6 +165,26 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                     ui.label(RichText::new(format!("{}  {e}", ph::WARNING)).color(Color32::from_rgb(240, 120, 100)).size(11.0));
                 } else {
                     ui.label(RichText::new(&app.status).color(T_SUBDUED).size(11.0));
+                }
+                // what's going on in the background, and how playback is keeping up
+                let mut bits: Vec<String> = vec![];
+                if let Some(p) = app.proxies.status() {
+                    bits.push(p);
+                }
+                if let Some(a) = &app.audio {
+                    if a.is_mix() && a.busy() {
+                        bits.push(if a.has_samples() { "Mixing audio (loudness pass)…".into() } else { "Mixing audio…".into() });
+                    } else if a.loading() {
+                        bits.push("Loading audio…".into());
+                    }
+                }
+                if app.playing.is_some() && app.stats.fps > 0.0 {
+                    bits.push(format!("{:.0} fps · {} dropped", app.stats.fps, app.stats.dropped_total));
+                }
+                if !bits.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(bits.join("   ·   ")).color(T_DEFAULT).size(11.0));
+                    });
                 }
             });
         });
