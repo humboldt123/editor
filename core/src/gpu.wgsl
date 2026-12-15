@@ -15,7 +15,7 @@ struct Draw {
     m2: vec4<f32>,   // tex px -> out px, third (w) row: 0 0 1 when affine
     i2: vec4<f32>,   // out px -> tex px, third (w) row
     px: vec4<f32>,   // 1 when projective (per-pixel LOD), edge shade
-    bl: vec4<f32>,   // blend mode (shape::Blend::code), unused x3
+    bl: vec4<f32>,   // blend mode (shape::Blend::code), 1 = nearest texel, unused x2
     ed: vec4<f32>,   // edge mode: 0 none, 1 clamp, 2 reflect
     rect: vec4<f32>, // edge content rect x0 y0 x1 y1 (texture px)
 };
@@ -87,7 +87,21 @@ fn layer_color(pos: vec2<f32>) -> vec4<f32> {
     if (!in_front(pos)) {
         return vec4(0.0);
     }
-    var s = textureSampleLevel(t_color, samp, tex_uv(pos), tex_lod(pos));
+    var s: vec4<f32>;
+    if (d.bl.y > 0.5) {
+        // nearest texel of the nearest mip (same as cpu::nearest)
+        let n = i32(textureNumLevels(t_color)) - 1;
+        let l = clamp(i32(round(tex_lod(pos))), 0, n);
+        let sz = vec2<i32>(textureDimensions(t_color, l));
+        let uv = tex_uv(pos);
+        if (any(uv < vec2(0.0)) || any(uv > vec2(1.0))) {
+            return vec4(0.0);
+        }
+        let ij = clamp(vec2<i32>(floor(uv * vec2<f32>(sz))), vec2(0), sz - vec2(1));
+        s = textureLoad(t_color, ij, l);
+    } else {
+        s = textureSampleLevel(t_color, samp, tex_uv(pos), tex_lod(pos));
+    }
     if (d.gr1.w > 0.0 && s.a > 0.0) {
         // same maths as scene::grade_rgb, on straight alpha
         var c = (s.rgb / s.a * d.gr0.x - 0.5) * d.gr0.y + 0.5;
@@ -138,6 +152,14 @@ fn fs_blend(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         c = s.rgb + dst.rgb - s.rgb * dst.rgb;
     } else if (mode == 4) {
         c = s.rgb + dst.rgb - 2.0 * min(s.rgb * da, dst.rgb * sa);
+    } else if (mode == 5) {
+        c = max(s.rgb * da, dst.rgb * sa) + s.rgb * (1.0 - da) + dst.rgb * (1.0 - sa);
+    } else if (mode == 6) {
+        c = min(s.rgb * da, dst.rgb * sa) + s.rgb * (1.0 - da) + dst.rgb * (1.0 - sa);
+    } else if (mode == 7) {
+        let lo = 2.0 * s.rgb * dst.rgb;
+        let hi = vec3(sa * da) - 2.0 * (vec3(da) - dst.rgb) * (vec3(sa) - s.rgb);
+        c = select(hi, lo, 2.0 * dst.rgb <= vec3(da)) + s.rgb * (1.0 - da) + dst.rgb * (1.0 - sa);
     }
     return vec4(c, ra);
 }

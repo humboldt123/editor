@@ -38,9 +38,25 @@ How to work:
 - Edit the scene JSON at the given path in place. The editor reloads it from disk as soon as you save. \
 Keep it valid JSON with 2-space indent, and leave other layers and fields untouched unless asked.
 - The format is defined by the editor's source: ", env!("CARGO_MANIFEST_DIR"), "/../core/src/scene.rs and ", env!("CARGO_MANIFEST_DIR"), "/../core/src/anim.rs (read them once if you need to). \
-Layers have type image/text/solid/baked/comp (comp: another scene file as a layer). Transform tracks are either a constant or a list of {\"t\",\"v\",\"ease\"} keyframes; \
-eases are linear/hold/in/out/inout/smooth/back or {\"bezier\":[x1,y1,x2,y2]}. Rotation is clockwise degrees. \
+Layers have type image/text/solid/shape/baked/comp/group/adjustment/shader (comp: another scene file as a layer). \
+Tracks are a constant, a list of {\"t\",\"v\",\"ease\"} keyframes, or an expression string; \
+eases are linear/hold/in/out/inout/smooth/back/elastic/bounce/in_cubic/out_cubic/in_expo/out_expo, {\"back\":c}, {\"steps\":n} or {\"bezier\":[x1,y1,x2,y2]}. Rotation is clockwise degrees. \
 `track` is the timeline row (higher draws on top), `group` is a folder name. Layers can also have sticker/shadow/wobble/shake.
+- Expressions (core/src/expr.rs): \"sin(t*3)*4\", \"[540 + 200*t, 960 - 0.5*980*t^2]\", {\"keys\": [...], \"expr\": \"value + wiggle(3, 8)\"}; \
+variables t, lt, dur, fps, frame, value, copy/i/n/u, p.<key>; functions include clamp lerp prog noise rand wiggle ease_out back bounce. \
+Text placeholders: \"{floor(lerp(0,100,ease_out(lt/2))):03}%\", \"{x:.1}\".
+- Layer power tools (README sections Effects, masks and expressions; Making components): `effects` stacks (blur, radial_blur, chromatic, \
+gradient_map, bloom, dither, vignette, color_key, glitch, expr, shader... registry in core/src/fx.rs EFFECTS), scene `post` effects, \
+`mask`, `matte`, `repeat`, `parent`, `follow` (move along a path), group layers (`unit`), adjustment layers, shape `dash`/`ops`, \
+procedural fills (noise/checker/stripes), flipbooks (`frames`, `sheet`, `frame`) and `tile` on images, text `stroke` and `reveal_mode: pop`. \
+Prefer these to new image assets.
+- Shaders: a `shader` layer or effect with WGSL `fn shade(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32>` (straight RGBA); \
+`u.time`, `u.lt`, `u.resolution`, `param(i)`, `u.colors[i]`, `input(uv)` for effects, `hash`, `noise`.
+- Components: reusable pieces are scenes with `params` ([{key,label,type: number|text|color|image|choice|bool,default}]) read as p.key, \
+\"{{p.key}}\" in strings or \"p.color\"; a comp layer sets `params` (constants, keys or expressions). New components go in the project's \
+scripts/cutout/components/ folder (`cutout new component <name>` scaffolds one).
+- Look at motion with `cutout preview <scene-or-component> [--params k=v] --frames 8 -o /tmp/sheet.png` (a labeled contact sheet) \
+or `cutout still <scene> <t> /tmp/x.png`, and read the image.
 - After editing, run `cutout check <scene>` and fix whatever it reports.
 - Follow the repo's CLAUDE.md / AGENTS.md rules: curly quotes in text, keep text out of the bottom 20% and the right-side icon rail, no static text PNGs. \
 The reel-cutout-scenes skill may be available for style guidance.

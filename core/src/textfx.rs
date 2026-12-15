@@ -32,13 +32,41 @@ pub struct Caret {
     /// Gone once everything is typed instead of blinking on.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_done: bool,
+    /// Seconds after the typing ends that blinking starts (solid until then;
+    /// the blink then starts "on").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RevealMode {
+    #[default]
+    Fade,
+    Pop,
+}
+impl RevealMode {
+    pub fn is_fade(&self) -> bool {
+        *self == RevealMode::Fade
+    }
+}
+
+/// `{"width": 4, "color": [0, 0, 0, 255]}`: glyph outline, px.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextStroke {
+    pub width: f32,
+    #[serde(default = "d_stroke_col")]
+    pub color: Rgba,
+}
+fn d_stroke_col() -> Rgba {
+    [0, 0, 0, 255]
 }
 fn d_blink() -> f32 {
     1.25
 }
 impl Default for Caret {
     fn default() -> Self {
-        Caret { blink_hz: 1.25, color: None, blink_typing: false, hide_done: false }
+        Caret { blink_hz: 1.25, color: None, blink_typing: false, hide_done: false, delay: None }
     }
 }
 
@@ -132,10 +160,10 @@ pub fn key_state(s: &TextSpec, t: f32) -> String {
         let total = full_len(s, t) as f32;
         k += &format!("|r{}", (n.min(total) * 32.0).round() as i64);
         if let Some(c) = &s.caret {
-            k += if caret_on(c, n, total, t) { "|c1" } else { "|c0" };
+            k += if caret_on(c, n, total, t, typed_at(s, total, t)) { "|c1" } else { "|c0" };
         }
     } else if let Some(c) = &s.caret {
-        k += if caret_on(c, f32::MAX, 0.0, t) { "|c1" } else { "|c0" };
+        k += if caret_on(c, f32::MAX, 0.0, t, None) { "|c1" } else { "|c0" };
     }
     for m in &s.marks {
         k += &format!("|m{}", (m.progress.eval(t).clamp(0.0, 1.0) * 512.0).round() as i32);
@@ -146,8 +174,39 @@ pub fn key_state(s: &TextSpec, t: f32) -> String {
     k
 }
 
-fn caret_on(c: &Caret, n: f32, total: f32, t: f32) -> bool {
-    let blink = c.blink_hz <= 0.0 || ((t * c.blink_hz * 2.0).floor() as i64).rem_euclid(2) == 0;
+/// When the typewriter finished (reveal first reached the full length), if it has by t.
+fn typed_at(s: &TextSpec, total: f32, t: f32) -> Option<f32> {
+    let r = s.reveal.as_ref()?;
+    if r.eval(t) < total {
+        return None;
+    }
+    // reveal only grows: bisect back to where it got there
+    let (mut lo, mut hi) = (t - 600.0, t);
+    if r.eval(lo) >= total {
+        return Some(lo);
+    }
+    for _ in 0..40 {
+        let m = 0.5 * (lo + hi);
+        if r.eval(m) >= total {
+            hi = m;
+        } else {
+            lo = m;
+        }
+    }
+    Some(hi)
+}
+
+fn caret_on(c: &Caret, n: f32, total: f32, t: f32, done_at: Option<f32>) -> bool {
+    let phase = match (c.delay, done_at) {
+        (Some(d), Some(t0)) if n >= total => {
+            if t < t0 + d {
+                return !c.hide_done;
+            }
+            t - t0 - d
+        }
+        _ => t,
+    };
+    let blink = c.blink_hz <= 0.0 || ((phase * c.blink_hz * 2.0).floor() as i64).rem_euclid(2) == 0;
     if n < total {
         !c.blink_typing || blink
     } else {
@@ -246,6 +305,33 @@ fn draw_chars(pm: &mut tiny_skia::Pixmap, font: &ab_glyph::FontArc, size: f32, c
         }
         data[i + 3] = (a * 255.0 + data[i + 3] as f32 * (1.0 - a)).round().min(255.0) as u8;
     });
+}
+
+/// Grow a coverage mask by r px (a round brush, antialiased edge).
+fn dilate(cov: &[f32], w: usize, h: usize, r: f32) -> Vec<f32> {
+    use rayon::prelude::*;
+    let ri = r.ceil() as i64 + 1;
+    let offs: Vec<(i64, i64, f32)> = (-ri..=ri)
+        .flat_map(|dy| (-ri..=ri).map(move |dx| (dx, dy)))
+        .filter_map(|(dx, dy)| {
+            let k = (r + 0.5 - ((dx * dx + dy * dy) as f32).sqrt()).clamp(0.0, 1.0);
+            (k > 0.0).then_some((dx, dy, k))
+        })
+        .collect();
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let mut m = 0f32;
+            for &(dx, dy, k) in &offs {
+                let (sx, sy) = (x as i64 + dx, y as i64 + dy);
+                if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                    m = m.max(cov[sy as usize * w + sx as usize] * k);
+                }
+            }
+            *o = m;
+        }
+    });
+    out
 }
 
 fn fill_rect(pm: &mut tiny_skia::Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, c: Rgba) {
@@ -374,6 +460,14 @@ pub fn build(assets: &Assets, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex
         }
         None => {}
     }
+    // room for the glyph outline
+    let sw = s.stroke.as_ref().map_or(0.0, |k| k.width.max(0.0));
+    if sw > 0.0 {
+        x0 = x0.min(pad[0] - sw - 1.0);
+        y0 = y0.min(-sw - 1.0);
+        x1 = x1.max(w - pad[0] + sw + 1.0);
+        y1 = y1.max(h + sw + 1.0);
+    }
     let (ox, oy) = ((-x0).ceil(), (-y0).ceil());
     let mut pm = tiny_skia::Pixmap::new((x1 + ox).ceil() as u32, (y1 + oy).ceil() as u32).ok_or_else(|| anyhow!("empty text"))?;
     if let Some(b) = &s.bx {
@@ -405,12 +499,52 @@ pub fn build(assets: &Assets, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex
     }
 
     let n = s.reveal.as_ref().map_or(f32::MAX, |r| r.eval(t).max(0.0));
+    let pop = s.reveal_mode == RevealMode::Pop;
+    let shown = |start: f32, ci: usize| {
+        let k = n - (start + ci as f32);
+        if pop {
+            if k >= 1.0 - 1e-4 {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            k.clamp(0.0, 1.0)
+        }
+    };
+    if let Some(st) = s.stroke.as_ref().filter(|k| k.width > 0.0) {
+        // the glyphs' coverage, grown by the stroke width, painted under them
+        let (pw, ph) = (pm.width() as usize, pm.height() as usize);
+        let mut cov = vec![0f32; pw * ph];
+        for (l, &bl) in runs.iter().zip(&baselines) {
+            let start = l.start as f32;
+            glyph_cover(&l.font, l.size, tx, ty + bl, &l.text, false, |ci, px, py, c| {
+                if px >= 0 && py >= 0 && (px as usize) < pw && (py as usize) < ph {
+                    let v = &mut cov[py as usize * pw + px as usize];
+                    *v = (*v + c * shown(start, ci)).min(1.0);
+                }
+            });
+        }
+        let grown = dilate(&cov, pw, ph, st.width);
+        let ca = st.color[3] as f32 / 255.0;
+        let data = pm.data_mut();
+        for (i, g) in grown.iter().enumerate() {
+            let a = (g * ca).min(1.0);
+            if a <= 0.0 {
+                continue;
+            }
+            for c in 0..3 {
+                data[i * 4 + c] = (st.color[c] as f32 * a + data[i * 4 + c] as f32 * (1.0 - a)).round().min(255.0) as u8;
+            }
+            data[i * 4 + 3] = (a * 255.0 + data[i * 4 + 3] as f32 * (1.0 - a)).round().min(255.0) as u8;
+        }
+    }
     for (l, &bl) in runs.iter().zip(&baselines) {
         let start = l.start as f32;
-        draw_chars(&mut pm, &l.font, l.size, l.color, tx, ty + bl, &l.text, |ci| (n - (start + ci as f32)).clamp(0.0, 1.0));
+        draw_chars(&mut pm, &l.font, l.size, l.color, tx, ty + bl, &l.text, |ci| shown(start, ci));
     }
     if let Some(c) = &s.caret {
-        if caret_on(c, n, total, t) && !runs.is_empty() {
+        if caret_on(c, n, total, t, typed_at(s, total, t)) && !runs.is_empty() {
             let cur = n.floor().min(total) as usize;
             let i = runs.iter().rposition(|l| l.start <= cur).unwrap_or(0);
             let l = &runs[i];
@@ -481,11 +615,17 @@ mod tests {
     #[test]
     fn caret_blinks_after_typing() {
         let c = Caret::default();
-        assert!(caret_on(&c, 3.0, 10.0, 0.5)); // solid while typing
-        assert!(caret_on(&c, 10.0, 10.0, 0.1));
-        assert!(!caret_on(&c, 10.0, 10.0, 0.5)); // 1.25 Hz: off from 0.4 s
+        assert!(caret_on(&c, 3.0, 10.0, 0.5, None)); // solid while typing
+        assert!(caret_on(&c, 10.0, 10.0, 0.1, None));
+        assert!(!caret_on(&c, 10.0, 10.0, 0.5, None)); // 1.25 Hz: off from 0.4 s
         let hide = Caret { hide_done: true, ..Caret::default() };
-        assert!(!caret_on(&hide, 10.0, 10.0, 0.1));
+        assert!(!caret_on(&hide, 10.0, 10.0, 0.1, None));
+        // delay: solid for 1 s after typing ends at 2 s, then blinks starting on
+        let d = Caret { delay: Some(1.0), ..Caret::default() };
+        assert!(caret_on(&d, 10.0, 10.0, 2.5, Some(2.0)));
+        assert!(caret_on(&d, 10.0, 10.0, 2.9, Some(2.0)));
+        assert!(caret_on(&d, 10.0, 10.0, 3.1, Some(2.0)));
+        assert!(!caret_on(&d, 10.0, 10.0, 3.5, Some(2.0)));
     }
 
     #[test]

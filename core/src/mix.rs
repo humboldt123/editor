@@ -36,7 +36,7 @@ fn zero_track() -> Track<f32> {
     Track::constant(0.0)
 }
 fn is_zero_track(t: &Track<f32>) -> bool {
-    t.keys.len() == 1 && t.keys[0].v == 0.0
+    t.keys.len() == 1 && t.is_const(&0.0)
 }
 
 // ---------------------------------------------------------------- scene fields

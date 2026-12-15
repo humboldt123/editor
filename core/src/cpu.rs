@@ -74,6 +74,16 @@ fn trilinear<const CH: usize>(levels: &[Level], u: f32, v: f32, lod: f32) -> [f3
     o
 }
 
+/// The nearest texel of the nearest mip level (layer `sampling: nearest`).
+#[inline]
+fn nearest(levels: &[Level], u: f32, v: f32, lod: f32) -> [f32; 4] {
+    let l = &levels[(lod.round().max(0.0) as usize).min(levels.len() - 1)];
+    let x = ((u * l.w as f32).floor() as i64).clamp(0, l.w as i64 - 1) as usize;
+    let y = ((v * l.h as f32).floor() as i64).clamp(0, l.h as i64 - 1) as usize;
+    let i = (y * l.w as usize + x) * 4;
+    [l.data[i] as f32, l.data[i + 1] as f32, l.data[i + 2] as f32, l.data[i + 3] as f32]
+}
+
 /// Output px -> (u, v) in 0..1 texture coordinates and the mip level there:
 /// the item's affine, or its homography for layers turned in 3D, then the
 /// edge fold if any.
@@ -226,7 +236,7 @@ pub fn render(plan: &FramePlan) -> image::RgbaImage {
                     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         continue;
                     }
-                    let s = trilinear::<4>(levels, u, v, lod);
+                    let s = if it.nearest { nearest(levels, u, v, lod) } else { trilinear::<4>(levels, u, v, lod) };
                     let a = s[3] / 255.0 * op;
                     if a <= 0.0 {
                         continue;

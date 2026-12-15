@@ -19,6 +19,8 @@ cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio]
 cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
 cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
 cutout library scene.json                 # the shelves and parts the Insert panel shows
+cutout preview scene-or-component.json [--params k=v …] [--times 0,1,2 | --frames 8] -o sheet.png   # contact sheet
+cutout new component "Progress ring"      # scaffold scripts/cutout/components/progress_ring.json
 cutout-editor scene.json
 ```
 
@@ -168,7 +170,212 @@ fields too.
   `limiter.ceiling_db` overrides `limiter_db`.
 `cutout check` flags missing files, duplicate ids, keys outside the scene,
 straight quotes, text in the bottom 20%, shapes with the wrong number of
-points or nothing to draw, and broken gradients.
+points or nothing to draw, and broken gradients. It also checks effect names
+and parameters, expression syntax (with a caret under the problem), matte and
+parent cycles, missing matte/parent/path layers, component params (unknown
+keys, wrong types), and shader code (WGSL compile errors with line numbers in
+your code, and whether a GPU adapter exists to run it).
+
+## Effects, masks and expressions
+
+Everything below works the same on the CPU (`cutout`) and the GPU (editor)
+backend: effects, masks, mattes, groups, adjustment layers and shaders all
+produce ordinary textures, so the two draw the same pixels
+(`core/tests/backends.rs` checks every effect, max difference 1 level).
+Unknown fields and `notes` on scenes and layers are kept through load/save.
+
+### Effects
+
+Any layer can have an `effects` stack, applied in order to its picture
+(after the grade, before the sticker/shadow/glow are drawn). Every numeric
+parameter is a track: a number, keys or an expression. Every effect also takes
+`mix` (0..1, or a per-pixel expression of `x, y, w, h, u, v`) and
+`"enabled": false`. A scene's `post` list runs the same effects on the whole
+frame (beat hits, CRT grades, dither on everything).
+
+```json
+"effects": [
+  {"type": "blur", "radius": [{"t": 0, "v": 0}, {"t": 0.3, "v": 12}]},
+  {"type": "chromatic", "r": [6, 0], "b": [-6, 0]},
+  {"type": "gradient_map", "stops": [[0, [0,0,0,255]], [0.5, [255,70,0,255]], [1, [255,252,238,255]]], "mix": "1 - v"}
+],
+"post": [{"type": "radial_blur", "amount": "0.1*(1-clamp(t/0.18,0,1))^2", "steps": 6}]
+```
+
+| effect | parameters |
+|---|---|
+| `blur` | `radius` (sigma px), `edge` |
+| `directional_blur` | `angle`, `length` px, `steps`, `edge` |
+| `radial_blur` | `center` [0..1], `amount` (0.1 = 10% zoom of the farthest sample), `steps`, `edge` |
+| `spin_blur` | `center`, `angle`, `steps`, `edge` |
+| `chromatic` | `r`, `g`, `b` offsets px, `mode` directional/radial, `center`, `edge` |
+| `displace` | noise displacement: `amp` px, `scale`, `speed`, `octaves`, `seed`, `edge` |
+| `hue_shift` | `hue` degrees, `saturation`, `lightness` |
+| `posterize` | `levels` |
+| `dither` | `mode` alpha (Bayer coverage, draft_reel `dithered()`) / color, `px` cell size, `keep`, `levels` |
+| `pixelate` | `size` px |
+| `threshold` | `level`, `softness`, `low` and `high` colors |
+| `invert` | `channel` (rgb, r, g, b, a) |
+| `levels` | `in_black`, `in_white`, `gamma`, `out_black`, `out_white`, `channel` |
+| `curves` | `points` per `channel` |
+| `gradient_map` | `stops` (luma to color) |
+| `bloom` | `threshold`, `radius`, `intensity` (kit.py `bloom_glow`) |
+| `noise` | grain: `amount`, `size`, `speed`, `mono`, `seed` |
+| `vignette` | `amount`, `wx`, `wy`, `power`, `scale`, `min`, `max`, `coords` center/linspace, `color` |
+| `color_key` | `color`, `tolerance`, `softness`, `dilate` px (grow the hole), `blur` px |
+| `luma_key` | `threshold`, `softness`, `invert` |
+| `fill` | `color` (keeps alpha) |
+| `scanlines` | `period`, `depth` |
+| `glitch` | slice offsets: `amount` px, `slices`, `height` px, `invert`, `split` px, `seed` |
+| `morph` | `radius` px (positive dilates the alpha, negative erodes) |
+| `expr` | per-pixel expressions `r`, `g`, `b`, `a` of `x y u v w h r g b a t` |
+| `shader` | WGSL `code` (see Shaders), `p0`..`p15`, `c0`..`c3`, `edge` |
+
+`edge` is how samples off the picture read: `transparent`, `clamp`, `wrap` or
+`mirror`. The editor's Effects section lists the exact parameters with
+tooltips (`cutout_core::fx::EFFECTS` is the registry).
+
+kit.py equivalents: `beat_hit` = `radial_blur` (steps 6) + `chromatic`
+(`r`=[k,0], `b`=[-k,0], edge clamp); `crt_grade`'s vignette = `vignette`
+amount 0.58, wx 1, wy 1, power 2, min 0.14, coords linspace; the backdrop
+vignette = amount 0.28, wx 0.6, wy 0.5, coords linspace.
+
+### Masks and track mattes
+
+```json
+"mask": [{"shape": "ellipse", "size": [400, 300], "position": [40, 20], "feather": 24, "invert": false, "mode": "add"},
+         {"shape": "rect", "size": [80, 300], "radius": 12, "mode": "subtract", "opacity": 0.8}],
+"matte": {"layer": "title", "mode": "alpha"}
+```
+
+A mask is any shape (`"shape": "rect"|"ellipse"` with `size`/`radius`, or a
+full shape object with `path` and `points`) in layer px, with `position`,
+`anchor`, `scale`, `rotation`, `feather` and `opacity` tracks, `invert`, and
+`mode` add/subtract/intersect. A track matte shows the layer through another
+layer's `alpha`, `alpha_inverted`, `luma` or `luma_inverted`; the matte layer
+itself is hidden unless the matte says `"show": true`. Masks and mattes on a
+comp or group clip everything inside it.
+
+### Expressions
+
+Any numeric track (transform, shape points, size, stroke width, trim, effect
+parameters, fills and colors) can be an expression string instead of a number:
+
+```json
+"rotation": "sin(t*3)*4",
+"position": "[540 + 200*t, 960 - 0.5*980*t^2]",
+"position": [540, "960 + 20*sin(lt*2)"],
+"scale": "value * (1 + 0.2*bounce(prog(t, 1, 1.5)))"
+```
+
+A vector track takes one string `"[x, y]"` or a list mixing numbers and
+strings. `value` is the keyed value (keys and an expression together:
+`{"keys": [...], "expr": "value + wiggle(3, 8)"}`).
+
+- Variables: `t` (scene time), `lt` (time since the layer's in), `dur`,
+  `scene_dur`, `fps`, `frame`, `value`, `copy` (repeater copy index) with `i`,
+  `n`, `u` (index, count, i/(n-1) for repeaters and shape points), `p.<key>`
+  (component params), and in the `expr` effect `x y u v w h r g b a`.
+- Operators: `?:`, `|| &&`, comparisons, `+ - * / %`, unary `- !`, `^`.
+- Functions: `sin cos tan asin acos atan atan2 abs min max clamp lerp/mix floor
+  ceil round fract sqrt exp log/ln log2 log10 pow sign hypot smoothstep step mod
+  deg rad`, eases `ease_in ease_out ease_inout smooth back(x, c) elastic bounce`,
+  `prog(t, a, b)` (0..1 between two times), `linear(x, a, b, c, d)` (remap),
+  `noise(x, [y, z])`, `fbm(x, …)`, `rand(seed…)` (stable 0..1),
+  `wiggle(freq, amp, [seed, octaves])`, `nprand(seed, k)` (the k-th value of
+  numpy's `default_rng(seed).random()`, bit-exact), `sample(...)`.
+- Text placeholders: `"text": "{floor(lerp(0, 100, ease_out(lt/2))):03}%"`,
+  `"{x:.1}"` for one decimal, `"{100*t:,}"` thousands.
+
+Eases on keys: `linear hold in out inout smooth back elastic bounce in_cubic
+out_cubic inout_cubic in_expo out_expo`, `{"back": 2.2}` (overshoot c),
+`{"steps": 6}`, `{"bezier": [x1, y1, x2, y2]}` (`cubic_bezier` too).
+
+### Repeaters, parents, groups, adjustment layers
+
+```json
+"repeat": {"count": 12, "offset": {"position": [40, 0], "rotation": 5, "scale": 0.95, "opacity": 0.9, "time": 0.05}, "reverse": false}
+```
+
+Copies add `offset` per copy (copy k gets k times it); every expression on
+the layer sees `copy`, `i`, `n`, so `"position": "[100 + copy*42, 900 + 0.5*900*max(t - rand(copy), 0)^2]"`
+drops a wall of bricks. `count` is a track.
+
+`"parent": "<id>"` rides on another layer's transform (position relative to
+the parent's anchor, rotation and scale with it, opacity multiplied). A
+`group` layer (`size`, optional `unit`, alias `isolate`) is a handle for
+children; with `"unit": true` its children render together into one picture
+that gets the group's sticker, shadow, glow, effects, mask and blend once,
+and add/screen blends inside mix only with each other (comps always do).
+
+An `adjustment` layer has no picture of its own: its `effects` (and `mask`,
+`matte`, `opacity`, `blend`, in/out) apply to everything composited below it
+in its scene or comp. Text-shaped invert:
+`{"type": "adjustment", "effects": [{"type": "invert"}, {"type": "hue_shift", "hue": 40}], "matte": {"layer": "word", "mode": "alpha"}}`.
+
+`follow` puts a layer on a path (it replaces the position):
+`"follow": {"path": "orbit", "progress": "t/3", "orient": true, "loop": true}`
+where `path` is a shape layer id (its outline in canvas px, through its
+transform and parents) or a canvas-px polyline `[[x, y], …]` (`closed` to
+loop back), `progress` is 0..1 of the length and `orient` turns the layer
+along the path.
+
+### Layer extras
+
+- `sampling: "nearest"`: crisp scaled pixel art.
+- `radius` on image, baked and comp layers: rounded corners before the sticker/shadow.
+- `grade_before_sticker: true`: the grade leaves the white outline white.
+- `sticker: [{"width": 8}, {"width": 16, "color": [20, 20, 20]}]` (or
+  `"outer": {...}`): a double outline.
+- `shake: [{"t": 1, "amp": 8, "dur": 0.4, "mode": "random", "seed": 3, "fps": 30, "decay": true}]`:
+  numpy-uniform jitter per frame (`np.random.default_rng(frame + seed).uniform(-a, a, 2)`),
+  also on the camera.
+- Text: `"reveal_mode": "pop"` (characters pop in with a scale overshoot
+  instead of fading; `reveal` counts characters), `"caret": {"delay": 0.4}`,
+  `"stroke": {"width": 4, "color": [20, 20, 20, 255]}` (a true outline).
+  Text and stickered layers that scale up past 1 re-rasterize at their shown
+  size (in 1/8 steps up to 6x), so they stay sharp.
+- Image flipbooks: `"frames": "walk_*.png"` (sorted glob) or a list of files, or
+  `"sheet": {"cols": 4, "rows": 2, "count": 7}` on `path`; `"frame": "t*12"`
+  (keys or expression, wraps) or `frame_fps` (default 12).
+- Image tiles: `"tile": {"size": [1080, 400], "repeat": "both"|"x"|"y", "offset": "[t*60, 0]", "scale": 0.5}`.
+
+### Shapes
+
+- `stroke_width`, `size` (rect/ellipse) and `fill` colors are tracks; `fill`
+  also takes `"p.color"` or an expression `"[200, 90 + copy*20, 70, 255]"`.
+- Point expressions see `i`, `n`, `u` = i/(n-1):
+  `"points": ["[u*240, 40 + 20*sin(u*12 - t*4)]", …]` makes a travelling wave.
+- Procedural fills: `{"noise": {"scale": 40, "octaves": 3, "speed": 0.5, "stops": […]}}`,
+  `{"checker": {"size": 20, "a": […], "b": […]}}`,
+  `{"stripes": {"width": 14, "angle": 30, "a": […], "b": […], "speed": 0}}`.
+- `"dash": [12, 8]` with `"dash_offset": "t*40"` (marching ants).
+- Boolean ops on the fill:
+  `"ops": [{"op": "subtract", "path": "ellipse", "size": [50, 50], "offset": [30, 30]}]`
+  (`union`, `subtract`, `intersect`, `xor`; each op is a shape, applied in order;
+  the stroke follows the base path).
+- Blends: `normal multiply screen add difference lighten darken overlay`.
+
+### Shaders
+
+A `shader` layer or a `shader` effect runs your WGSL. Write one function:
+
+```wgsl
+fn shade(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {   // returns straight RGBA
+  let c = input(uv);                                      // effect: the layer's picture
+  return vec4(c.rgb * (0.5 + 0.5 * noise(px / 40.0 + vec2(u.time, 0.0))), c.a);
+}
+```
+
+`uv` is 0..1 over the layer, `px` layer pixels. Available: `u.resolution`,
+`u.time` (scene time), `u.lt` (layer time), `param(i)` (i < 16) and
+`u.colors[i]` (i < 4, straight 0..1), `input(uv)`, `input_px(px)`, `hash(p)`
+and `noise(p)`. A layer takes `"size"`, `"params": [1.0, "sin(t)", …]` and
+`"colors": [[255, 200, 60, 255], …]`; the effect takes `p0`..`p15` and
+`c0`..`c3`. `code` is inline or a path to a `.wgsl` file. Both backends
+render shaders on the GPU (the CLI through a headless device); `cutout check`
+fails with a clear message when there is no adapter, and compile errors show
+with line numbers in `cutout check` and under the code in the inspector.
 
 ## Library and parts
 
@@ -222,6 +429,82 @@ typewriter, flip in and highlight sweep. Each adds keys from the playhead,
 sampling the layer's own values at the ends of its window so the animation
 before and after carries on (keys of that property inside the window are
 replaced).
+
+## Making components
+
+A component is a scene with `params`. Put it in the project's
+`scripts/cutout/components/` folder (`cutout new component <name>` starts
+one there); the Insert panel lists that folder (or the `components` folders
+in library.json) with the parts and inserts a component as a comp layer.
+
+```json
+"params": [{"key": "value", "label": "Value", "type": "number", "default": 75, "min": 0, "max": 100},
+           {"key": "color", "type": "color", "default": [214, 52, 40, 255]}]
+```
+
+Types: `number`, `text`, `color`, `image`, `choice` (with `choices`), `bool`.
+Inside the component, expressions read `p.value`; any string field can splice
+`"{{p.label}}"`; a color field can be just `"p.color"`. An instance sets them
+on its comp layer, each a constant, keys or an expression:
+
+```json
+{"id": "ring", "type": "comp", "path": "scripts/cutout/components/progress_ring.json",
+ "params": {"value": [{"t": 0, "v": 0}, {"t": 2.5, "v": 100, "ease": "out"}], "label": "loaded"},
+ "transform": {"position": [540, 700]}}
+```
+
+Unset params use their defaults; instances with different values cache
+separately. A component without a `background` is transparent. In the editor
+the comp's inspector shows a control per param (sliders with key buttons,
+color pickers, image pickers from the param's `dir`). A part file can also be
+just a reference, `{"name": "Ring", "component": "scripts/cutout/components/progress_ring.json", "params": {"value": 30}}`.
+Check the look with `cutout preview component.json --params value=40 --params 'color=[40,120,220,255]' --frames 8 -o /tmp/sheet.png`.
+
+Googly eye (the pupil rattles around; `wobble` scales it):
+
+```json
+{"width": 200, "height": 200, "duration": 2,
+ "params": [{"key": "pupil", "label": "Pupil color", "type": "color", "default": [20, 20, 24, 255]},
+            {"key": "wobble", "label": "Wobble", "type": "number", "default": 1, "min": 0, "max": 3}],
+ "layers": [
+  {"id": "white", "type": "shape", "path": "ellipse", "size": [180, 180], "fill": [250, 248, 240, 255],
+   "stroke": [20, 20, 24, 255], "stroke_width": 6, "transform": {"position": [100, 100], "anchor": [0.5, 0.5]}},
+  {"id": "pupil", "type": "shape", "path": "ellipse", "size": [80, 80], "fill": "p.pupil",
+   "transform": {"anchor": [0.5, 0.5], "position": "[100 + 34*p.wobble*noise(t*3, 1), 110 + 30*p.wobble*noise(t*3, 7)]"}},
+  {"id": "glint", "type": "shape", "path": "ellipse", "size": [18, 18], "fill": [255, 255, 255, 230], "parent": "pupil",
+   "transform": {"position": [-14, -14], "anchor": [0.5, 0.5]}}]}
+```
+
+Progress ring with a counter (`value` 0..100, `color`, `label`):
+
+```json
+{"width": 300, "height": 300, "duration": 3,
+ "params": [{"key": "value", "label": "Value", "type": "number", "default": 75, "min": 0, "max": 100},
+            {"key": "color", "label": "Color", "type": "color", "default": [214, 52, 40, 255]},
+            {"key": "label", "label": "Label", "type": "text", "default": "done"}],
+ "layers": [
+  {"id": "track", "type": "shape", "path": "ellipse", "size": [240, 240], "fill": null,
+   "stroke": [0, 0, 0, 40], "stroke_width": 22, "transform": {"position": [150, 150], "anchor": [0.5, 0.5]}},
+  {"id": "arc", "type": "shape", "path": "ellipse", "size": [240, 240], "fill": null, "stroke": "p.color",
+   "stroke_width": 22, "cap": "round", "trim": "clamp(p.value, 0, 100)/100",
+   "transform": {"position": [150, 150], "anchor": [0.5, 0.5], "rotation": -90}},
+  {"id": "count", "type": "text", "text": "{round(p.value)}%", "size": 72, "color": [24, 22, 20, 255],
+   "transform": {"position": [150, 140], "anchor": [0.5, 0.5]}},
+  {"id": "label", "type": "text", "text": "{{p.label}}", "font": "mono", "size": 26, "color": [90, 86, 80, 255],
+   "transform": {"position": [150, 198], "anchor": [0.5, 0.5]}}]}
+```
+
+Procedural flame (a shader; `height` and the tip `color`):
+
+```json
+{"width": 240, "height": 360, "duration": 2,
+ "params": [{"key": "height", "label": "Height", "type": "number", "default": 1, "min": 0.3, "max": 1.5},
+            {"key": "color", "label": "Tip color", "type": "color", "default": [255, 210, 80, 255]}],
+ "layers": [
+  {"id": "fire", "type": "shader", "size": [240, 360], "params": ["p.height"], "colors": ["p.color", [200, 30, 0, 255]],
+   "transform": {"position": [120, 180], "anchor": [0.5, 0.5]},
+   "code": "fn shade(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {\n  let y = (1.0 - uv.y) / param(0);\n  let n = noise(vec2(uv.x * 5.0, y * 3.0 - u.time * 4.0));\n  let half = 0.32 * (1.0 - y) * (0.7 + 0.6 * n);\n  let a = smoothstep(half, half - 0.06, abs(uv.x - 0.5)) * step(0.0, 1.0 - y);\n  return vec4(mix(u.colors[1].rgb, u.colors[0].rgb, clamp(y * 1.4, 0.0, 1.0)), a);\n}"}]}
+```
 
 ## Editor
 

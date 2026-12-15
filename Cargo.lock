@@ -894,6 +894,7 @@ dependencies = [
  "cutout-core",
  "image",
  "rayon",
+ "serde_json",
 ]
 
 [[package]]
@@ -904,6 +905,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "image",
+ "naga",
  "pollster",
  "rayon",
  "serde",

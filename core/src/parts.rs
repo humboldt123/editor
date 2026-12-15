@@ -39,6 +39,7 @@ pub enum ParamKind {
     Image,
     Color,
     Number,
+    Bool,
 }
 
 /// A choice: a plain value, or one that also sets other variables.
@@ -87,6 +88,11 @@ pub struct Param {
     /// Text params: edit in a multi-line box.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// Number params: slider range (components).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f32>,
 }
 
 impl Param {
@@ -191,11 +197,59 @@ pub fn highlight_boxes(root: &Path, image: &str) -> Vec<[f32; 4]> {
 impl Part {
     pub fn load(path: &Path) -> Result<Part> {
         let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let p: Part = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+        let v: Value = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
+        // a component file, or a part that's just a component reference: one comp layer
+        if crate::component::is_component(&v) && v.get("width").is_some() {
+            return Part::of_component(path, &v, None);
+        }
+        if let Some(c) = v.get("component").and_then(|c| c.as_str()) {
+            let root = crate::scene::find_root(path);
+            let cp = if Path::new(c).is_absolute() { PathBuf::from(c) } else { root.join(c) };
+            let cs = std::fs::read_to_string(&cp).with_context(|| format!("component {}", cp.display()))?;
+            let cv: Value = serde_json::from_str(&cs).with_context(|| format!("parsing {}", cp.display()))?;
+            let mut p = Part::of_component(&cp, &cv, Some(&v))?;
+            if let Some(n) = v.get("name").and_then(|n| n.as_str()) {
+                p.name = n.to_string();
+            }
+            return Ok(p);
+        }
+        let p: Part = serde_json::from_value(v).with_context(|| format!("parsing {}", path.display()))?;
         if p.layers.is_empty() {
             bail!("{}: a part needs at least one layer", path.display());
         }
         Ok(p)
+    }
+
+    /// A part that inserts the component at `path` as one comp layer, its
+    /// params asked for in the Insert form and kept on the layer. `wrapper`
+    /// is a part file `{"component": ..., "params": {key: default}, ...}`.
+    pub fn of_component(path: &Path, comp: &Value, wrapper: Option<&Value>) -> Result<Part> {
+        let mut params: Vec<Param> = serde_json::from_value(comp.get("params").cloned().unwrap_or(json!([]))).context("component params")?;
+        if let Some(over) = wrapper.and_then(|w| w.get("params")).and_then(|p| p.as_object()) {
+            for p in &mut params {
+                if let Some(d) = over.get(&p.key) {
+                    p.default = d.clone();
+                }
+            }
+        }
+        let root = crate::scene::find_root(path);
+        let rel = path.strip_prefix(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string_lossy().to_string());
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "component".into());
+        let (w, h) = (comp.get("width").and_then(|v| v.as_f64()).unwrap_or(400.0), comp.get("height").and_then(|v| v.as_f64()).unwrap_or(400.0));
+        let dur = comp.get("duration").and_then(|v| v.as_f64()).unwrap_or(2.0);
+        let mut inst = Map::new();
+        for p in &params {
+            inst.insert(p.key.clone(), json!(format!("{{{{{}}}}}", p.key)));
+        }
+        let mut layer = json!({"id": slug(&stem), "type": "comp", "path": rel, "loop": true, "params": inst, "out": dur,
+            "transform": {"position": [w / 2.0, h / 2.0]}});
+        if let Some(ex) = wrapper.and_then(|w| w.get("layer")).and_then(|l| l.as_object()) {
+            for (k, v) in ex {
+                layer[k] = v.clone();
+            }
+        }
+        let desc = comp.get("notes").and_then(|n| n.as_str()).unwrap_or("").to_string();
+        Ok(Part { name: wrapper.and_then(|w| w.get("name")).and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| stem.replace(['_', '-'], " ")), icon: Some("cube".into()), description: desc, params, layers: vec![layer], sounds: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -540,7 +594,7 @@ pub fn part_from_layers(scene: &Scene, idx: &[usize], name: &str) -> Result<Part
             if tx.lines.is_empty() && !tx.text.is_empty() && !tx.text.contains("{{") {
                 let base = slug(&l.id);
                 let key = if params.iter().any(|p| p.key == base) { (2..).map(|n| format!("{base}_{n}")).find(|k| !params.iter().any(|p| &p.key == k)).unwrap() } else { base };
-                params.push(Param { key: key.clone(), label: format!("Text ({})", l.id), kind: ParamKind::Text, choices: vec![], default: json!(tx.text), dir: None, multiline: tx.text.contains('\n') });
+                params.push(Param { key: key.clone(), label: format!("Text ({})", l.id), kind: ParamKind::Text, min: None, max: None, choices: vec![], default: json!(tx.text), dir: None, multiline: tx.text.contains('\n') });
                 o.insert("text".into(), json!(format!("{{{{{key}}}}}")));
             }
         }

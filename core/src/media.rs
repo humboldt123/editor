@@ -82,6 +82,12 @@ pub struct CompSpec {
     pub looped: bool,
     #[serde(default, skip_serializing_if = "Edge::is_transparent")]
     pub edge: Edge,
+    /// Round the picture's corners (px).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub radius: f32,
+    /// Values for the component's `params` (numbers and colors may be keys or expressions).
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -94,7 +100,7 @@ fn one_track() -> Track<f32> {
     Track::constant(1.0)
 }
 fn is_one_track(t: &Track<f32>) -> bool {
-    !t.is_animated() && t.keys[0].v == 1.0
+    t.is_const(&1.0)
 }
 
 /// ∫ track dt from a to b (scene seconds). Constant tracks are exact; keyed

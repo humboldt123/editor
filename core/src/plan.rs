@@ -151,6 +151,13 @@ pub struct Pose {
 }
 
 pub fn pose(layer: &Layer, t: f32) -> Pose {
+    // expressions see this layer's own in-time and length
+    let sc = crate::expr::scope();
+    let dur = layer.t_out.map_or(sc.scene_dur - layer.t_in, |o| o - layer.t_in);
+    crate::expr::with_scope(crate::expr::Scope { layer_in: layer.t_in, dur, ..sc }, || pose_raw(layer, t))
+}
+
+fn pose_raw(layer: &Layer, t: f32) -> Pose {
     let tr = &layer.transform;
     let mut p = Pose {
         position: tr.position.eval(t),
@@ -180,6 +187,59 @@ pub fn pose(layer: &Layer, t: f32) -> Pose {
     }
     p.opacity = p.opacity.clamp(0.0, 1.0);
     p
+}
+
+/// The pose including `follow` (needs the scene to find the path layer).
+pub fn pose_in(scene: &Scene, layer: &Layer, t: f32) -> Pose {
+    let mut p = pose(layer, t);
+    if let Some(f) = &layer.follow {
+        follow(scene, layer, f, &mut p, t);
+    }
+    p
+}
+
+fn follow(scene: &Scene, layer: &Layer, f: &crate::fx::Follow, p: &mut Pose, t: f32) {
+    let sc = crate::expr::scope();
+    let dur = layer.t_out.map_or(sc.scene_dur - layer.t_in, |o| o - layer.t_in);
+    let prog = crate::expr::with_scope(crate::expr::Scope { layer_in: layer.t_in, dur, ..sc }, || f.progress.eval(t));
+    let frac = if f.looped { prog.rem_euclid(1.0) } else { prog.clamp(0.0, 1.0) };
+    let mut pts: Vec<Vec2> = match &f.path {
+        crate::fx::FollowPath::Points(v) => v.clone(),
+        crate::fx::FollowPath::Layer(id) => {
+            let Some(pl) = scene.layer(id).filter(|pl| pl.id != layer.id) else { return };
+            let LayerKind::Shape(sh) = &pl.kind else { return };
+            let at = crate::expr::with_scope(layer_scope(scene, pl, 0, 1), || sh.at(t));
+            let Some(mut poly) = crate::shape::outline(&at).into_iter().next() else { return };
+            use crate::shape::PathKind as K;
+            if matches!(sh.path, K::Rect | K::Ellipse | K::Polygon) || sh.closed {
+                if let Some(first) = poly.first().copied() {
+                    poly.push(first);
+                }
+            }
+            let pp = crate::expr::with_scope(layer_scope(scene, pl, 0, 1), || pose(pl, t));
+            let m = layer_to_canvas(scene, pl, &pp, at.size, t);
+            poly.iter().map(|q| m.apply(*q)).collect()
+        }
+    };
+    if f.closed && matches!(f.path, crate::fx::FollowPath::Points(_)) {
+        if let Some(first) = pts.first().copied() {
+            pts.push(first);
+        }
+    }
+    let Some((mut pt, ang)) = crate::fx::along(&pts, frac) else { return };
+    let mut ang = ang;
+    if layer.parent.is_some() {
+        let (pf, _) = parent_frame(scene, layer, t);
+        if let Some(inv) = pf.invert() {
+            pt = inv.apply(pt);
+            let d = inv.apply_vec([ang.to_radians().cos(), ang.to_radians().sin()]);
+            ang = d[1].atan2(d[0]).to_degrees();
+        }
+    }
+    p.position = pt;
+    if f.orient {
+        p.rotation += ang;
+    }
 }
 
 /// Layer-local px (0..size) -> canvas px.
@@ -224,6 +284,11 @@ pub fn layer_quad(p: &Pose, size: Vec2, focal: f32) -> [Vec2; 4] {
 /// Canvas px -> what the camera sees, in canvas px (kit.py camera(): zoom about
 /// a focus point, clamped so the frame never leaves the canvas).
 pub fn camera(scene: &Scene, t: f32) -> Affine {
+    let sc = crate::expr::Scope { scene_dur: scene.duration, dur: scene.duration, fps: scene.fps, ..crate::expr::scope() };
+    crate::expr::with_scope(sc, || camera_raw(scene, t))
+}
+
+fn camera_raw(scene: &Scene, t: f32) -> Affine {
     let (w, h) = (scene.width as f32, scene.height as f32);
     let z = scene.camera.zoom.eval(t).max(0.01);
     let f = scene.camera.focus.as_ref().map_or([w / 2.0, h / 2.0], |tr| tr.eval(t));
@@ -274,6 +339,8 @@ pub struct DrawItem {
     pub comp: Option<Arc<FramePlan>>,
     /// Extend the picture past its content rect (clamp or mirror) over the whole output.
     pub edge: Option<EdgeDraw>,
+    /// Sample the nearest texel (layer `sampling: nearest`).
+    pub nearest: bool,
 }
 
 impl DrawItem {
@@ -364,75 +431,498 @@ pub fn build_opts(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_came
 
 /// `stack`: the comp scenes we're inside (to refuse a scene that includes itself).
 pub(crate) fn build_nested(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
+    build_inner(scene, assets, t, res, use_camera, &Affine::IDENTITY, errors, stack)
+}
+
+/// The expression scope of copy i (of n) of a layer.
+pub fn layer_scope(scene: &Scene, layer: &Layer, i: usize, n: usize) -> crate::expr::Scope {
+    crate::expr::Scope {
+        layer_in: layer.t_in,
+        dur: layer.end(scene.duration) - layer.t_in,
+        scene_dur: scene.duration,
+        fps: scene.fps,
+        i: i as f32,
+        n: n as f32,
+        u: 0.0,
+        copy: i as f32,
+    }
+}
+
+/// The canvas frame a layer's position lives in, from its `parent` chain
+/// (each parent: translate to its position, turn, scale), and the parents'
+/// opacity multiplied. Identity and 1 without a parent.
+pub fn parent_frame(scene: &Scene, layer: &Layer, t: f32) -> (Affine, f32) {
+    let mut chain = vec![];
+    let mut cur = layer.parent.as_deref();
+    while let Some(id) = cur {
+        let Some(p) = scene.layer(id) else { break };
+        if chain.len() > 32 || p.id == layer.id || chain.iter().any(|c: &&Layer| c.id == p.id) {
+            break;
+        }
+        chain.push(p);
+        cur = p.parent.as_deref();
+    }
+    let mut m = Affine::IDENTITY;
+    let mut op = 1.0;
+    for p in chain.iter().rev() {
+        let pp = pose_in(scene, p, t);
+        m = m
+            .then_after(&Affine::translate(pp.position[0], pp.position[1]))
+            .then_after(&Affine::rotate(pp.rotation))
+            .then_after(&Affine::scale(pp.scale * pp.scale_xy[0], pp.scale * pp.scale_xy[1]));
+        op *= pp.opacity;
+    }
+    (m, op)
+}
+
+/// Layer px -> canvas px including parents (what the stage outline uses).
+pub fn layer_to_canvas(scene: &Scene, layer: &Layer, p: &Pose, size: Vec2, t: f32) -> Affine {
+    parent_frame(scene, layer, t).0.then_after(&local_to_canvas(p, size))
+}
+
+/// Is the layer drawn inside a `unit` group (not on its own)?
+pub fn in_unit_group(scene: &Scene, layer: &Layer) -> bool {
+    let mut cur = layer.parent.as_deref();
+    let mut n = 0;
+    while let Some(id) = cur {
+        let Some(p) = scene.layer(id) else { return false };
+        if is_unit_group(p) {
+            return true;
+        }
+        n += 1;
+        if n > 32 {
+            return false;
+        }
+        cur = p.parent.as_deref();
+    }
+    false
+}
+
+/// Does the layer's picture go through the effect stack?
+/// A group drawn as one picture: `unit`, or with effects, masks or a matte
+/// (they clip and process everything inside it).
+pub fn is_unit_group(layer: &Layer) -> bool {
+    matches!(&layer.kind, LayerKind::Group(g) if g.unit) || (matches!(layer.kind, LayerKind::Group(_)) && needs_fx(layer))
+}
+
+pub fn needs_fx(layer: &Layer) -> bool {
+    layer.effects.iter().any(|e| e.enabled) || !layer.mask.is_empty() || layer.matte.is_some()
+}
+
+/// Ids of layers used as hidden track mattes.
+fn hidden_mattes(scene: &Scene) -> std::collections::HashSet<&str> {
+    scene.layers.iter().filter_map(|l| l.matte.as_ref().filter(|m| !m.show).map(|m| m.layer.as_str())).collect()
+}
+
+struct Ctx<'a> {
+    scene: &'a Scene,
+    view: Affine,
+    stack: &'a mut Vec<PathBuf>,
+    errors: &'a mut Vec<String>,
+    /// Matte lookups in progress (cycle guard).
+    mattes: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera: bool, pre: &Affine, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> FramePlan {
     let ow = ((scene.width as f32 * res).round() as u32).max(1);
     let oh = ((scene.height as f32 * res).round() as u32).max(1);
     let cam = if use_camera { camera(scene, t) } else { Affine::IDENTITY };
-    let view = Affine::scale(res, res).then_after(&cam);
+    let view = Affine::scale(res, res).then_after(&cam).then_after(pre);
     let bg = scene.background;
     let ba = bg[3] as f32 / 255.0;
-    let mut items = vec![];
-    for i in draw_order(scene, t) {
-        let layer = &scene.layers[i];
-        if !layer.visible_at(t) {
-            continue;
-        }
-        let p = pose(layer, t);
-        if p.opacity <= 0.0 || p.scale.abs() < 1e-5 || p.scale_xy[0].abs() < 1e-5 || p.scale_xy[1].abs() < 1e-5 {
-            continue;
-        }
-        if let LayerKind::Comp(spec) = &layer.kind {
-            match crate::comp::item(layer, spec, i, &p, &view, assets, t, errors, stack) {
-                Ok(Some(it)) => items.push(it),
-                Ok(None) => {}
-                Err(e) => errors.push(format!("layer \"{}\": {e:#}", layer.id)),
-            }
-            continue;
-        }
-        // captions pick their texture from the words; the line fades and rises as it comes in
-        let mut cap = (1.0f32, 0.0f32);
-        let got = match &layer.kind {
-            crate::scene::LayerKind::Captions(c) => crate::captions::layer_tex(scene, assets, layer, c, t).map(|o| {
-                o.map(|(k, tex, fade, dy)| {
-                    cap = (fade, dy);
-                    (k, tex)
-                })
-            }),
-            _ => assets.layer_tex(layer, t),
-        };
-        let (key, tex) = match got {
-            Ok(Some(x)) => x,
-            Ok(None) => continue, // still loading (counted in assets.loading)
-            Err(e) => {
-                errors.push(format!("{e:#}"));
+    let background = [bg[0] as f32 / 255.0 * ba, bg[1] as f32 / 255.0 * ba, bg[2] as f32 / 255.0 * ba, ba];
+    let base_scope = crate::expr::Scope { scene_dur: scene.duration, fps: scene.fps, ..Default::default() };
+    let mut items: Vec<DrawItem> = vec![];
+    // a component's params (instances set them as the defaults)
+    let pvals = (!scene.params.is_empty()).then(|| crate::component::numeric(&crate::component::resolve(&scene.params, &Default::default(), t)));
+    let mut body = || crate::expr::with_scope(base_scope, || {
+        let hidden = hidden_mattes(scene);
+        let mut cx = Ctx { scene, view, stack, errors, mattes: vec![] };
+        for i in draw_order(scene, t) {
+            let layer = &scene.layers[i];
+            if hidden.contains(layer.id.as_str()) || in_unit_group(scene, layer) {
                 continue;
             }
-        };
-        let m = view
-            .then_after(&local_to_canvas(&p, tex.size))
-            .then_after(&Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1));
-        let Some(inv) = m.invert() else { continue };
-        let pre = Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1);
-        let Some((h, shade)) = turn(layer, &p, &view, tex.size, &pre, tex.w as f32, tex.h as f32) else { continue };
-        let edge = edge_of(layer, &tex, 1.0);
-        let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some() && edge.is_none()).map(|s| {
-            // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
-            let off = view.apply_vec([s.dx.eval(t), s.dy.eval(t)]);
-            ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha.eval(t).max(0.0) }
-        });
-        let glow = layer.glow.as_ref().filter(|_| tex.glow.is_some() && edge.is_none()).map(|g| ShadowDraw { offset: [0.0, 0.0], color: g.color.map(|c| c as f32 / 255.0), alpha: g.alpha.eval(t).max(0.0) }).filter(|g| g.alpha > 0.0);
-        items.push(DrawItem { layer: i, key, lod: lod_for(&inv), tex, m, inv, opacity: p.opacity * cap.0, shadow, glow, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), h, shade, comp: None, edge });
+            match &layer.kind {
+                LayerKind::Adjustment(_) => {
+                    if layer.visible_at(t) {
+                        let p = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || pose(layer, t));
+                        let (_, pop) = parent_frame(scene, layer, t);
+                        let fx: Vec<crate::fx::EffectAt> = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || layer.effects.iter().filter_map(|e| e.at(t, res)).collect());
+                        let masks: Vec<crate::fx::MaskAt> = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || layer.mask.iter().map(|m| m.at(t, res)).collect());
+                        let opacity = p.opacity * pop;
+                        if opacity > 0.0 && (!fx.is_empty() || !masks.is_empty()) {
+                            match whole_frame(assets, &mut items, &fx, &masks, t, res, ow, oh, background, &format!("adj|{}", layer.id)) {
+                                Ok(it) => {
+                                    let it = DrawItem { layer: i, opacity, blend: layer.blend, grade: layer.grade.as_ref().and_then(|g| g.at(t)), ..it };
+                                    // a track matte limits where the adjusted copy shows (text-shaped inverts)
+                                    let it = if layer.matte.is_some() {
+                                        let mut only_matte = layer.clone();
+                                        only_matte.effects.clear();
+                                        only_matte.mask = Default::default();
+                                        fx_item(&mut cx, assets, &only_matte, it, t, 1.0)
+                                    } else {
+                                        Some(it)
+                                    };
+                                    items.extend(it);
+                                }
+                                Err(e) => cx.errors.push(format!("layer \"{}\": {e:#}", layer.id)),
+                            }
+                        }
+                    }
+                    continue;
+                }
+                LayerKind::Group(_) if !is_unit_group(layer) => continue,
+                _ => {}
+            }
+            let n = layer.repeat.as_ref().map_or(1, |r| crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || r.count_at(t)));
+            let copies: Vec<usize> = if layer.repeat.as_ref().map_or(false, |r| r.reverse) { (0..n).rev().collect() } else { (0..n).collect() };
+            for c in copies {
+                crate::expr::with_scope(layer_scope(scene, layer, c, n), || {
+                    let off = layer.repeat.as_ref().map(|r| r.copy(c, t));
+                    if let Some(it) = layer_item(&mut cx, assets, i, t, off) {
+                        items.push(it);
+                    }
+                });
+            }
+        }
+        // scene `post` effects over the finished frame
+        if !scene.post.is_empty() {
+            let fx: Vec<crate::fx::EffectAt> = scene.post.iter().filter_map(|e| e.at(t, res)).collect();
+            if !fx.is_empty() {
+                match whole_frame(assets, &mut items, &fx, &[], t, res, ow, oh, background, "post") {
+                    Ok(it) => items.push(it),
+                    Err(e) => cx.errors.push(format!("post effects: {e:#}")),
+                }
+            }
+        }
+    });
+    match pvals {
+        Some(p) => crate::expr::with_params(p, &mut body),
+        None => body(),
     }
     let fx = &scene.effects;
     FramePlan {
         width: ow,
         height: oh,
         res,
-        background: [bg[0] as f32 / 255.0 * ba, bg[1] as f32 / 255.0 * ba, bg[2] as f32 / 255.0 * ba, ba],
+        background,
         items,
         grain: fx.grain,
         grain_frame: ((t * fx.grain_fps.max(0.01)).floor().max(0.0) as u32) % 6,
         vignette: fx.vignette,
     }
+}
+
+/// Render what's drawn so far (on the CPU), run effects and masks over it and
+/// return it as one full-frame item (adjustment layers and scene `post`).
+#[allow(clippy::too_many_arguments)]
+fn whole_frame(assets: &mut Assets, items: &mut Vec<DrawItem>, fx: &[crate::fx::EffectAt], masks: &[crate::fx::MaskAt], t: f32, res: f32, ow: u32, oh: u32, background: [f32; 4], tag: &str) -> Result<DrawItem> {
+    let sub = FramePlan { width: ow, height: oh, res, background, items: std::mem::take(items), grain: 0.0, grain_frame: 0, vignette: 0.0 };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    {
+        use std::hash::{Hash, Hasher};
+        crate::comp::plan_hash(&sub).hash(&mut h);
+        for e in fx {
+            e.key().hash(&mut h);
+        }
+        format!("{masks:?}").hash(&mut h);
+        let _ = h.finish();
+    }
+    let key = format!("{tag}|{ow}x{oh}|{:016x}", std::hash::Hasher::finish(&h));
+    let partial = assets.loading > 0;
+    crate::fx::SHADER_ROOT.with(|r| *r.borrow_mut() = assets.root.clone());
+    let built = assets.cached_or_build(&key, |_| {
+        let img = crate::cpu::render(&sub);
+        let size = [ow as f32, oh as f32];
+        let im = crate::fx::Img::from_straight(&img, [0.0, 0.0], size);
+        let cx = crate::fx::FxCtx { t, default_edge: crate::fx::EdgeMode::Clamp, px: res };
+        let out = crate::fx::process_frame(im, fx, masks, &cx);
+        Ok(crate::raster::make_tex(&out.to_straight(), [0.0, 0.0], size, None))
+    });
+    *items = sub.items;
+    if partial {
+        assets.forget(&key);
+    }
+    if let Some(e) = crate::fx::SHADER_ERR.with(|x| x.borrow_mut().take()) {
+        anyhow::bail!("{e}");
+    }
+    let tex = built?;
+    Ok(DrawItem {
+        layer: usize::MAX,
+        key,
+        tex,
+        m: Affine::IDENTITY,
+        inv: Affine::IDENTITY,
+        opacity: 1.0,
+        lod: 0.0,
+        shadow: None,
+        glow: None,
+        blend: crate::shape::Blend::Normal,
+        grade: None,
+        h: None,
+        shade: 0.0,
+        comp: None,
+        edge: None,
+        nearest: false,
+    })
+}
+
+/// One layer (one repeater copy) as a draw item: pose, parents, texture,
+/// effects, masks and matte. Call inside the copy's expression scope.
+fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<crate::fx::CopyOffset>) -> Option<DrawItem> {
+    let scene = cx.scene;
+    let layer = &scene.layers[i];
+    let tt = t + off.map_or(0.0, |o| o.time);
+    if !layer.visible_at(tt) {
+        return None;
+    }
+    let mut p = pose_in(scene, layer, tt);
+    if let Some(o) = off {
+        p.position = [p.position[0] + o.position[0], p.position[1] + o.position[1]];
+        p.rotation += o.rotation;
+        p.scale *= o.scale;
+        p.opacity = (p.opacity * o.opacity).clamp(0.0, 1.0);
+    }
+    let (pf, pop) = parent_frame(scene, layer, tt);
+    p.opacity *= pop;
+    if p.opacity <= 0.0 || p.scale.abs() < 1e-5 || p.scale_xy[0].abs() < 1e-5 || p.scale_xy[1].abs() < 1e-5 {
+        return None;
+    }
+    let lview = cx.view.then_after(&pf);
+    let mut kt = 1.0;
+    let base = match &layer.kind {
+        LayerKind::Comp(spec) => match crate::comp::item(layer, spec, i, &p, &lview, assets, tt, cx.errors, cx.stack) {
+            Ok(Some(mut it)) => {
+                // comps are rendered at the size they're shown: texture px per layer px
+                kt = (it.tex.w as f32 - 2.0 * it.tex.origin[0]) / it.tex.size[0].max(1e-3);
+                it.nearest = layer.sampling == crate::fx::Sampling::Nearest;
+                it
+            }
+            Ok(None) => return None,
+            Err(e) => {
+                cx.errors.push(format!("layer \"{}\": {e:#}", layer.id));
+                return None;
+            }
+        },
+        _ => {
+            // captions pick their texture from the words; the line fades and rises as it comes in
+            let mut cap = (1.0f32, 0.0f32);
+            let got = match &layer.kind {
+                LayerKind::Captions(c) => crate::captions::layer_tex(scene, assets, layer, c, tt).map(|o| {
+                    o.map(|(k, tex, fade, dy)| {
+                        cap = (fade, dy);
+                        (k, tex)
+                    })
+                }),
+                LayerKind::Group(g) => group_tex(cx, assets, layer, g, tt).map(Some),
+                _ => {
+                    // shown bigger than 1:1? text and stickers are rebuilt at that size
+                    let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
+                    kt = crate::assets::raster_bucket(layer, shown);
+                    crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt))
+                }
+            };
+            let (key, tex) = match got {
+                Ok(Some(x)) => x,
+                Ok(None) => return None, // still loading (counted in assets.loading)
+                Err(e) => {
+                    cx.errors.push(format!("{e:#}"));
+                    return None;
+                }
+            };
+            make_item(layer, i, key, tex, &p, &lview, &cx.view, cap, tt, kt)?
+        }
+    };
+    if !needs_fx(layer) {
+        return Some(base);
+    }
+    fx_item(cx, assets, layer, base, tt, kt)
+}
+
+/// The draw item for a texture at a pose (`lview` includes the parents; the
+/// shadow offset lives on screen, so it uses `view`).
+#[allow(clippy::too_many_arguments)]
+fn make_item(layer: &Layer, i: usize, key: String, tex: Arc<Tex>, p: &Pose, lview: &Affine, view: &Affine, cap: (f32, f32), t: f32, k: f32) -> Option<DrawItem> {
+    // texture px -> layer px (k texture px per layer px when rebuilt at the shown size)
+    let pre = if k == 1.0 { Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1) } else { Affine::scale(1.0 / k, 1.0 / k).then_after(&Affine::translate(-tex.origin[0], -tex.origin[1] + cap.1 * k)) };
+    let m = lview.then_after(&local_to_canvas(p, tex.size)).then_after(&pre);
+    let inv = m.invert()?;
+    let (h, shade) = turn(layer, p, lview, tex.size, &pre, tex.w as f32, tex.h as f32)?;
+    let edge = edge_of(layer, &tex, k);
+    let shadow = layer.shadow.as_ref().filter(|_| tex.shadow.is_some() && edge.is_none()).map(|s| {
+        // shadow offsets live on screen; the camera zoom scales them like the rest of the frame
+        let off = view.apply_vec([s.dx.eval(t), s.dy.eval(t)]);
+        ShadowDraw { offset: off, color: [s.color[0] as f32 / 255.0, s.color[1] as f32 / 255.0, s.color[2] as f32 / 255.0], alpha: s.alpha.eval(t).max(0.0) }
+    });
+    let glow = layer.glow.as_ref().filter(|_| tex.glow.is_some() && edge.is_none()).map(|g| ShadowDraw { offset: [0.0, 0.0], color: g.color.map(|c| c as f32 / 255.0), alpha: g.alpha.eval(t).max(0.0) }).filter(|g| g.alpha > 0.0);
+    let grade = if layer.grade_before_sticker { None } else { layer.grade.as_ref().and_then(|g| g.at(t)) };
+    Some(DrawItem {
+        layer: i,
+        key,
+        lod: lod_for(&inv),
+        tex,
+        m,
+        inv,
+        opacity: p.opacity * cap.0,
+        shadow,
+        glow,
+        blend: layer.blend,
+        grade,
+        h,
+        shade,
+        comp: None,
+        edge,
+        nearest: layer.sampling == crate::fx::Sampling::Nearest,
+    })
+}
+
+/// A `unit` group's picture: its children drawn together (CPU) at layer px,
+/// the group's anchor point at their origin, then its sticker/shadow/glow.
+fn group_tex(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, g: &crate::fx::GroupSpec, t: f32) -> Result<(String, Arc<Tex>)> {
+    let scene = cx.scene;
+    // the group's descendants, in scene order; its direct children lose the parent link
+    let mut ids: Vec<&str> = vec![layer.id.as_str()];
+    let mut layers = vec![];
+    for _ in 0..32 {
+        let before = layers.len();
+        for l in &scene.layers {
+            if l.parent.as_deref().map_or(false, |p| ids.contains(&p)) && !ids.contains(&l.id.as_str()) {
+                ids.push(l.id.as_str());
+                layers.push(l);
+            }
+        }
+        if layers.len() == before {
+            break;
+        }
+    }
+    let mut sub_layers: Vec<Layer> = scene.layers.iter().filter(|l| layers.iter().any(|c| c.id == l.id)).cloned().collect();
+    for l in &mut sub_layers {
+        if l.parent.as_deref() == Some(layer.id.as_str()) {
+            l.parent = None;
+        }
+    }
+    let (w, h) = (g.size[0].max(1.0), g.size[1].max(1.0));
+    let sub = Scene {
+        width: w.ceil() as u32,
+        height: h.ceil() as u32,
+        background: [0, 0, 0, 0],
+        layers: sub_layers,
+        effects: Default::default(),
+        camera: Default::default(),
+        post: vec![],
+        ..scene.clone_shallow()
+    };
+    let anchor = layer.transform.anchor.eval(t);
+    let pre = Affine::translate(anchor[0] * w, anchor[1] * h);
+    let mut errs = vec![];
+    let plan = build_inner(&sub, assets, t, 1.0, false, &pre, &mut errs, cx.stack);
+    for e in errs {
+        cx.errors.push(format!("in group \"{}\": {e}", layer.id));
+    }
+    let key = format!("group|{}|{:016x}|{}", layer.id, crate::comp::plan_hash(&plan), assets.key_style(layer, t)?);
+    let tex = assets.cached_or_build(&key, |_| {
+        let img = crate::cpu::render(&plan);
+        Ok(Assets::finish_t(layer, img, [0.0, 0.0], [w, h], t))
+    })?;
+    Ok((key, tex))
+}
+
+/// Run the layer's effects, masks and matte over its texture and return the
+/// item drawing the result (same placement, the texture grown by the padding).
+fn fx_item(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, base: DrawItem, t: f32, kt: f32) -> Option<DrawItem> {
+    if base.tex.levels.is_empty() {
+        return Some(base);
+    }
+    let fxs: Vec<crate::fx::EffectAt> = layer.effects.iter().filter_map(|e| e.at(t, kt)).collect();
+    let masks: Vec<crate::fx::MaskAt> = layer.mask.iter().map(|m| m.at(t, kt)).collect();
+    let mut matte = None;
+    if let Some(mt) = &layer.matte {
+        use crate::fx::MatteMode;
+        let inverted = matches!(mt.mode, MatteMode::AlphaInverted | MatteMode::LumaInverted);
+        let found = cx.scene.layers.iter().position(|l| l.id == mt.layer);
+        let mi = match found {
+            Some(j) if !cx.mattes.contains(&mt.layer) && j != base.layer => {
+                cx.mattes.push(layer.id.clone());
+                let ml = &cx.scene.layers[j];
+                let it = crate::expr::with_scope(layer_scope(cx.scene, ml, 0, 1), || layer_item(cx, assets, j, t, None));
+                cx.mattes.pop();
+                it
+            }
+            Some(_) => {
+                cx.errors.push(format!("layer \"{}\": matte cycle through \"{}\"", layer.id, mt.layer));
+                None
+            }
+            None => {
+                cx.errors.push(format!("layer \"{}\": matte layer \"{}\" not found", layer.id, mt.layer));
+                None
+            }
+        };
+        match mi {
+            Some(m) if !m.tex.levels.is_empty() => {
+                let a_to_out = match &base.h {
+                    Some((h, _)) => *h,
+                    None => Homog::from_affine(&base.m),
+                };
+                let out_to_m = match &m.h {
+                    Some((_, hi)) => *hi,
+                    None => Homog::from_affine(&m.inv),
+                };
+                matte = Some(crate::fx::MatteSample { map: out_to_m.then_after(&a_to_out), key: m.key.clone(), level: m.tex.clone(), mode: mt.mode, opacity: m.opacity });
+            }
+            // nothing to show through: an alpha matte hides the layer, an inverted one leaves it
+            _ if !inverted => return None,
+            _ => {}
+        }
+    }
+    let size = [base.tex.size[0] * kt, base.tex.size[1] * kt];
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for e in &fxs {
+            e.key().hash(&mut h);
+        }
+        format!("{masks:?}").hash(&mut h);
+        if let Some(m) = &matte {
+            m.key.hash(&mut h);
+            m.map.0.iter().for_each(|v| ((v * 1e4).round() as i64).hash(&mut h));
+            (m.mode as u8, (m.opacity * 1e4) as i32).hash(&mut h);
+        }
+        format!("{}|fx{:016x}", base.key, h.finish())
+    };
+    let sh = Assets::shadow_sigma(layer).map(|s| s * kt);
+    let gl = Assets::glow_sigma(layer).map(|s| s * kt);
+    let btex = base.tex.clone();
+    crate::fx::SHADER_ROOT.with(|r| *r.borrow_mut() = assets.root.clone());
+    let built = assets.cached_or_build(&key, |_| {
+        let img = crate::fx::Img::from_level(&btex.levels[0], btex.origin, size);
+        let fcx = crate::fx::FxCtx { t, default_edge: crate::fx::EdgeMode::Transparent, px: kt };
+        let out = crate::fx::process(img, &fxs, &masks, matte.as_ref(), &fcx);
+        let mut tex = crate::raster::make_tex_glow(&out.to_straight(), out.origin, size, sh, gl);
+        tex.size = btex.size;
+        Ok(tex)
+    });
+    if let Some(e) = crate::fx::SHADER_ERR.with(|x| x.borrow_mut().take()) {
+        cx.errors.push(format!("layer \"{}\": {e}", layer.id));
+    }
+    let tex = match built {
+        Ok(t) => t,
+        Err(e) => {
+            cx.errors.push(format!("layer \"{}\": {e:#}", layer.id));
+            return Some(base);
+        }
+    };
+    // the texture grew by `pad` px on each side: shift the maps to match
+    let pad = [tex.origin[0] - btex.origin[0], tex.origin[1] - btex.origin[1]];
+    let sh = Affine::translate(-pad[0], -pad[1]);
+    let m = base.m.then_after(&sh);
+    let inv = Affine::translate(pad[0], pad[1]).then_after(&base.inv);
+    let h = base.h.map(|(h, hi)| (h.then_after(&Homog::from_affine(&sh)), Homog::from_affine(&Affine::translate(pad[0], pad[1])).then_after(&hi)));
+    let edge = base.edge.map(|e| EdgeDraw { rect: [e.rect[0] + pad[0], e.rect[1] + pad[1], e.rect[2] + pad[0], e.rect[3] + pad[1]], ..e });
+    let shadow = base.shadow.filter(|_| tex.shadow.is_some());
+    let glow = base.glow.filter(|_| tex.glow.is_some());
+    Some(DrawItem { key, tex, m, inv, h, edge, shadow, glow, comp: None, ..base })
 }
 
 /// A layer turned in 3D: its homography (texture px -> output px, and back)

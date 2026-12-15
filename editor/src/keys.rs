@@ -2,6 +2,7 @@
 //! paste keys on any track (f32 or 2D) of any layer or the camera.
 
 use cutout_core::anim::{Ease, Key, Track};
+use cutout_core::fx::{Effect, Param};
 use cutout_core::{Layer, LayerKind, Scene};
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -43,6 +44,14 @@ pub enum PropId {
     Tail,
     /// A comp's playback rate (time remap).
     Speed,
+    /// A number or point parameter of an effect: (effect index in the
+    /// stack, parameter index in `def().all_params()`). On the camera
+    /// pseudo-layer, the scene's `post` effects.
+    Effect(u16, u16),
+    /// Mask n's soft edge.
+    MaskFeather(u16),
+    /// Mask n's opacity.
+    MaskOpacity(u16),
 }
 
 impl PropId {
@@ -75,6 +84,9 @@ impl PropId {
             PropId::Reveal => "Typed",
             PropId::Tail => "Tail",
             PropId::Speed => "Speed",
+            PropId::Effect(..) => "Effect",
+            PropId::MaskFeather(_) => "Mask feather",
+            PropId::MaskOpacity(_) => "Mask opacity",
         }
     }
 }
@@ -224,7 +236,91 @@ pub fn extra_props(l: &Layer) -> Vec<PropId> {
     if l.glow.is_some() {
         v.push(PropId::GlowAlpha);
     }
+    v.extend(effect_props(&l.effects));
+    for k in 0..l.mask.len().min(u16::MAX as usize) {
+        v.extend([PropId::MaskFeather(k as u16), PropId::MaskOpacity(k as u16)]);
+    }
     v
+}
+
+/// The animated number/point parameters of an effect stack (a timeline row
+/// each; still ones are keyed from the inspector's diamonds first).
+pub fn effect_props(fx: &[Effect]) -> Vec<PropId> {
+    let mut v = vec![];
+    for (e, f) in fx.iter().enumerate().take(u16::MAX as usize) {
+        let Some(d) = f.def() else { continue };
+        for (p, pd) in d.all_params().enumerate() {
+            let animated = match f.get(pd.name) {
+                Some(Param::Num(t)) => t.is_animated(),
+                Some(Param::Vec2(t)) => t.is_animated(),
+                _ => false,
+            };
+            if animated {
+                v.push(PropId::Effect(e as u16, p as u16));
+            }
+        }
+    }
+    v
+}
+
+fn effect_param_name(f: &Effect, p: u16) -> Option<&'static str> {
+    f.def()?.all_params().nth(p as usize).map(|d| d.name)
+}
+
+fn effect_track(fx: &[Effect], e: u16, p: u16) -> Option<&dyn KeyOps> {
+    let f = fx.get(e as usize)?;
+    match f.get(effect_param_name(f, p)?)? {
+        Param::Num(t) => Some(t),
+        Param::Vec2(t) => Some(t),
+        _ => None,
+    }
+}
+
+fn effect_track_mut(fx: &mut [Effect], e: u16, p: u16) -> Option<&mut dyn KeyOps> {
+    let f = fx.get_mut(e as usize)?;
+    let name = effect_param_name(f, p)?;
+    match f.params.iter_mut().find(|q| q.0 == name).map(|q| &mut q.1)? {
+        Param::Num(t) => Some(t),
+        Param::Vec2(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// Key the current value at t on an effect parameter (stored ones only).
+pub fn key_effect_here(fx: &mut [Effect], p: PropId, t: f32, eps: f32) {
+    let PropId::Effect(e, k) = p else { return };
+    let Some(f) = fx.get_mut(e as usize) else { return };
+    let Some(name) = effect_param_name(f, k) else { return };
+    match f.params.iter_mut().find(|q| q.0 == name).map(|q| &mut q.1) {
+        Some(Param::Num(tr)) => add_here(tr, t, eps),
+        Some(Param::Vec2(tr)) => add_here(tr, t, eps),
+        _ => {}
+    }
+}
+
+fn add_here<T: cutout_core::anim::Lerp + PartialEq>(tr: &mut Track<T>, t: f32, eps: f32) {
+    let v = tr.eval_keys(t);
+    if !tr.is_animated() && tr.keys[0].t == 0.0 && t > eps {
+        tr.keys[0].ease = Ease::Smooth;
+    }
+    tr.add_key(t, v, eps, Ease::Smooth);
+}
+
+/// A row's name: the effect and parameter for effect rows ("Blur · radius"),
+/// the mask number for mask rows, else the prop's label.
+pub fn prop_label(s: &Scene, layer: usize, p: PropId) -> String {
+    match p {
+        PropId::Effect(e, k) => {
+            let fx = if layer == CAMERA { Some(&s.post) } else { s.layers.get(layer).map(|l| &l.effects) };
+            let Some(f) = fx.and_then(|fx| fx.get(e as usize)) else { return "Effect".into() };
+            let Some(d) = f.def() else { return f.kind.clone() };
+            let n = effect_param_name(f, k).unwrap_or("?").replace('_', " ");
+            format!("{} {n}", d.label)
+        }
+        PropId::MaskFeather(k) => format!("Mask {} feather", k + 1),
+        PropId::MaskOpacity(k) => format!("Mask {} opacity", k + 1),
+        _ => p.label().to_string(),
+    }
 }
 
 fn extra_track(l: &Layer, p: PropId) -> Option<&dyn KeyOps> {
@@ -242,6 +338,9 @@ fn extra_track(l: &Layer, p: PropId) -> Option<&dyn KeyOps> {
         PropId::ShadowY => &l.shadow.as_ref()?.dy,
         PropId::ShadowAlpha => &l.shadow.as_ref()?.alpha,
         PropId::GlowAlpha => &l.glow.as_ref()?.alpha,
+        PropId::Effect(e, k) => return effect_track(&l.effects, e, k),
+        PropId::MaskFeather(k) => &l.mask.get(k as usize)?.feather,
+        PropId::MaskOpacity(k) => &l.mask.get(k as usize)?.opacity,
         _ => return None,
     })
 }
@@ -261,40 +360,42 @@ fn extra_track_mut(l: &mut Layer, p: PropId) -> Option<&mut dyn KeyOps> {
         PropId::ShadowY => &mut l.shadow.as_mut()?.dy,
         PropId::ShadowAlpha => &mut l.shadow.as_mut()?.alpha,
         PropId::GlowAlpha => &mut l.glow.as_mut()?.alpha,
+        PropId::Effect(e, k) => return effect_track_mut(&mut l.effects, e, k),
+        PropId::MaskFeather(k) => &mut l.mask.get_mut(k as usize)?.feather,
+        PropId::MaskOpacity(k) => &mut l.mask.get_mut(k as usize)?.opacity,
         _ => return None,
     })
 }
 
 /// Key the current value at t on one of the extra props (the timeline's ◆ toggle).
 pub fn key_extra_here(l: &mut Layer, p: PropId, t: f32, eps: f32) {
-    fn add<T: cutout_core::anim::Lerp + PartialEq>(tr: &mut Track<T>, t: f32, eps: f32) {
-        let v = tr.eval(t);
-        if !tr.is_animated() && tr.keys[0].t == 0.0 && t > eps {
-            tr.keys[0].ease = Ease::Smooth;
-        }
-        tr.add_key(t, v, eps, Ease::Smooth);
-    }
     match p {
+        PropId::Effect(..) => key_effect_here(&mut l.effects, p, t, eps),
+        PropId::MaskFeather(k) | PropId::MaskOpacity(k) => {
+            if let Some(m) = l.mask.get_mut(k as usize) {
+                add_here(if matches!(p, PropId::MaskFeather(_)) { &mut m.feather } else { &mut m.opacity }, t, eps)
+            }
+        }
         PropId::Stretch => {
             if let Some(tr) = &mut l.transform.scale_xy {
-                add(tr, t, eps)
+                add_here(tr, t, eps)
             }
         }
         PropId::Point(i) => {
             if let LayerKind::Shape(s) = &mut l.kind {
                 if let Some(tr) = s.points.get_mut(i as usize) {
-                    add(tr, t, eps)
+                    add_here(tr, t, eps)
                 }
             }
         }
         PropId::Trim => {
             if let LayerKind::Shape(s) = &mut l.kind {
-                add(&mut s.trim, t, eps)
+                add_here(&mut s.trim, t, eps)
             }
         }
         PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha => {
             if let Some(sh) = &mut l.shadow {
-                add(
+                add_here(
                     match p {
                         PropId::ShadowX => &mut sh.dx,
                         PropId::ShadowY => &mut sh.dy,
@@ -307,7 +408,7 @@ pub fn key_extra_here(l: &mut Layer, p: PropId, t: f32, eps: f32) {
         }
         PropId::GlowAlpha => {
             if let Some(g) = &mut l.glow {
-                add(&mut g.alpha, t, eps)
+                add_here(&mut g.alpha, t, eps)
             }
         }
         _ => {}
@@ -337,6 +438,7 @@ pub fn camera_props(s: &Scene) -> Vec<PropId> {
     if s.music.is_some() {
         v.push(PropId::MusicGain);
     }
+    v.extend(effect_props(&s.post));
     v
 }
 
@@ -346,6 +448,7 @@ pub fn track<'a>(s: &'a Scene, layer: usize, p: PropId) -> Option<&'a dyn KeyOps
             PropId::Zoom => Some(&s.camera.zoom),
             PropId::Focus => s.camera.focus.as_ref().map(|t| t as &dyn KeyOps),
             PropId::MusicGain => s.music.as_ref().map(|m| &m.gain_db as &dyn KeyOps),
+            PropId::Effect(e, k) => effect_track(&s.post, e, k),
             _ => None,
         };
     }
@@ -395,6 +498,7 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
             PropId::Zoom => Some(&mut s.camera.zoom),
             PropId::Focus => s.camera.focus.as_mut().map(|t| t as &mut dyn KeyOps),
             PropId::MusicGain => s.music.as_mut().map(|m| &mut m.gain_db as &mut dyn KeyOps),
+            PropId::Effect(e, k) => effect_track_mut(&mut s.post, e, k),
             _ => None,
         };
     }
@@ -412,7 +516,7 @@ pub fn track_mut<'a>(s: &'a mut Scene, layer: usize, p: PropId) -> Option<&'a mu
             }
         }
         PropId::Reveal | PropId::Tail => return text_fx_track(l, p).map(|t| t as &mut dyn KeyOps),
-        PropId::Stretch | PropId::Trim | PropId::Point(_) | PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha | PropId::GlowAlpha => return extra_track_mut(l, p),
+        PropId::Stretch | PropId::Trim | PropId::Point(_) | PropId::ShadowX | PropId::ShadowY | PropId::ShadowAlpha | PropId::GlowAlpha | PropId::Effect(..) | PropId::MaskFeather(_) | PropId::MaskOpacity(_) => return extra_track_mut(l, p),
         PropId::Speed => {
             return match &mut l.kind {
                 LayerKind::Comp(c) => Some(&mut c.speed),
@@ -483,4 +587,41 @@ pub fn text_fx_tracks(l: &mut Layer) -> Vec<&mut Track<f32>> {
     }
     v.extend(t.marks.iter_mut().map(|m| &mut m.progress));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_and_mask_rows() {
+        let s: Scene = serde_json::from_str(
+            r#"{"width": 100, "height": 100, "fps": 30, "duration": 2,
+                "post": [{"type": "blur", "radius": [{"t": 0, "v": 0}, {"t": 1, "v": 8}]}],
+                "layers": [{"id": "a", "type": "solid", "color": [255, 0, 0, 255], "size": [50, 50],
+                            "effects": [{"type": "blur", "radius": 4}, {"type": "blur", "radius": [{"t": 0, "v": 1}, {"t": 1, "v": 9}]}],
+                            "mask": {"shape": "ellipse", "size": [50, 50]}}]}"#,
+        )
+        .unwrap();
+        let mut s = s;
+        let l = &s.layers[0];
+        let props = props_of(l);
+        // only the animated parameter gets a row; masks always do
+        assert!(props.contains(&PropId::Effect(1, 0)) && !props.contains(&PropId::Effect(0, 0)));
+        assert!(props.contains(&PropId::MaskFeather(0)) && props.contains(&PropId::MaskOpacity(0)));
+        assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().len(), 2);
+        assert_eq!(prop_label(&s, 0, PropId::Effect(1, 0)), "Gaussian blur radius");
+        assert!(camera_props(&s).contains(&PropId::Effect(0, 0)));
+        assert_eq!(track(&s, CAMERA, PropId::Effect(0, 0)).unwrap().len(), 2);
+        // key the still mask feather and the effect radius from the timeline
+        key_extra_here(&mut s.layers[0], PropId::MaskFeather(0), 0.5, 0.01);
+        key_extra_here(&mut s.layers[0], PropId::Effect(1, 0), 0.5, 0.01);
+        assert_eq!(track(&s, 0, PropId::MaskFeather(0)).unwrap().len(), 2);
+        assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().len(), 3);
+        // moving the clip moves effect keys too
+        shift_extra(&mut s.layers[0], 1.0);
+        assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().time(0), 1.0);
+        track_mut(&mut s, 0, PropId::Effect(1, 0)).unwrap().remove(0);
+        assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().len(), 2);
+    }
 }

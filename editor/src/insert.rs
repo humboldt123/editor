@@ -710,6 +710,12 @@ fn form_window(app: &mut App, ctx: &egui::Context) {
                             *v = serde_json::json!(s);
                         }
                     }
+                    ParamKind::Bool => {
+                        let mut b = v.as_bool().unwrap_or(false);
+                        if ui.checkbox(&mut b, "").changed() {
+                            *v = serde_json::json!(b);
+                        }
+                    }
                     ParamKind::Number => {
                         let mut x = v.as_f64().unwrap_or(0.0);
                         if ui.add(egui::DragValue::new(&mut x).speed(0.05).max_decimals(3)).changed() {

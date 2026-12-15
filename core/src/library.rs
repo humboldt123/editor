@@ -6,8 +6,14 @@
 //!
 //! ```json
 //! {"shelves": [{"name": "Backdrops", "icon": "mountains", "dir": "assets/backdrops", "kinds": ["image"], "insert": "fullframe"}],
-//!  "parts": [{"name": "Reel parts", "dir": "scripts/cutout/parts"}]}
+//!  "parts": [{"name": "Reel parts", "dir": "scripts/cutout/parts"}],
+//!  "components": [{"name": "Components", "dir": "scripts/cutout/components"}]}
 //! ```
+//!
+//! Components (scenes with `params`, see `component`) live in
+//! `scripts/cutout/components/` by convention: that folder is listed even
+//! when library.json doesn't name it. They show with the parts and insert as
+//! comp layers whose params stay editable.
 //!
 //! Without a library file every folder under `assets/` that holds media is
 //! a shelf (or the scene's own folder when there is no `assets/`).
@@ -125,6 +131,26 @@ pub struct LibraryFile {
     pub shelves: Vec<Shelf>,
     #[serde(default)]
     pub parts: Vec<PartFolder>,
+    /// Folders of components (listed with the parts).
+    #[serde(default)]
+    pub components: Vec<PartFolder>,
+}
+
+/// Where a project keeps its components.
+pub const COMPONENTS_DIR: &str = "scripts/cutout/components";
+
+/// Part folders plus component folders (and the standard components folder if it exists).
+fn with_components(root: &Path, mut parts: Vec<PartFolder>, comps: Vec<PartFolder>) -> Vec<PartFolder> {
+    for mut c in comps {
+        c.icon.get_or_insert_with(|| "cube".into());
+        if !parts.iter().any(|p| p.dir == c.dir) {
+            parts.push(c);
+        }
+    }
+    if root.join(COMPONENTS_DIR).is_dir() && !parts.iter().any(|p| p.dir.trim_end_matches('/') == COMPONENTS_DIR) {
+        parts.push(PartFolder { name: "Components".into(), dir: COMPONENTS_DIR.into(), icon: Some("cube".into()) });
+    }
+    parts
 }
 
 #[derive(Clone, Debug)]
@@ -211,13 +237,13 @@ impl Library {
     fn looks_like_library(f: &Path) -> bool {
         let Ok(s) = std::fs::read_to_string(f) else { return false };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return false };
-        v.get("shelves").is_some_and(|x| x.is_array()) || v.get("parts").is_some_and(|x| x.is_array())
+        v.get("shelves").is_some_and(|x| x.is_array()) || v.get("parts").is_some_and(|x| x.is_array()) || v.get("components").is_some_and(|x| x.is_array())
     }
 
     pub fn load(path: &Path, root: &Path) -> Result<Library> {
         let s = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let f: LibraryFile = serde_json::from_str(&s).with_context(|| format!("parsing {}", path.display()))?;
-        Ok(Library { file: Some(path.to_path_buf()), root: root.to_path_buf(), shelves: f.shelves, parts: f.parts })
+        Ok(Library { file: Some(path.to_path_buf()), root: root.to_path_buf(), shelves: f.shelves, parts: with_components(root, f.parts, f.components) })
     }
 
     /// A shelf per folder (under assets/, or the scene's folder) that directly
@@ -262,7 +288,7 @@ impl Library {
             };
             shelves.push(Shelf { name, icon: Some(icon.into()), dir: rel, kinds, insert: Some(insert), recursive: false });
         }
-        Library { file: None, root: root.to_path_buf(), shelves, parts: vec![] }
+        Library { file: None, root: root.to_path_buf(), shelves, parts: with_components(root, vec![], vec![]) }
     }
 
     /// The files on a shelf, by name.

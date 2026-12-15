@@ -365,8 +365,7 @@ impl Assets {
         let (w, h) = (img.width() as f32, img.height() as f32);
         let mut l = layer.clone();
         if let Some(s) = &mut l.sticker {
-            s.width *= k;
-            s.rough *= k;
+            s.scale(k);
         }
         if let Some(s) = &mut l.shadow {
             s.blur *= k;
