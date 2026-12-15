@@ -476,10 +476,6 @@ impl<T: Clone> Track<T> {
     pub fn constant(v: T) -> Self {
         Track { keys: vec![Key { t: 0.0, v, ease: Ease::Linear }], expr: None }
     }
-    pub fn from_keys(mut keys: Vec<Key<T>>) -> Self {
-        keys.sort_by(|a, b| a.t.total_cmp(&b.t));
-        Track { keys, expr: None }
-    }
     /// Is any component driven by an expression?
     pub fn has_expr(&self) -> bool {
         self.expr.is_some()

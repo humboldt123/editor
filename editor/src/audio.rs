@@ -38,6 +38,9 @@ struct Shared {
     last_cb: AtomicU64,
     /// Length of the last callback's buffer, in µs.
     cb_len: AtomicU64,
+    /// The output stream is up (it is opened on a thread of its own), or why it isn't.
+    stream_on: AtomicBool,
+    stream_err: Mutex<Option<String>>,
     base: Instant,
 }
 
@@ -65,7 +68,8 @@ pub struct Audio {
     pending: Option<Slot>,
     data: Option<Decoded>,
     shared: Arc<Shared>,
-    stream: Option<cpal::Stream>,
+    /// Keeps the output stream's thread (and so the stream) alive: dropped with the Audio.
+    _stream: Option<std::sync::mpsc::Sender<()>>,
     pub error: Option<String>,
     mix: Option<MixState>,
 }
@@ -163,7 +167,7 @@ impl Audio {
             g.results.push(r);
             g.done = true;
         });
-        let mut a = Audio { path, pending: Some(slot), data: None, shared: new_shared(), stream: None, error: None, mix: None };
+        let mut a = Audio { path, pending: Some(slot), data: None, shared: new_shared(), _stream: None, error: None, mix: None };
         a.start_stream();
         a
     }
@@ -171,18 +175,40 @@ impl Audio {
     /// Mix mode: plays the scene's soundtrack, remixed as its audio fields change.
     pub fn mixer() -> Audio {
         let mix = MixState { cache: Arc::new(cutout_core::mix::Cache::new()), key: String::new(), dirty: None, summary: String::new() };
-        let mut a = Audio { path: "mix".into(), pending: None, data: None, shared: new_shared(), stream: None, error: None, mix: Some(mix) };
+        let mut a = Audio { path: "mix".into(), pending: None, data: None, shared: new_shared(), _stream: None, error: None, mix: Some(mix) };
         a.start_stream();
         a
     }
 
     /// Open the output stream now, before there is anything to play: it is
-    /// the playback clock from the first frame (playing silence until the
-    /// samples arrive, which then come in at the right place).
+    /// the playback clock from as soon as it's up (playing silence until the
+    /// samples arrive, which then come in at the right place). Opening the
+    /// device can take seconds (CoreAudio), and a cpal stream can't move
+    /// between threads, so a thread of its own opens it and holds it until
+    /// the Audio is dropped; until then playback runs on the wall clock.
     fn start_stream(&mut self) {
-        if let Err(e) = self.open_stream() {
-            log::warn!("audio output: {e}");
-            self.error = Some(e);
+        let (keep, gone) = std::sync::mpsc::channel::<()>();
+        let sh = self.shared.clone();
+        let spawned = std::thread::Builder::new().name("cutout-audio-out".into()).spawn(move || {
+            let t0 = Instant::now();
+            match open_stream(&sh) {
+                Ok(stream) => {
+                    sh.stream_on.store(true, Ordering::Relaxed);
+                    log::info!(target: "cutout::audio", "output stream up in {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
+                    // blocks until the Audio (the sender) is dropped
+                    let _ = gone.recv();
+                    sh.stream_on.store(false, Ordering::Relaxed);
+                    drop(stream);
+                }
+                Err(e) => {
+                    log::warn!("audio output: {e}");
+                    *sh.stream_err.lock().unwrap() = Some(e);
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => self._stream = Some(keep),
+            Err(e) => self.error = Some(format!("audio output thread: {e}")),
         }
     }
     pub fn is_mix(&self) -> bool {
@@ -246,6 +272,10 @@ impl Audio {
 
     /// Pick up the decoded audio when the thread is done. True when it just arrived.
     pub fn poll(&mut self) -> bool {
+        if let Some(e) = self.shared.stream_err.lock().unwrap().take() {
+            self.error = Some(e);
+            return true;
+        }
         let Some(slot) = &self.pending else { return false };
         let (got, done) = {
             let mut g = slot.lock().unwrap();
@@ -264,7 +294,7 @@ impl Audio {
                 *self.shared.samples.lock().unwrap() = d.samples.clone();
                 log::info!(target: "cutout::audio", "{} arrived: {:.1} s of audio", self.path, d.samples.len() as f32 / 2.0 / RATE as f32);
                 self.data = Some(d);
-                if self.stream.is_some() {
+                if self.ready() {
                     self.error = None;
                 }
                 true
@@ -303,14 +333,14 @@ impl Audio {
     /// The output stream is running: it is the playback clock (whether or not
     /// the samples have arrived yet).
     pub fn ready(&self) -> bool {
-        self.stream.is_some()
+        self.shared.stream_on.load(Ordering::Relaxed)
     }
     /// One line for the playback log: what's loaded and how much the device has pulled.
     pub fn describe(&self) -> String {
         let sh = &self.shared;
         format!(
             "audio: {}{}, device pulled {:.2} s, pos {:.2} s",
-            if self.stream.is_some() { "stream on" } else { "NO STREAM" },
+            if self.ready() { "stream on" } else { "NO STREAM" },
             if self.data.is_some() { "" } else if self.pending.is_some() { ", samples pending" } else { ", no samples" },
             sh.pulled.load(Ordering::Relaxed) as f64 / RATE as f64,
             f64::from_bits(sh.pos.load(Ordering::Relaxed)) / RATE as f64
@@ -321,57 +351,6 @@ impl Audio {
     }
     pub fn beats(&self) -> &[f32] {
         self.data.as_ref().map_or(&[], |d| &d.beats)
-    }
-
-    fn open_stream(&mut self) -> Result<(), String> {
-        let host = cpal::default_host();
-        let dev = host.default_output_device().ok_or("no audio output device")?;
-        let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
-        if cfg.sample_format() != cpal::SampleFormat::F32 {
-            return Err(format!("audio output format {:?} not supported", cfg.sample_format()));
-        }
-        let config: cpal::StreamConfig = cfg.into();
-        let ch = config.channels as usize;
-        let rate = config.sample_rate.0;
-        let step = RATE as f64 / rate as f64;
-        log::info!(target: "cutout::audio", "output: {} ch at {} Hz ({:?})", ch, rate, config.buffer_size);
-        let sh = self.shared.clone();
-        let stream = dev
-            .build_output_stream(
-                &config,
-                move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    if !sh.playing.load(Ordering::Relaxed) {
-                        out.iter_mut().for_each(|s| *s = 0.0);
-                        return;
-                    }
-                    let n = (out.len() / ch.max(1)) as u64;
-                    sh.pulled.fetch_add((n as f64 * step) as u64, Ordering::Relaxed);
-                    sh.last_cb.store(sh.base.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    sh.cb_len.store(n * 1_000_000 / rate as u64, Ordering::Relaxed);
-                    let data = sh.samples.lock().unwrap().clone();
-                    let frames = data.len() / 2;
-                    let mut pos = f64::from_bits(sh.pos.load(Ordering::Relaxed));
-                    for f in out.chunks_mut(ch) {
-                        let i = pos.floor();
-                        let fr = (pos - i) as f32;
-                        let i = i as isize;
-                        let get = |k: isize, c: usize| if k >= 0 && (k as usize) < frames { data[k as usize * 2 + c] } else { 0.0 };
-                        let l = get(i, 0) * (1.0 - fr) + get(i + 1, 0) * fr;
-                        let r = get(i, 1) * (1.0 - fr) + get(i + 1, 1) * fr;
-                        for (c, s) in f.iter_mut().enumerate() {
-                            *s = if c % 2 == 0 { l } else { r };
-                        }
-                        pos += step;
-                    }
-                    sh.pos.store(pos.to_bits(), Ordering::Relaxed);
-                },
-                |e| eprintln!("audio: {e}"),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        self.stream = Some(stream);
-        Ok(())
     }
 
     /// Start playing from scene time t.
@@ -407,6 +386,56 @@ impl Audio {
     }
 }
 
+fn open_stream(shared: &Arc<Shared>) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let dev = host.default_output_device().ok_or("no audio output device")?;
+    let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+    if cfg.sample_format() != cpal::SampleFormat::F32 {
+        return Err(format!("audio output format {:?} not supported", cfg.sample_format()));
+    }
+    let config: cpal::StreamConfig = cfg.into();
+    let ch = config.channels as usize;
+    let rate = config.sample_rate.0;
+    let step = RATE as f64 / rate as f64;
+    log::info!(target: "cutout::audio", "output: {} ch at {} Hz ({:?})", ch, rate, config.buffer_size);
+    let sh = shared.clone();
+    let stream = dev
+        .build_output_stream(
+            &config,
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                if !sh.playing.load(Ordering::Relaxed) {
+                    out.iter_mut().for_each(|s| *s = 0.0);
+                    return;
+                }
+                let n = (out.len() / ch.max(1)) as u64;
+                sh.pulled.fetch_add((n as f64 * step) as u64, Ordering::Relaxed);
+                sh.last_cb.store(sh.base.elapsed().as_micros() as u64, Ordering::Relaxed);
+                sh.cb_len.store(n * 1_000_000 / rate as u64, Ordering::Relaxed);
+                let data = sh.samples.lock().unwrap().clone();
+                let frames = data.len() / 2;
+                let mut pos = f64::from_bits(sh.pos.load(Ordering::Relaxed));
+                for f in out.chunks_mut(ch) {
+                    let i = pos.floor();
+                    let fr = (pos - i) as f32;
+                    let i = i as isize;
+                    let get = |k: isize, c: usize| if k >= 0 && (k as usize) < frames { data[k as usize * 2 + c] } else { 0.0 };
+                    let l = get(i, 0) * (1.0 - fr) + get(i + 1, 0) * fr;
+                    let r = get(i, 1) * (1.0 - fr) + get(i + 1, 1) * fr;
+                    for (c, s) in f.iter_mut().enumerate() {
+                        *s = if c % 2 == 0 { l } else { r };
+                    }
+                    pos += step;
+                }
+                sh.pos.store(pos.to_bits(), Ordering::Relaxed);
+            },
+            |e| eprintln!("audio: {e}"),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
 fn new_shared() -> Arc<Shared> {
     Arc::new(Shared {
         playing: AtomicBool::new(false),
@@ -415,6 +444,8 @@ fn new_shared() -> Arc<Shared> {
         pulled: AtomicU64::new(0),
         last_cb: AtomicU64::new(0),
         cb_len: AtomicU64::new(0),
+        stream_on: AtomicBool::new(false),
+        stream_err: Mutex::new(None),
         base: Instant::now(),
     })
 }

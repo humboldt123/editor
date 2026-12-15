@@ -105,23 +105,6 @@ pub fn hann_kernel(m: usize) -> Vec<f64> {
     k
 }
 
-/// numpy `convolve(x, k, "same")` for an odd, symmetric kernel (zero outside x).
-pub fn convolve_same(x: &[f64], k: &[f64]) -> Vec<f64> {
-    let h = k.len() / 2;
-    let n = x.len();
-    (0..n)
-        .map(|i| {
-            let lo = i.saturating_sub(h);
-            let hi = (i + h).min(n - 1);
-            let mut acc = 0.0;
-            for (j, xv) in x[lo..=hi].iter().enumerate() {
-                acc += xv * k[lo + j + h - i];
-            }
-            acc
-        })
-        .collect()
-}
-
 /// Centered running max over `size` (odd) samples (scipy `maximum_filter1d`, edges clamp).
 pub fn running_max(x: &[f64], size: usize) -> Vec<f64> {
     running_max_window(x, size / 2, size / 2)

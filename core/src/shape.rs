@@ -909,7 +909,10 @@ pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill
 
 /// Rasterize a shape at one time. Returns the image (straight alpha) and where
 /// the layer's (0,0) sits in it.
-pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
+///
+/// `tight`: the picture covers only the drawn pixels (its origin can be
+/// negative: the box's corner lies outside), else the whole box and anything past it.
+pub fn rasterize(s: &ShapeAt, tight: bool) -> Option<(image::RgbaImage, Vec2)> {
     let sp = s.spec;
     let polys = flatten(s);
     let size = s.size;
@@ -921,7 +924,7 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
     .max(if sp.cap == Cap::Butt { 0.0 } else { sw / 2.0 })
         + sp.blur * 3.0
         + 2.0;
-    let (mut x0, mut y0, mut x1, mut y1) = (0.0f32, 0.0f32, size[0], size[1]);
+    let (mut x0, mut y0, mut x1, mut y1) = if tight { (f32::MAX, f32::MAX, f32::MIN, f32::MIN) } else { (0.0f32, 0.0f32, size[0], size[1]) };
     let op_polys: Vec<(BoolOp, Vec<Poly>)> = s
         .ops
         .iter()
@@ -932,6 +935,10 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
         y0 = y0.min(q[1]);
         x1 = x1.max(q[0]);
         y1 = y1.max(q[1]);
+    }
+    if x0 > x1 || y0 > y1 {
+        // nothing drawn
+        (x0, y0, x1, y1) = (0.0, 0.0, 0.0, 0.0);
     }
     let (x0, y0) = ((x0 - reach).floor(), (y0 - reach).floor());
     let (x1, y1) = ((x1 + reach).ceil(), (y1 + reach).ceil());
@@ -1041,6 +1048,23 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tight_raster_is_the_drawn_part() {
+        let s: ShapeSpec = serde_json::from_str(r#"{"path":"line","points":[[500,800],[600,500]],"size":[1080,1920],"stroke":[200,40,40,255],"stroke_width":9}"#).unwrap();
+        let (full, fo) = rasterize(&s.at(0.0), false).unwrap();
+        let (tight, to) = rasterize(&s.at(0.0), true).unwrap();
+        assert!(full.width() >= 1080 && full.height() >= 1920);
+        assert!(tight.width() <= 140 && tight.height() <= 340, "{}x{}", tight.width(), tight.height());
+        // the same pixels, the tight picture's corner at layer px -to
+        let (dx, dy) = ((fo[0] - to[0]) as u32, (fo[1] - to[1]) as u32);
+        let mut lit = 0;
+        for (x, y, p) in tight.enumerate_pixels() {
+            assert_eq!(p, full.get_pixel(x + dx, y + dy));
+            lit += (p[3] > 0) as u32;
+        }
+        let lit_full = full.pixels().filter(|p| p[3] > 0).count() as u32;
+        assert_eq!(lit, lit_full);
+    }
     #[test]
     fn serde_and_blend() {
         let s: ShapeSpec = serde_json::from_str(r#"{"path":"polyline","points":[[0,0],[{"t":0,"v":[10,0]},{"t":1,"v":[20,10]}]],"stroke":[0,0,0,255],"trim":[{"t":0,"v":0},{"t":1,"v":1}]}"#).unwrap();

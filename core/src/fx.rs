@@ -397,30 +397,6 @@ impl Effect {
         }
         self.params.iter_mut().find(|p| p.0 == name).map(|p| &mut p.1)
     }
-    pub fn num_track(&self, name: &str) -> Option<&Track<f32>> {
-        match self.get(name)? {
-            Param::Num(t) => Some(t),
-            _ => None,
-        }
-    }
-    pub fn num_track_mut(&mut self, name: &str) -> Option<&mut Track<f32>> {
-        match self.get_mut(name)? {
-            Param::Num(t) => Some(t),
-            _ => None,
-        }
-    }
-    pub fn vec_track_mut(&mut self, name: &str) -> Option<&mut Track<Vec2>> {
-        match self.get_mut(name)? {
-            Param::Vec2(t) => Some(t),
-            _ => None,
-        }
-    }
-    pub fn vec_track(&self, name: &str) -> Option<&Track<Vec2>> {
-        match self.get(name)? {
-            Param::Vec2(t) => Some(t),
-            _ => None,
-        }
-    }
     /// Number/point tracks of this effect, by name (for the timeline).
     pub fn tracks(&self) -> Vec<&str> {
         let Some(d) = self.def() else { return vec![] };
@@ -936,6 +912,22 @@ fn pixel_vars(base: &crate::expr::Vars, x: usize, y: usize, o: Vec2, size: Vec2,
 }
 
 impl EffectAt {
+    /// Leaves the picture as it is at these values (fully mixed out, or a blur
+    /// with nothing to smear): editor playback skips such effects.
+    pub fn is_noop(&self) -> bool {
+        if self.pix_mix.is_none() && self.n("mix") <= 0.0 {
+            return true;
+        }
+        match self.kind {
+            "blur" => self.n("radius") == 0.0,
+            "directional_blur" => self.n("length") == 0.0,
+            "radial_blur" => self.n("amount") == 0.0,
+            "spin_blur" => self.n("angle") == 0.0,
+            "chromatic" => ["r", "g", "b"].iter().all(|c| self.v(c) == [0.0, 0.0]),
+            "displace" => self.n("amp") == 0.0,
+            _ => false,
+        }
+    }
     fn val(&self, n: &str) -> Option<&PVal> {
         self.vals.iter().find(|v| v.0 == n).map(|v| &v.1)
     }
@@ -2502,6 +2494,20 @@ mod tests {
         let lut = curve_lut(&[[0.0, 0.0], [0.3, 0.6], [1.0, 1.0]]);
         assert!(lut.windows(2).all(|w| w[1] >= w[0] - 1e-6));
         assert!((lut[0]).abs() < 1e-6 && (lut[1023] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn noop_effects() {
+        let at = |j: &str, t: f32| serde_json::from_str::<Effect>(j).unwrap().at(t, 1.0).unwrap();
+        let flash = r#"{"type":"radial_blur","amount":"0.1*step(1, t)*(1 - step(1.2, t))"}"#;
+        assert!(at(flash, 0.5).is_noop());
+        assert!(!at(flash, 1.1).is_noop());
+        let split = r#"{"type":"chromatic","r":["8*step(1, t)", 0],"b":["-8*step(1, t)", 0]}"#;
+        assert!(at(split, 0.5).is_noop());
+        assert!(!at(split, 1.5).is_noop());
+        assert!(at(r#"{"type":"invert","mix":0}"#, 0.0).is_noop());
+        assert!(!at(r#"{"type":"invert"}"#, 0.0).is_noop());
+        assert!(!at(r#"{"type":"blur"}"#, 0.0).is_noop());
     }
 }
 
