@@ -57,7 +57,7 @@ Support/cutout/settings.json` with the recent list). Defined in
 - A **workspace** is a folder whose projects share assets and a library: it has
   `library.json` (top level, or `scripts/cutout/library.json` as the reels repo
   keeps it) or `assets/` + `scripts/`. Its projects are cards in one section;
-  "New project…" makes one in `scripts/cutout/scenes/<slug>/` (or the workspace
+  "New project…" makes one in `projects/<slug>/` (or the older `scripts/cutout/scenes/<slug>/`, or the workspace
   top when it has no scenes folder): `<slug>.json`, empty `<slug>_words.json`
   with a captions layer bound to the scene's words, `cover.json`, `inserts/`.
 - A **standalone** project (a vlog) has its own `assets/` and `library.json`:
@@ -147,7 +147,7 @@ a scene that includes itself is refused. `Layer::source_time`/`source_spans`
 ```json
 {"id": "face", "type": "baked", "path": "takes/indra/selects.mp4", "fps": 30,
  "clips": [[5.82, 9.19], [9.9233, 13.6033]], "edge": "reflect", "transform": {"position": [540, 900], "scale": 1.16}}
-{"id": "insert", "type": "comp", "path": "scripts/cutout/scenes/subliminal/inserts/parts_subliminal_teacher.json", "speed": 1.25}
+{"id": "insert", "type": "comp", "path": "projects/subliminal/inserts/parts_subliminal_teacher.json", "speed": 1.25}
 ```
 
 Scene camera zoom/focus/shake, grain and vignette. Eases: `linear

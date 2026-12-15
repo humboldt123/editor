@@ -444,8 +444,7 @@ pub fn add_audio(app: &mut App) {
 /// Another scene as a layer (a comp): it fills the canvas at scale 1 and
 /// lasts as long as that scene does.
 pub fn add_comp(app: &mut App) {
-    let dir = app.assets.root.join("scripts/cutout/scenes");
-    let dir = if dir.is_dir() { dir } else { app.assets.root.clone() };
+    let dir = cutout_core::project::scenes_dir(&app.assets.root).unwrap_or_else(|| app.assets.root.clone());
     let Some(p) = rfd::FileDialog::new().add_filter("scene", &["json"]).set_directory(dir).pick_file() else { return };
     let sub = match cutout_core::Scene::load(&p) {
         Ok(s) => s,

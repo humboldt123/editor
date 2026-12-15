@@ -346,13 +346,12 @@ impl App {
         }
     }
 
-    /// Where file dialogs start: the reels repo keeps scenes in scripts/cutout/scenes.
+    /// Where file dialogs start: the reels repo keeps scenes in projects/.
     fn scenes_dir(&self) -> PathBuf {
         if let Some(d) = self.path.as_ref().and_then(|p| p.parent()) {
             return d.to_path_buf();
         }
-        let d = self.assets.root.join("scripts/cutout/scenes");
-        if d.is_dir() { d } else { self.assets.root.clone() }
+        cutout_core::project::scenes_dir(&self.assets.root).unwrap_or_else(|| self.assets.root.clone())
     }
 
     pub fn save_as(&mut self) {

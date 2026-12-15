@@ -671,8 +671,7 @@ fn new_dialog(app: &mut App, ctx: &egui::Context) {
         let dest = if d.standalone {
             d.parent.join(&s)
         } else {
-            let sc = d.parent.join(project::SCENES_DIR);
-            if sc.is_dir() { sc.join(&s) } else { d.parent.join(&s) }
+            project::scenes_dir(&d.parent).unwrap_or_else(|| d.parent.clone()).join(&s)
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{}", dest.display())).size(10.5).color(T_SUBDUED));

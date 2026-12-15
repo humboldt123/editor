@@ -25,8 +25,16 @@ use std::time::SystemTime;
 
 pub const MANIFEST: &str = "project.json";
 pub const COVER: &str = "cover.json";
-/// Where reels-style workspaces keep their projects.
+/// Where reels-style workspaces keep their projects: a top-level projects/ folder.
+pub const PROJECTS_DIR: &str = "projects";
+/// The older place for them, still read when a workspace has no projects/.
 pub const SCENES_DIR: &str = "scripts/cutout/scenes";
+
+/// The folder a workspace keeps its projects in, if it has one: projects/, else
+/// scripts/cutout/scenes/.
+pub fn scenes_dir(ws: &Path) -> Option<PathBuf> {
+    [ws.join(PROJECTS_DIR), ws.join(SCENES_DIR)].into_iter().find(|d| d.is_dir())
+}
 /// Thumbnail cache, under the project's asset root.
 pub const THUMB_DIR: &str = "renders/cache/covers";
 /// Thumbnail size (long side, px) the project browser asks for.
@@ -190,11 +198,10 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// Where "New project…" puts a project: scripts/cutout/scenes/ when the
-    /// workspace keeps them there, else the workspace folder.
+    /// Where "New project…" puts a project: projects/ (or the older
+    /// scripts/cutout/scenes/) when the workspace has one, else the workspace folder.
     pub fn projects_dir(&self) -> PathBuf {
-        let s = self.dir.join(SCENES_DIR);
-        if s.is_dir() { s } else { self.dir.clone() }
+        scenes_dir(&self.dir).unwrap_or_else(|| self.dir.clone())
     }
 }
 
@@ -406,10 +413,7 @@ fn write_project(dir: &Path, name: &str, t: Template, words_rel: &str) -> Result
 /// cover.json and inserts/).
 pub fn new_project(ws: &Path, name: &str, t: Template) -> Result<Project> {
     let s = slug(name);
-    let parent = {
-        let d = ws.join(SCENES_DIR);
-        if d.is_dir() { d } else { ws.to_path_buf() }
-    };
+    let parent = scenes_dir(ws).unwrap_or_else(|| ws.to_path_buf());
     let dir = parent.join(&s);
     if dir.exists() {
         bail!("{} already exists", dir.display());
@@ -838,5 +842,16 @@ mod tests {
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(civil(20_801), (2026, 12, 14));
         assert_eq!(today().len(), 10);
+    }
+
+    #[test]
+    fn projects_folder_wins_over_scripts_cutout_scenes() {
+        let ws = std::env::temp_dir().join(format!("cutout_projects_dir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(ws.join(SCENES_DIR)).unwrap();
+        assert_eq!(scenes_dir(&ws), Some(ws.join(SCENES_DIR)));
+        std::fs::create_dir_all(ws.join(PROJECTS_DIR)).unwrap();
+        assert_eq!(scenes_dir(&ws), Some(ws.join(PROJECTS_DIR)));
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }
