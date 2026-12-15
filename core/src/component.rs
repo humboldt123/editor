@@ -121,6 +121,12 @@ pub fn instantiate(raw: &Arc<Value>, inst: &Map<String, Value>, t: f32) -> Resul
             }
         }
     }
+    // a component is a cut-out: transparent unless it says otherwise
+    if v.get("background").is_none() {
+        if let Some(o) = v.as_object_mut() {
+            o.insert("background".into(), serde_json::json!([0, 0, 0, 0]));
+        }
+    }
     let mut s: Scene = serde_json::from_value(v).map_err(|e| anyhow!("{e} (after putting in the params)"))?;
     s.template = Some(raw.clone());
     Ok(s)

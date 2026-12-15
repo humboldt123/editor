@@ -486,7 +486,7 @@ pub fn in_unit_group(scene: &Scene, layer: &Layer) -> bool {
     let mut n = 0;
     while let Some(id) = cur {
         let Some(p) = scene.layer(id) else { return false };
-        if matches!(&p.kind, LayerKind::Group(g) if g.unit) {
+        if is_unit_group(p) {
             return true;
         }
         n += 1;
@@ -499,6 +499,12 @@ pub fn in_unit_group(scene: &Scene, layer: &Layer) -> bool {
 }
 
 /// Does the layer's picture go through the effect stack?
+/// A group drawn as one picture: `unit`, or with effects, masks or a matte
+/// (they clip and process everything inside it).
+pub fn is_unit_group(layer: &Layer) -> bool {
+    matches!(&layer.kind, LayerKind::Group(g) if g.unit) || (matches!(layer.kind, LayerKind::Group(_)) && needs_fx(layer))
+}
+
 pub fn needs_fx(layer: &Layer) -> bool {
     layer.effects.iter().any(|e| e.enabled) || !layer.mask.is_empty() || layer.matte.is_some()
 }
@@ -567,7 +573,7 @@ fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera:
                     }
                     continue;
                 }
-                LayerKind::Group(g) if !g.unit => continue,
+                LayerKind::Group(_) if !is_unit_group(layer) => continue,
                 _ => {}
             }
             let n = layer.repeat.as_ref().map_or(1, |r| crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || r.count_at(t)));
