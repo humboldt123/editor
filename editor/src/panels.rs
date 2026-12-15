@@ -195,6 +195,8 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
         "dup" => {
             let mut l = app.scene.layers[i].clone();
             l.id = app.scene.fresh_id(&l.id);
+            // a copy isn't tied to the original's partners
+            l.link = None;
             let t = app.scene.track_of(i);
             l.track = Some(open_track_above(&mut app.scene, t));
             app.scene.layers.push(l);
@@ -202,25 +204,71 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
             app.tl.clips = vec![app.scene.layers.len() - 1];
             app.edited();
         }
-        "split" => {
+        "split" | "split_one" => {
             let t = app.quantize(app.t);
-            let l = &app.scene.layers[i];
-            if t <= l.t_in + 1e-4 || t >= l.end(app.scene.duration) - 1e-4 {
+            // linked clips (a video and its detached audio) split together
+            let new = cutout_core::link::split(&mut app.scene, i, t, what == "split");
+            if new.is_empty() {
                 app.status = "move the playhead inside the clip to split it".into();
                 return;
             }
-            let mut b = l.clone();
-            b.id = app.scene.fresh_id(&l.id);
-            // the second half carries on where the media was (through speed and cuts)
-            b.retime_in(t);
-            app.scene.layers[i].t_out = Some(t);
-            app.scene.layers.push(b);
-            app.selected = Some(app.scene.layers.len() - 1);
-            app.tl.clips = vec![app.scene.layers.len() - 1];
+            app.selected = Some(new[0]);
+            app.tl.clips = new;
+            app.edited();
+        }
+        "detach" => {
+            let root = app.assets.root.clone();
+            match cutout_core::link::detach_audio(&mut app.scene, &root, i) {
+                Ok(ai) => {
+                    let al = &app.scene.layers[ai];
+                    app.status = format!("detached {} (linked: ⌘L unlinks, ⌥-drag moves one)", al.id) + if al.hidden { "; muted like the video's audio was, the eye unmutes it" } else { "" };
+                    app.selected = Some(ai);
+                    app.tl.clips = vec![ai];
+                    app.edited();
+                }
+                Err(e) => app.status = format!("{e:#}"),
+            }
+        }
+        "reattach" => match cutout_core::link::reattach_audio(&mut app.scene, i) {
+            Ok((vi, notes)) => {
+                app.status = if notes.is_empty() { format!("audio back in {}", app.scene.layers[vi].id) } else { format!("audio back in {}: {}", app.scene.layers[vi].id, notes.join("; ")) };
+                app.selected = Some(vi);
+                app.tl.clips = vec![vi];
+                app.edited();
+            }
+            Err(e) => app.status = format!("{e:#}"),
+        },
+        "mute" => {
+            let l = &mut app.scene.layers[i];
+            match (&l.kind, &mut l.audio) {
+                (LayerKind::Audio(_), _) => l.hidden ^= true,
+                (LayerKind::Baked(_), Some(a)) => a.mute ^= true,
+                // a silent video: "unmute" turns its audio on
+                (LayerKind::Baked(_), None) => l.audio = Some(cutout_core::mix::LayerAudio::default()),
+                _ => return,
+            }
+            app.edited();
+        }
+        "link" => {
+            let mut v = app.tl.clips.clone();
+            if !v.contains(&i) {
+                v = vec![i];
+            }
+            let linked = cutout_core::link::toggle_link(&mut app.scene, &v);
+            app.status = if linked {
+                "linked: they move, trim and split together".into()
+            } else if v.len() < 2 && app.scene.layers[i].link.is_none() && cutout_core::link::partners(&app.scene, i).is_empty() {
+                "select two or more clips (shift-click) to link them".into()
+            } else {
+                "unlinked".into()
+            };
             app.edited();
         }
         "del" => {
-            app.scene.layers.remove(i);
+            // with its linked partners, like a real editor
+            for j in cutout_core::link::with_partners(&app.scene, &[i]).into_iter().rev() {
+                app.scene.layers.remove(j);
+            }
             app.scene.normalize_tracks();
             app.selected = None;
             app.tl.clips.clear();
@@ -316,6 +364,32 @@ pub fn add_video(app: &mut App) {
             l.t_out = Some(t_in + dur);
         }
         app.status = format!("extracting frames of {stem}… (once; cached in renders/cache/baked)");
+        app.edited();
+    }
+}
+
+/// A sound file as an audio layer (sound-effects bus) at the playhead,
+/// as long as the file (or to the end of the scene).
+pub fn add_audio(app: &mut App) {
+    let dir = app.assets.root.join("assets/audio");
+    let dir = if dir.is_dir() { dir } else { app.assets.root.clone() };
+    let Some(p) = rfd::FileDialog::new().add_filter("audio", &["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"]).set_directory(dir).pick_file() else { return };
+    let dur = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"])
+        .arg(&p)
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok())
+        .unwrap_or(0.0);
+    let rel = app.rel(&p);
+    let stem = p.file_stem().map_or("audio".to_string(), |s| s.to_string_lossy().to_string());
+    let json = serde_json::json!({ "type": "audio", "path": rel, "bus": "sfx" }).to_string();
+    add_layer(app, &stem, &json);
+    if let Some(i) = app.selected {
+        let l = &mut app.scene.layers[i];
+        if dur > 0.0 && l.t_in + dur < app.scene.duration {
+            l.t_out = Some(l.t_in + dur);
+        }
         app.edited();
     }
 }
@@ -872,6 +946,12 @@ pub(crate) fn path_row(ui: &mut egui::Ui, icon: &str, name: &str, cur: Option<St
 }
 
 fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
+    if matches!(app.scene.layers[i].kind, LayerKind::Audio(_)) {
+        return audio_inspector(app, ui, i);
+    }
+    let detached = cutout_core::link::detached_audio_of(&app.scene, i).map(|j| app.scene.layers[j].id.clone());
+    let can_detach = cutout_core::link::can_detach(&app.scene, &app.assets.root, i).is_ok();
+    let mut action: Option<&'static str> = None;
     let t = app.t;
     let eps = app.frame_dt() * 0.5;
     let fps = app.scene.fps;
@@ -940,6 +1020,7 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
         LayerKind::Adjustment(_) => (ph::SLIDERS_HORIZONTAL, "Adjustment"),
         LayerKind::Group(_) => (ph::FOLDER_SIMPLE, "Group"),
         LayerKind::Shader(_) => (ph::CODE, "Shader"),
+        LayerKind::Audio(_) => (ph::WAVEFORM, "Audio"),
     };
     section(ui, icon, name, |ui| {
         ch |= content_inspector(ui, &mut l.kind, &root, t, eps);
@@ -1028,6 +1109,25 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
                 ch = true;
             }
             if let Some(a) = &mut l.audio {
+                ch |= switch(ui, &mut a.mute, "Mute clip audio");
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                match &detached {
+                    Some(id) => {
+                        ui.label(RichText::new(format!("{}  in {id}", ph::LINK)).color(T_SUBDUED).size(11.0)).on_hover_text("The sound plays from its detached audio layer");
+                        if ui.button("Reattach audio").clicked() {
+                            action = Some("reattach");
+                        }
+                    }
+                    None => {
+                        if ui.add_enabled(can_detach, egui::Button::new(format!("{}  Detach audio  ⌥⌘D", ph::ARROWS_SPLIT))).on_hover_text("Put the clip's sound on its own linked audio layer (same source and cuts)").clicked() {
+                            action = Some("detach");
+                        }
+                    }
+                }
+            });
+            if let Some(a) = &mut l.audio {
                 ch |= num(ui, "Gain (dB)", &mut a.gain_db, 0.1);
                 let (mut fi, mut fo) = a.fades();
                 ui.horizontal(|ui| {
@@ -1101,6 +1201,13 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     if let Some(p) = reparent {
         crate::fx_ui::reparent(&mut app.scene, i, p, t);
         ch = true;
+    }
+    if let Some(a) = action {
+        if ch {
+            app.edited();
+        }
+        layer_action(app, i, a);
+        return false;
     }
     if fx_shape(&app.scene.layers[i].effects, app.scene.layers[i].mask.len()) != before {
         // effect and mask rows are by index: selected keys may point elsewhere now
@@ -1240,7 +1347,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                     ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut h[1]).speed(0.01).max_decimals(3).suffix(" s")).changed();
                 });
             }
-            ch |= clips_ui(ui, s);
+            ch |= clips_ui(ui, &mut s.clips);
             if let Some(g) = &s.generator {
                 ui.label(RichText::new(format!("generator: {g}")).weak().small());
             }
@@ -1267,6 +1374,8 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
             ch |= crate::shape_ui::v2(ui, "Size", &mut g.size);
             ch |= switch(ui, &mut g.unit, "Draw children as one picture");
         }
+        // edited in `audio_inspector`
+        LayerKind::Audio(_) => {}
         LayerKind::Shader(s) => {
             ch |= crate::shape_ui::v2(ui, "Size", &mut s.size);
             ui.label(RichText::new("WGSL: fn shade(uv, px) -> vec4<f32>").weak());
@@ -1308,19 +1417,137 @@ fn edge_row(ui: &mut egui::Ui, e: &mut cutout_core::media::Edge) -> bool {
     ch
 }
 
-/// The pieces of the source a cut take plays, back to back.
-fn clips_ui(ui: &mut egui::Ui, s: &mut scene::BakedSpec) -> bool {
+/// An audio layer: file, bus, level (keyframeable), fades, timing, link.
+fn audio_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
+    let t = app.t;
+    let eps = app.frame_dt() * 0.5;
+    let fps = app.scene.fps;
+    let dur = app.scene.duration;
+    let root = app.assets.root.clone();
+    let taken: Vec<String> = app.scene.layers.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.id.clone()).collect();
+    let track = app.scene.track_of(i);
+    let partners: Vec<String> = cutout_core::link::partners(&app.scene, i).into_iter().map(|j| app.scene.layers[j].id.clone()).collect();
+    let from_video = cutout_core::link::video_of(&app.scene, i).map(|j| app.scene.layers[j].id.clone());
+    let mut action: Option<&'static str> = None;
+    let l = &mut app.scene.layers[i];
     let mut ch = false;
-    let mut del = None;
-    if !s.clips.is_empty() {
-        let total: f64 = s.clips.iter().map(|c| c.len()).sum();
+    let col = crate::timeline::type_color(l).gamma_multiply(1.8);
+    title_row(ui, crate::timeline::type_icon(l), col, |ui| {
+        let mut id = l.id.clone();
+        if ui.add(egui::TextEdit::singleline(&mut id).desired_width(170.0).font(egui::FontId::proportional(14.0))).changed() && !id.is_empty() && !taken.contains(&id) {
+            l.id = id;
+            ch = true;
+        }
+        ui.label(RichText::new(format!("V{}", track + 1)).monospace().size(11.0).color(T_SUBDUED)).on_hover_text("Timeline track");
+    });
+    section(ui, ph::CLOCK, "Timing", |ui| {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
-            ui.label(RichText::new(format!("{} pieces of the source, {total:.2} s", s.clips.len())).color(T_SUBDUED).size(11.0));
+            label(ui, "In · Out");
+            let mut tin = l.t_in;
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut tin).speed(1.0 / fps as f64).range(0.0..=dur).max_decimals(2).suffix(" s")).changed() {
+                l.t_in = tin;
+                ch = true;
+            }
+            let mut out = l.t_out.unwrap_or(dur);
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut out).speed(1.0 / fps as f64).range(l.t_in..=dur).max_decimals(2).suffix(" s")).changed() {
+                l.t_out = if out >= dur - 1e-4 { None } else { Some(out) };
+                ch = true;
+            }
+        });
+    });
+    let mut muted = l.hidden;
+    let LayerKind::Audio(a) = &mut l.kind else { return false };
+    section(ui, ph::WAVEFORM, "Audio", |ui| {
+        let mut p = Some(a.path.clone());
+        ch |= path_row(ui, ph::MUSIC_NOTES, "File", p.clone(), &root, &["wav", "mp3", "m4a", "aac", "flac", "ogg", "mp4", "mov"], |np| p = np);
+        if let Some(np) = p {
+            a.path = np;
+        }
+        ch |= switch(ui, &mut muted, "Mute");
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Bus");
+            egui::ComboBox::from_id_salt("bus").selected_text(a.bus.label()).show_ui(ui, |ui| {
+                for b in cutout_core::mix::Bus::ALL {
+                    ch |= ui.selectable_value(&mut a.bus, b, b.label()).changed();
+                }
+            })
+            .response
+            .on_hover_text("Voice: levelled with the take and ducks the music. Sound effects: with the sounds. Music: next to the bed, ducked with it");
+        });
+        ch |= row_f32(ui, "Gain (dB)", &mut a.gain_db, t, eps, 0.1, -80.0..=24.0);
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Fade in · out");
+            ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut a.fade_in).speed(0.01).range(0.0..=60.0).max_decimals(2).suffix(" s")).on_hover_text("From the clip's start").changed();
+            ch |= ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut a.fade_out).speed(0.01).range(0.0..=60.0).max_decimals(2).suffix(" s")).on_hover_text("To the clip's end").changed();
+        });
+        let (mut fi, mut fo) = a.cut_fade.fades();
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Cut fade in · out");
+            let i = ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut fi).speed(0.001).range(0.0..=1.0).max_decimals(3).suffix(" s")).changed();
+            let o = ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut fo).speed(0.001).range(0.0..=1.0).max_decimals(3).suffix(" s")).changed();
+            if i || o {
+                a.cut_fade = cutout_core::mix::CutFade::from_fades(fi, fo);
+                ch = true;
+            }
+        });
+        ch |= num(ui, "Start (s)", &mut a.start, 0.01);
+        ch |= num(ui, "Speed", &mut a.speed, 0.01);
+        a.speed = a.speed.clamp(0.01, 100.0);
+        ch |= switch(ui, &mut a.looped, "Loop");
+        ch |= clips_ui(ui, &mut a.clips);
+    });
+    section(ui, ph::LINK, "Link", |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            if partners.is_empty() {
+                ui.label(RichText::new("Not linked: moves on its own").color(T_SUBDUED).size(11.0));
+            } else {
+                ui.label(RichText::new(format!("Moves with {}", partners.join(", "))).color(T_SUBDUED).size(11.0));
+                if ui.button(format!("{}  Unlink  ⌘L", ph::LINK_BREAK)).clicked() {
+                    action = Some("link");
+                }
+            }
+        });
+        if from_video.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                if ui.button("Reattach to the video").on_hover_text("Fold this sound back into its video clip").clicked() {
+                    action = Some("reattach");
+                }
+            });
+        }
+    });
+    if muted != app.scene.layers[i].hidden {
+        app.scene.layers[i].hidden = muted;
+        ch = true;
+    }
+    if let Some(a) = action {
+        if ch {
+            app.edited();
+        }
+        layer_action(app, i, a);
+        return false;
+    }
+    ch
+}
+
+/// The pieces of the source a cut take plays, back to back.
+fn clips_ui(ui: &mut egui::Ui, clips: &mut Vec<cutout_core::media::Clip>) -> bool {
+    let mut ch = false;
+    let mut del = None;
+    if !clips.is_empty() {
+        let total: f64 = clips.iter().map(|c| c.len()).sum();
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(RichText::new(format!("{} pieces of the source, {total:.2} s", clips.len())).color(T_SUBDUED).size(11.0));
         });
     }
     egui::ScrollArea::vertical().id_salt("clips").max_height(180.0).show(ui, |ui| {
-        for (k, c) in s.clips.iter_mut().enumerate() {
+        for (k, c) in clips.iter_mut().enumerate() {
             ui.horizontal(|ui| {
                 ui.add_space(24.0);
                 ui.label(RichText::new(format!("{:>2}", k + 1)).monospace().size(10.5).color(T_SUBDUED));
@@ -1337,7 +1564,7 @@ fn clips_ui(ui: &mut egui::Ui, s: &mut scene::BakedSpec) -> bool {
         }
     });
     if let Some(k) = del {
-        s.clips.remove(k);
+        clips.remove(k);
         ch = true;
     }
     ch

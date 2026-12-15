@@ -351,7 +351,7 @@ impl Assets {
             }
             LayerKind::Captions(_) => anyhow::bail!("caption textures are keyed per frame by captions::layer_tex"),
             LayerKind::Comp(_) => return Err(anyhow!("comp layers are drawn from their scene's plan")),
-            LayerKind::Adjustment(_) | LayerKind::Group(_) => return Err(anyhow!("{} layers have no picture of their own", layer.type_name())),
+            LayerKind::Adjustment(_) | LayerKind::Group(_) | LayerKind::Audio(_) => return Err(anyhow!("{} layers have no picture of their own", layer.type_name())),
         })
     }
 
@@ -552,7 +552,7 @@ impl Assets {
             }
             LayerKind::Captions(_) => Err(anyhow!("captions are built by captions::layer_tex")),
             LayerKind::Comp(_) => Err(anyhow!("comp layers are drawn from their scene's plan")),
-            LayerKind::Adjustment(_) | LayerKind::Group(_) => Err(anyhow!("{} layers have no picture of their own", layer.type_name())),
+            LayerKind::Adjustment(_) | LayerKind::Group(_) | LayerKind::Audio(_) => Err(anyhow!("{} layers have no picture of their own", layer.type_name())),
         }
     }
 
@@ -707,6 +707,7 @@ impl Assets {
             let p = match &l.kind {
                 LayerKind::Image(s) => Some(&s.path),
                 LayerKind::Baked(s) => Some(&s.path),
+                LayerKind::Audio(s) => Some(&s.path),
                 LayerKind::Comp(s) => Some(&s.path),
                 LayerKind::Text(s) => {
                     for f in std::iter::once(&s.font).chain(s.lines.iter().filter_map(|l| l.font.as_ref())) {
