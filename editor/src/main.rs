@@ -84,6 +84,8 @@ pub struct App {
     words_key: Option<(String, u32)>,
     pub beats: Vec<f32>,
     pub audio: Option<audio::Audio>,
+    /// Waveforms of the files audio clips play.
+    pub waves: audio::Waves,
     pub export: Option<Export>,
     pub ai: ai::Ai,
     pub show_ai: bool,
@@ -193,6 +195,7 @@ impl App {
             words_key: None,
             beats: vec![],
             audio: None,
+            waves: Default::default(),
             export: None,
             ai: ai::Ai::new(),
             show_ai: false,

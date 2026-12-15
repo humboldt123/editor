@@ -71,6 +71,11 @@ pub struct Audio {
 }
 
 fn decode(path: &std::path::Path) -> Result<Decoded, String> {
+    Ok(analyze(decode_samples(path)?))
+}
+
+/// Interleaved stereo f32 at RATE.
+fn decode_samples(path: &std::path::Path) -> Result<Vec<f32>, String> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
@@ -80,12 +85,11 @@ fn decode(path: &std::path::Path) -> Result<Decoded, String> {
     if !out.status.success() {
         return Err(format!("ffmpeg could not decode {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    Ok(analyze(samples))
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
-/// Waveform peaks and beats for interleaved stereo at RATE.
-fn analyze(samples: Vec<f32>) -> Decoded {
+/// (min, max) of the mid signal per 1/BINS s.
+fn peaks_of(samples: &[f32]) -> Vec<(f32, f32)> {
     let frames = samples.len() / 2;
     let per = (RATE as f32 / BINS) as usize;
     let mut peaks = Vec::with_capacity(frames / per + 1);
@@ -98,6 +102,12 @@ fn analyze(samples: Vec<f32>) -> Decoded {
         }
         peaks.push((lo, hi));
     }
+    peaks
+}
+
+/// Waveform peaks and beats for interleaved stereo at RATE.
+fn analyze(samples: Vec<f32>) -> Decoded {
+    let peaks = peaks_of(&samples);
     let beats = onsets(&samples);
     Decoded { samples: Arc::new(samples), peaks, beats, summary: String::new() }
 }
@@ -414,11 +424,86 @@ fn mix_key(s: &cutout_core::Scene) -> String {
     let clips: Vec<_> = s
         .layers
         .iter()
-        .filter(|l| l.audio.is_some())
+        .filter(|l| l.audio.is_some() || matches!(l.kind, cutout_core::LayerKind::Audio(_)))
         // the whole video spec: path, start, speed, clips and loop all move the audio
         .map(|l| (&l.kind, l.t_in, l.t_out, l.hidden, &l.audio))
         .collect();
     serde_json::to_string(&(s.duration, &s.audio, &s.sounds, &s.music, &s.vo, &s.master, &s.bed, clips)).unwrap_or_default()
+}
+
+type PeaksSlot = Arc<Mutex<Option<Result<Arc<Vec<(f32, f32)>>, String>>>>;
+
+/// Waveform peaks of the files audio clips play, decoded once each on a
+/// background thread (the clip draws empty until they arrive).
+#[derive(Default)]
+pub struct Waves {
+    map: Mutex<std::collections::HashMap<std::path::PathBuf, PeaksSlot>>,
+}
+impl Waves {
+    pub fn peaks(&self, abs: &std::path::Path, ctx: &egui::Context) -> Option<Arc<Vec<(f32, f32)>>> {
+        let mut map = self.map.lock().unwrap();
+        let slot = map.entry(abs.to_path_buf()).or_insert_with(|| {
+            let slot: PeaksSlot = Arc::new(Mutex::new(None));
+            let (s2, p, ctx) = (slot.clone(), abs.to_path_buf(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = decode_samples(&p).map(|v| Arc::new(peaks_of(&v)));
+                *s2.lock().unwrap() = Some(r);
+                ctx.request_repaint();
+            });
+            slot
+        });
+        let got = slot.lock().unwrap();
+        got.as_ref().and_then(|r| r.as_ref().ok().cloned())
+    }
+}
+
+/// An audio clip's waveform inside its timeline box `r` (below the label
+/// strip): the file's peaks through the clip's time mapping, scaled by its
+/// level and fades.
+pub fn paint_clip_wave(app: &App, p: &egui::Painter, l: &cutout_core::Layer, r: Rect, left: f32, col: Color32) {
+    let cutout_core::LayerKind::Audio(a) = &l.kind else { return };
+    let Some(peaks) = app.waves.peaks(&app.assets.resolve(&a.path), p.ctx()) else { return };
+    if peaks.is_empty() {
+        return;
+    }
+    let tl = &app.tl;
+    let (top, bot) = (r.min.y + 15.0, r.max.y - 1.0);
+    if bot - top < 3.0 {
+        return;
+    }
+    let (cy, hh) = ((top + bot) * 0.5, (bot - top) * 0.5);
+    let clip = p.with_clip_rect(Rect::from_min_max(pos2(r.min.x.max(left), top), pos2(r.max.x, bot)).intersect(p.clip_rect()));
+    let total = peaks.len() as f32 / BINS;
+    let end = l.end(app.scene.duration);
+    let mut x = r.min.x.max(left).max(p.clip_rect().min.x).floor();
+    let x_end = r.max.x.min(p.clip_rect().max.x);
+    while x < x_end {
+        let t = tl.scroll_t + (x - left) / tl.pps;
+        let t1 = t + 1.0 / tl.pps;
+        if let Some(s0) = l.source_time(t) {
+            let wrap = |s: f32| if a.looped && a.clips.is_empty() && total > 0.0 { s.rem_euclid(total) } else { s };
+            let s0 = wrap(s0);
+            let s1 = l.source_time(t1).map(wrap).filter(|s1| *s1 >= s0 && *s1 - s0 < 4.0 * a.speed / tl.pps + 0.01).unwrap_or(s0 + a.speed / tl.pps);
+            let (ba, bb) = ((s0 * BINS).floor().max(0.0) as usize, ((s1 * BINS).ceil() as usize).max((s0 * BINS).floor().max(0.0) as usize + 1));
+            if ba < peaks.len() {
+                let (mut lo, mut hi) = (0.0f32, 0.0f32);
+                for &(pl, ph) in &peaks[ba..bb.min(peaks.len())] {
+                    lo = lo.min(pl);
+                    hi = hi.max(ph);
+                }
+                let mut g = 10f32.powf(a.gain_db.eval(t) / 20.0);
+                if a.fade_in > 0.0 {
+                    g *= ((t - l.t_in) / a.fade_in).clamp(0.0, 1.0);
+                }
+                if a.fade_out > 0.0 {
+                    g *= ((end - t) / a.fade_out).clamp(0.0, 1.0);
+                }
+                let (lo, hi) = ((lo * g).max(-1.0), (hi * g).min(1.0));
+                clip.line_segment([pos2(x, cy - hi * hh), pos2(x, cy - lo * hh + 0.5)], Stroke::new(1.0f32, col));
+            }
+        }
+        x += 1.0;
+    }
 }
 
 /// Scene time 0 in the playing buffer: the audio ref's offset, or 0 for the mix.

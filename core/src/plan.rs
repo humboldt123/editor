@@ -574,6 +574,8 @@ fn build_inner(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera:
                     continue;
                 }
                 LayerKind::Group(_) if !is_unit_group(layer) => continue,
+                // sound only: mixed, never drawn
+                LayerKind::Audio(_) => continue,
                 _ => {}
             }
             let n = layer.repeat.as_ref().map_or(1, |r| crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || r.count_at(t)));
