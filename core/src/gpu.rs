@@ -114,6 +114,11 @@ impl Gpu {
             force_fallback_adapter: false,
         }))
         .ok_or_else(|| anyhow!("no GPU adapter"))?;
+        // Software adapters (e.g. GL on llvmpipe in a headless sandbox) can lack view formats, which the
+        // renderer needs for its targets; refuse them here so callers fall back to the CPU compositor.
+        if !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VIEW_FORMATS) {
+            return Err(anyhow!("GPU adapter {:?} lacks VIEW_FORMATS", adapter.get_info().name));
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor { label: Some("cutout"), required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), memory_hints: Default::default() },
             None,
