@@ -581,6 +581,9 @@ pub struct ShapeAt<'a> {
     pub time: f32,
     #[serde(skip_serializing_if = "is_zero")]
     pub dash_offset: f32,
+    /// The fill with keyed / expression colors resolved (in the layer's
+    /// expression scope, so repeater copies differ).
+    pub fill: Option<Fill>,
     /// Boolean op shapes at this time, with their offsets.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<(BoolOp, Vec2, ShapeAt<'a>)>,
@@ -607,7 +610,8 @@ impl ShapeSpec {
             .collect();
         let time = if self.fill.as_ref().map_or(false, |f| f.animated()) { t } else { 0.0 };
         let ops = self.ops.iter().map(|o| (o.op, o.offset.eval(t), o.shape.at(t))).collect();
-        ShapeAt { spec: self, points, trim: self.trim.eval(t).clamp(0.0, 1.0), stroke_width: self.stroke_width.eval(t).max(0.0), size: self.box_size_at(t), time, dash_offset: self.dash_offset.eval(t), ops }
+        let fill = self.fill.as_ref().map(|f| f.at_time(t));
+        ShapeAt { spec: self, fill, points, trim: self.trim.eval(t).clamp(0.0, 1.0), stroke_width: self.stroke_width.eval(t).max(0.0), size: self.box_size_at(t), time, dash_offset: self.dash_offset.eval(t), ops }
     }
     /// The layer box: `size`, or for point shapes with no size, the extent of
     /// every key of every point (so the anchor doesn't drift while it morphs).
@@ -846,7 +850,7 @@ pub fn rasterize(s: &ShapeAt) -> Option<(image::RgbaImage, Vec2)> {
     }
     let mut pm = tiny_skia::Pixmap::new(w, h)?;
     let off = [-x0, -y0];
-    if let Some(fill) = &sp.fill {
+    if let Some(fill) = &s.fill {
         let closed: Vec<Poly> = polys.iter().map(|p| Poly { pts: p.pts.clone(), closed: true }).collect();
         if op_polys.is_empty() {
             if let Some(path) = to_path(&closed, off[0], off[1]) {

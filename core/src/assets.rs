@@ -331,7 +331,8 @@ impl Assets {
                 format!("img|{}|{style}|f{p}|{cell:?}|{off:?}", serde_json::to_string(s)?)
             }
             LayerKind::Image(s) => format!("img|{}|{style}", serde_json::to_string(s)?),
-            LayerKind::Solid(s) if s.fill.as_ref().map_or(false, |f| f.animated()) => format!("solid|{}|{style}|t{}", serde_json::to_string(s)?, (t * 1000.0).round() as i64),
+            // the resolved fill too: expressions can differ per repeater copy at one time
+            LayerKind::Solid(s) if s.fill.as_ref().map_or(false, |f| f.animated()) => format!("solid|{}|{style}|t{}|{}", serde_json::to_string(s)?, (t * 1000.0).round() as i64, serde_json::to_string(&s.fill.as_ref().map(|f| f.at_time(t)))?),
             LayerKind::Solid(s) => format!("solid|{}|{style}", serde_json::to_string(s)?),
             LayerKind::Text(s) => {
                 let (a, b) = Self::text_at(s, t);

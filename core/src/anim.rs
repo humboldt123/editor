@@ -437,6 +437,7 @@ impl<T: TrackValue> From<TrackRepr<T>> for Track<T> {
             TrackRepr::Const(v) => Track::constant(v),
             TrackRepr::Keys(keys) => Track { keys: keys_of(KeysRepr::Keys(keys)), expr: None },
             TrackRepr::Expr(src) => {
+                let src = src.normalized();
                 let v = base_of::<T>(&src);
                 Track { keys: vec![Key { t: 0.0, v, ease: Ease::Linear }], expr: Some(std::sync::Arc::new(crate::expr::TrackExpr::new(src))) }
             }

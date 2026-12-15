@@ -318,3 +318,119 @@ fn cpu_and_gpu_agree_on_comps_with_effects() {
     compare_tol(&scene, &mut assets, &mut gpu, &[(0.5, 0.5), (2.0, 1.0), (3.4, 0.5)], "comps_fx_3d", 64, 0.00002);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A blank scene in the reels project (fonts and character art), 540x960.
+fn blank(layers: &str, post: &str) -> Option<(std::path::PathBuf, Scene)> {
+    let (path, _) = test_scene()?;
+    let json = format!(r#"{{"width":540,"height":960,"fps":30,"duration":4,"background":[38,40,52,255],"post":{post},"layers":{layers}}}"#);
+    let mut scene: Scene = serde_json::from_str(&json).unwrap();
+    scene.layers.iter_mut().for_each(|l| l.t_out = None);
+    Some((path, scene))
+}
+
+/// Every effect in the registry, each on its own tile (defaults plus a keyed
+/// mix), then the same tiles under scene post effects.
+#[test]
+fn cpu_and_gpu_agree_on_every_effect() {
+    let tiles: Vec<String> = cutout_core::fx::EFFECTS
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let (x, y) = (70.0 + (i % 4) as f32 * 133.0, 70.0 + (i / 4) as f32 * 120.0);
+            let extra = match d.name {
+                "shader" => r#","code":"fn shade(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> { let c = input(uv + vec2(0.03 * sin(uv.y * 20.0 + u.time), 0.0)); return vec4(c.bgr, c.a); }""#,
+                "expr" => r#","r":"r*(0.5+0.5*sin(x/8))""#,
+                "color_key" => r#","color":[230,120,60,255],"tolerance":0.2,"dilate":3,"blur":1.5"#,
+                _ => "",
+            };
+            format!(
+                r#"{{"id":"fx{i}","type":"shape","path":"rect","radius":18,"size":[100,100],"fill":{{"radial":{{"center":[35,30],"radius":80,"stops":[[0,[255,240,200,255]],[0.5,[230,120,60,255]],[1,[60,30,140,255]]]}}}},"stroke":[20,20,30,255],"stroke_width":5,"sticker":{{"width":4}},"transform":{{"position":[{x},{y}],"rotation":{r}}},"effects":[{{"type":"{n}","mix":[{{"t":0,"v":0.4}},{{"t":3,"v":1,"ease":{{"back":2.5}}}}]{extra}}}]}}"#,
+                r = (i as f32 * 7.0) % 20.0 - 10.0,
+                n = d.name
+            )
+        })
+        .collect();
+    let layers = format!("[{}]", tiles.join(","));
+    let Some((path, mut scene)) = blank(&layers, "[]") else { return };
+    let mut assets = Assets::new(scene::find_root(&path));
+    let Some(mut gpu) = headless() else { return };
+    compare(&scene, &mut assets, &mut gpu, &[(0.5, 1.0), (2.2, 0.5)], "every_effect");
+    scene.post = serde_json::from_str(r#"[{"type":"radial_blur","amount":[{"t":0,"v":0.08},{"t":1,"v":0}]},{"type":"chromatic","amount":4},{"type":"vignette","amount":0.6,"wx":1,"wy":0.6,"power":2},{"type":"dither","px":2,"levels":4}]"#).unwrap();
+    compare(&scene, &mut assets, &mut gpu, &[(0.3, 1.0), (1.5, 0.5)], "post_effects");
+}
+
+/// Masks, track mattes, adjustment layers (with a text matte), unit groups
+/// with parents, repeaters with expressions, eases, procedural fills,
+/// pixel-art sampling, the new blends, dashes, boolean ops and follow-path.
+#[test]
+fn cpu_and_gpu_agree_on_layers_and_compositing() {
+    let clawd = "assets/characters/clawd/dancing_00.png";
+    let layers = format!(
+        r#"[
+        {{"id":"noise","type":"shape","path":"rect","size":[540,300],"fill":{{"noise":{{"scale":40,"octaves":3,"speed":0.5,"stops":[[0,[30,40,80,255]],[1,[200,120,240,255]]]}}}},"transform":{{"position":[270,150]}}}},
+        {{"id":"checker","type":"shape","path":"rect","size":[260,160],"fill":{{"checker":{{"size":20,"a":[240,230,210,255],"b":[40,40,40,255]}}}},"transform":{{"position":[140,420]}},
+          "mask":[{{"shape":"ellipse","size":[220,140],"feather":[{{"t":0,"v":0}},{{"t":2,"v":20}}]}},{{"shape":"rect","size":[60,200],"mode":"subtract","position":[130,80]}}]}},
+        {{"id":"stripes","type":"shape","path":"ellipse","size":[220,220],"fill":{{"stripes":{{"width":14,"angle":30,"a":[255,210,80,255],"b":[200,50,60,255]}}}},"transform":{{"position":[400,420]}},"matte":{{"layer":"mattetext","mode":"luma"}}}},
+        {{"id":"mattetext","type":"text","text":"MATTE","size":80,"color":[255,255,255,255],"transform":{{"position":[400,420],"anchor":[0.5,0.5]}}}},
+        {{"id":"pix","type":"image","path":"{clawd}","sampling":"nearest","transform":{{"position":[90.3,620.3],"scale":0.1037}}}},
+        {{"id":"flip","type":"image","path":"{clawd}","frames":"assets/characters/clawd/dancing_*.png","frame":"t*8","transform":{{"position":[230,620],"scale":0.09}}}},
+        {{"id":"tiles","type":"image","path":"{clawd}","tile":{{"size":[200,120],"repeat":"both","scale":0.15,"offset":"[t*20, 0]"}},"radius":16,"transform":{{"position":[420,620]}}}},
+        {{"id":"grp","type":"group","size":[300,200],"unit":true,"sticker":{{"width":6}},"shadow":{{"dx":6,"dy":8,"alpha":0.5}},"transform":{{"position":[270,800],"rotation":"sin(t*2)*8","anchor":[0.5,0.5]}}}},
+        {{"id":"kid1","type":"shape","path":"ellipse","size":[90,90],"fill":[90,200,120,255],"parent":"grp","transform":{{"position":[-60,0],"anchor":[0.5,0.5]}}}},
+        {{"id":"kid2","type":"shape","path":"rect","size":[90,90],"fill":[230,200,60,255],"blend":"overlay","parent":"grp","transform":{{"position":[30,10],"anchor":[0.5,0.5],"rotation":"t*90"}}}},
+        {{"id":"bricks","type":"shape","path":"rect","size":[40,20],"fill":"[200, 90+copy*20, 70, 255]","stroke":[30,20,20,255],"stroke_width":2,"repeat":{{"count":6}},
+          "transform":{{"position":"[60 + (copy%3)*42 + rand(copy)*4*t*60, 880 + floor(copy/3)*22 + 0.5*900*max(t-0.5-rand(copy+9)*0.3,0)^2]","rotation":"max(t-0.5,0)*(rand(copy+3)-0.5)*400","anchor":[0.5,0.5]}}}},
+        {{"id":"wave","type":"shape","path":"polyline","points":["[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]","[u*240, 40+20*sin(u*12-t*4)]"],"size":[240,80],"stroke":[120,220,255,255],"stroke_width":"3+2*sin(t*3)","cap":"round","join":"round","transform":{{"position":[290,880]}}}},
+        {{"id":"path","type":"shape","path":"ellipse","size":[200,120],"fill":null,"stroke":[255,255,255,180],"stroke_width":3,"dash":[10,6],"dash_offset":"t*30","transform":{{"position":[120,300]}}}},
+        {{"id":"dots","type":"shape","path":"ellipse","size":[12,12],"fill":[255,230,120,255],"repeat":{{"count":5}},"transform":{{"position":[0,0],"anchor":[0.5,0.5]}},"follow":{{"path":"path","progress":"t/3+copy/5","loop":true}}}},
+        {{"id":"arrow","type":"shape","path":"polygon","points":[[0,0],[24,8],[0,16]],"fill":[255,120,90,255],"transform":{{"position":[0,0],"anchor":[0.5,0.5]}},"follow":{{"path":[[300,250],[420,320],[520,260]],"progress":[{{"t":0,"v":0}},{{"t":3,"v":1,"ease":{{"steps":6}}}}],"orient":true}}}},
+        {{"id":"donut","type":"shape","path":"ellipse","size":[110,110],"fill":[220,70,90,255],"blend":"lighten","ops":[{{"op":"subtract","path":"ellipse","size":[50,50],"offset":[30,30]}},{{"op":"xor","path":"rect","size":[130,24],"offset":[-10,43]}}],"transform":{{"position":[470,760],"anchor":[0.5,0.5]}}}},
+        {{"id":"dark","type":"solid","size":[120,60],"color":[90,90,200,255],"blend":"darken","transform":{{"position":[470,760]}}}},
+        {{"id":"label","type":"text","text":"{{100*clamp(t/3,0,1):.1}}%","size":44,"color":[255,255,255,255],"stroke":{{"width":4,"color":[20,20,20,255]}},"reveal":[{{"t":0,"v":0}},{{"t":1,"v":6}}],"reveal_mode":"pop","transform":{{"position":[270,930],"anchor":[0.5,0.5],"scale":[{{"t":0,"v":0.6}},{{"t":2,"v":2.2,"ease":"elastic"}}]}},"shake":[{{"t":0.3,"amp":6,"dur":3,"mode":"random","seed":3,"decay":false}}]}},
+        {{"id":"adj","type":"adjustment","effects":[{{"type":"invert"}},{{"type":"hue_shift","hue":40}}],"matte":{{"layer":"adjtext","mode":"alpha"}},"in":0.2}},
+        {{"id":"adjtext","type":"text","text":"ADJUST","size":96,"color":[255,255,255,255],"transform":{{"position":[270,170],"anchor":[0.5,0.5]}}}},
+        {{"id":"bw","type":"adjustment","effects":[{{"type":"posterize","levels":5}}],"mask":[{{"shape":"rect","size":[200,960],"position":[440,0],"feather":10}}]}}
+        ]"#
+    );
+    let Some((path, scene)) = blank(&layers, "[]") else { return };
+    let mut assets = Assets::new(scene::find_root(&path));
+    let mut errs = vec![];
+    let p = plan::build(&scene, &mut assets, 1.0, 1.0, &mut errs);
+    assert!(errs.is_empty(), "{errs:?}");
+    // the group draws its children once; the matte text layers stay hidden
+    assert!(!p.items.iter().any(|i| ["kid1", "kid2", "mattetext", "adjtext"].contains(&scene.layers[i.layer].id.as_str())));
+    let Some(mut gpu) = headless() else { return };
+    compare(&scene, &mut assets, &mut gpu, &[(0.0, 1.0), (1.1, 1.0), (2.6, 0.5)], "layers_compositing");
+}
+
+/// A shader layer and a component instance with keyed params.
+#[test]
+fn cpu_and_gpu_agree_on_shaders_and_components() {
+    if cutout_core::shader::available().is_err() {
+        eprintln!("no adapter for shaders: skipping");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("cutout_comp_param_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let comp = dir.join("ring.json");
+    std::fs::write(
+        &comp,
+        r#"{"width":200,"height":200,"duration":2,"params":[{"key":"value","type":"number","default":50},{"key":"color","type":"color","default":[80,200,120,255]}],
+        "layers":[{"id":"bg","type":"shape","path":"ellipse","size":[160,160],"fill":null,"stroke":[255,255,255,60],"stroke_width":14,"transform":{"position":[100,100],"anchor":[0.5,0.5]}},
+                  {"id":"arc","type":"shape","path":"ellipse","size":[160,160],"fill":null,"stroke":"p.color","stroke_width":14,"cap":"round","trim":"p.value/100","transform":{"position":[100,100],"anchor":[0.5,0.5],"rotation":-90}}]}"#,
+    )
+    .unwrap();
+    let c = comp.display().to_string();
+    let layers = format!(
+        r#"[
+        {{"id":"sky","type":"shader","size":[540,400],"params":[2.0,"t"],"colors":[[255,180,80,255],[40,60,160,255]],"code":"fn shade(uv: vec2<f32>, px: vec2<f32>) -> vec4<f32> {{ let n = noise(uv * 6.0 + vec2(param(1), 0.0)); return vec4(mix(u.colors[1].rgb, u.colors[0].rgb, uv.y * n * param(0)), 1.0); }}","transform":{{"position":[270,200]}}}},
+        {{"id":"r1","type":"comp","path":"{c}","params":{{"value":[{{"t":0,"v":0}},{{"t":3,"v":100}}]}},"transform":{{"position":[150,600]}}}},
+        {{"id":"r2","type":"comp","path":"{c}","params":{{"value":"50+40*sin(t*2)","color":[214,52,40,255]}},"sticker":{{"width":5}},"transform":{{"position":[390,600]}}}}
+        ]"#
+    );
+    let Some((path, scene)) = blank(&layers, "[]") else { return };
+    let mut assets = Assets::new(scene::find_root(&path));
+    let Some(mut gpu) = headless() else { return };
+    compare(&scene, &mut assets, &mut gpu, &[(0.4, 1.0), (2.5, 1.0)], "shaders_components");
+    let _ = std::fs::remove_dir_all(&dir);
+}

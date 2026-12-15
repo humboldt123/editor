@@ -918,8 +918,43 @@ impl PartialEq for TrackExpr {
     }
 }
 
+impl ExprSrc {
+    /// `"[x, y]"` in one string becomes one expression per component.
+    pub fn normalized(self) -> ExprSrc {
+        match self {
+            ExprSrc::One(s) => match split_list(&s) {
+                Some(parts) => ExprSrc::Many(parts.into_iter().map(|p| p.parse::<f32>().map(NumOrStr::Num).unwrap_or(NumOrStr::Str(p))).collect()),
+                None => ExprSrc::One(s),
+            },
+            m => m,
+        }
+    }
+}
+
+/// `"[a, b, c]"` split at its top-level commas (None unless it's a bracketed list of 2+).
+fn split_list(s: &str) -> Option<Vec<String>> {
+    let inner = s.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (mut depth, mut cur, mut out) = (0i32, String::new(), vec![]);
+    for ch in inner.chars() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    out.push(cur.trim().to_string());
+    (out.len() >= 2 && depth == 0 && out.iter().all(|p| !p.is_empty())).then_some(out)
+}
+
 impl TrackExpr {
     pub fn new(src: ExprSrc) -> TrackExpr {
+        let src = src.normalized();
         let comp = |s: &str| Some(Expr::parse(s).map(Arc::new));
         let comps = match &src {
             ExprSrc::One(s) => vec![comp(s)],
