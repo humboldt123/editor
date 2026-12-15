@@ -382,7 +382,7 @@ impl Assets {
             self.loading += 1;
             return Ok(self.stale.get(&layer.id).cloned());
         }
-        let tex = Arc::new(self.build(layer, t).with_context(|| format!("layer \"{}\"", layer.id))?);
+        let tex = Arc::new(crate::prof::tex(|| format!("{} {}", layer.type_name(), layer.id), || self.build(layer, t)).with_context(|| format!("layer \"{}\"", layer.id))?);
         self.texs.insert(key.clone(), (tex.clone(), self.tick));
         self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
         self.evict();
@@ -417,6 +417,13 @@ impl Assets {
                 self.texs.insert(k, (Arc::new(tex), self.tick));
             }
         }
+        self.evict();
+    }
+
+    /// Put a texture built elsewhere (another thread's Assets) in the cache.
+    pub fn insert_tex(&mut self, key: String, tex: Arc<Tex>) {
+        self.tick += 1;
+        self.texs.insert(key, (tex, self.tick));
         self.evict();
     }
 
@@ -477,7 +484,13 @@ impl Assets {
     /// Round corners and grade-before-sticker, then pad, sticker, shadow and glow masks.
     /// Under `with_raster_k(k)` the texture has k px per layer px (the
     /// picture is resized first unless it was laid out at that size).
-    pub(crate) fn finish_t(layer: &Layer, mut img: RgbaImage, mut origin: [f32; 2], mut size: [f32; 2], t: f32) -> Tex {
+    pub(crate) fn finish_t(layer: &Layer, img: RgbaImage, origin: [f32; 2], size: [f32; 2], t: f32) -> Tex {
+        Self::finish_cow(layer, std::borrow::Cow::Owned(img), origin, size, t)
+    }
+
+    /// finish_t for a picture that may be shared (a decoded video frame): it is
+    /// only copied when something changes it before the padding.
+    fn finish_cow(layer: &Layer, mut img: std::borrow::Cow<'_, RgbaImage>, mut origin: [f32; 2], mut size: [f32; 2], t: f32) -> Tex {
         let k = raster_k();
         let scaled;
         let layer = if k != 1.0 {
@@ -485,7 +498,7 @@ impl Assets {
                 size = [size[0] / k, size[1] / k];
             } else {
                 let (nw, nh) = (((img.width() as f32) * k).round().max(1.0) as u32, ((img.height() as f32) * k).round().max(1.0) as u32);
-                img = image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle);
+                img = std::borrow::Cow::Owned(image::imageops::resize(&*img, nw, nh, image::imageops::FilterType::Triangle));
                 origin = [origin[0] * k, origin[1] * k];
             }
             let mut l = layer.clone();
@@ -505,10 +518,10 @@ impl Assets {
         };
         let tsize = [size[0] * k, size[1] * k];
         if radius > 0.0 {
-            raster::round_corners(&mut img, origin, tsize, radius);
+            raster::round_corners(img.to_mut(), origin, tsize, radius);
         }
         if let Some(g) = Self::early_grade(layer, t) {
-            for p in img.pixels_mut() {
+            for p in img.to_mut().pixels_mut() {
                 let c = crate::scene::grade_rgb([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], &g);
                 for k in 0..3 {
                     p[k] = (c[k] * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -516,7 +529,7 @@ impl Assets {
             }
         }
         let p = Self::pad_for_k(layer, k);
-        img = raster::pad(&img, p);
+        let mut img = raster::pad(&img, p);
         if let Some(s) = &layer.sticker {
             let mut k = Some(s);
             while let Some(st) = k {
@@ -544,7 +557,7 @@ impl Assets {
             LayerKind::Baked(s) => {
                 let img = self.baked_image(s, layer, t)?;
                 let size = [img.width() as f32, img.height() as f32];
-                Ok(Self::finish_t(layer, (*img).clone(), [0.0, 0.0], size, t))
+                Ok(Self::finish_cow(layer, std::borrow::Cow::Borrowed(&*img), [0.0, 0.0], size, t))
             }
             LayerKind::Shape(s) => {
                 let (img, origin) = crate::shape::rasterize(&s.at(t)).ok_or_else(|| anyhow!("shape too large"))?;
@@ -694,7 +707,7 @@ impl Assets {
             *used = self.tick;
             return Ok(tex.clone());
         }
-        let tex = Arc::new(build(self)?);
+        let tex = Arc::new(crate::prof::tex(|| key.split('|').take(2).collect::<Vec<_>>().join(" ").chars().take(60).collect(), || build(self))?);
         self.texs.insert(key.to_string(), (tex.clone(), self.tick));
         self.evict();
         Ok(tex)

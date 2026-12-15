@@ -191,7 +191,7 @@ fn comp_level(key: &str, sub: &FramePlan) -> std::sync::Arc<Level> {
     if let Some((_, l)) = cache.lock().unwrap().iter().find(|(k, _)| k == key) {
         return l.clone();
     }
-    let img = render(sub);
+    let img = crate::prof::time(crate::prof::Stage::CompCpu, || render(sub));
     let l = Arc::new(Level { w: img.width(), h: img.height(), data: crate::raster::premultiply(&img) });
     if !key.contains("#partial") {
         let mut c = cache.lock().unwrap();

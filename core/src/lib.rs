@@ -20,6 +20,7 @@ pub mod marks;
 pub mod mix;
 pub mod parts;
 pub mod plan;
+pub mod prof;
 pub mod raster;
 pub mod scene;
 pub mod shader;

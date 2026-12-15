@@ -11,14 +11,14 @@
 //!   cutout new component <name>
 
 use anyhow::{anyhow, bail, Context, Result};
-use cutout_core::{plan, scene, Assets, LayerKind, Scene};
+use cutout_core::{plan, scene, Assets, Backend, LayerKind, Scene};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const USAGE: &str = "usage:
-  cutout still  <scene.json> <t> <out.png> [--scale 0.5]
-  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t] [--no-audio]
+  cutout still  <scene.json> <t> <out.png> [--scale 0.5] [--gpu]
+  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t] [--no-audio] [--cpu] [--hw]
   cutout check  <scene.json>
   cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
@@ -36,11 +36,13 @@ const USAGE: &str = "usage:
                                              scripts/cutout/components/, else ./components/)
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
+  --cpu       draw on the CPU (default: the GPU when there is an adapter; CUTOUT_BACKEND=cpu too)
+  --hw        encode with the Mac's hardware H.264 encoder (videotoolbox) instead of x264
   --no-audio  skip the scene's audio (otherwise muxed in: AAC 192k in .mp4, PCM in .mov,
               0.6 s fade-out at the end, 0.05 s fade-in when --from > 0). Scenes with
               sounds/music/vo/master/bed or layer audio get the full mix instead (AAC 256k
               or master.bitrate, no extra fades)
-  CUTOUT_VERBOSE=1 prints the ffmpeg command line.
+  CUTOUT_VERBOSE=1 prints the ffmpeg command line; CUTOUT_PROFILE=1 prints ms/frame per stage.
   REEL_PRESET overrides the x264 preset (default veryfast).";
 
 fn main() {
@@ -116,7 +118,13 @@ fn still(a: &Args) -> Result<()> {
     let t: f32 = a.pos[2].parse().context("time")?;
     let res = a.num("scale")?.unwrap_or(1.0);
     let t0 = Instant::now();
-    let (img, errs) = cutout_core::render_still(&scene, &mut assets, t, res);
+    let (img, errs) = if a.has("gpu") {
+        let mut errs = vec![];
+        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        (cutout_core::gpu::Gpu::headless()?.render(&p)?, errs)
+    } else {
+        cutout_core::render_still(&scene, &mut assets, t, res)
+    };
     for e in &errs {
         eprintln!("warning: {e}");
     }
@@ -151,7 +159,7 @@ fn render(a: &Args) -> Result<()> {
         None
     } else if mixed {
         let (input, filter, tmp) = mix_input(&scene, &assets, from, dur)?;
-        _mix_tmp = Some(tmp);
+        _mix_tmp = tmp;
         Some((input, filter))
     } else {
         audio_input(&scene, &assets, from, dur)
@@ -162,6 +170,9 @@ fn render(a: &Args) -> Result<()> {
     }
     if alpha {
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
+    } else if a.has("hw") {
+        // the Mac's hardware encoder: much less CPU, a little less quality per bit
+        cmd.args(["-c:v", "h264_videotoolbox", "-q:v", "70", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
     } else {
         cmd.args(["-c:v", "libx264", "-preset", &preset, "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]);
     }
@@ -182,36 +193,63 @@ fn render(a: &Args) -> Result<()> {
     let mut child = cmd.spawn().context("starting ffmpeg (is it installed?)")?;
     let mut stdin = child.stdin.take().unwrap();
 
-    // render on this thread, write on another
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    // three stages on their own threads: plan (here: layout, textures, video
+    // decode) -> draw (GPU or CPU) -> write (RGB into ffmpeg's pipe)
+    let mut backend = pick_backend(a);
+    eprintln!("backend: {}", backend.name());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<image::RgbaImage>(3);
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
-        for buf in rx {
-            stdin.write_all(&buf)?;
+        for img in rx {
+            let t0 = Instant::now();
+            let bytes = if alpha { img.into_raw() } else { rgba_to_rgb(&img) };
+            stdin.write_all(&bytes)?;
+            if cutout_core::prof::on() {
+                cutout_core::prof::add(cutout_core::prof::Stage::Write, t0.elapsed().as_nanos() as u64);
+            }
         }
         Ok(())
     });
+    let (ptx, prx) = std::sync::mpsc::sync_channel::<plan::FramePlan>(2);
+    let drawer = std::thread::spawn(move || -> Result<()> {
+        for p in prx {
+            let img = cutout_core::prof::time(cutout_core::prof::Stage::Draw, || backend.render(&p))?;
+            drop(p);
+            let img = if img.width() != w || img.height() != h { image::imageops::crop_imm(&img, 0, 0, w, h).to_image() } else { img };
+            if tx.send(img).is_err() {
+                break;
+            }
+        }
+        Ok(())
+    });
+    let prefetch = spawn_prefetch(&scene, assets.root.clone(), (0..n).map(|i| from + i as f32 / fps).collect());
     let t0 = Instant::now();
     let mut warned = std::collections::HashSet::new();
     for i in 0..n {
+        // this frame's video textures, decoded and built a few frames ahead
+        // (asking ffmpeg ourselves would fight the prefetcher for its decoder)
+        if let Ok(texs) = cutout_core::prof::time(cutout_core::prof::Stage::VideoWait, || prefetch.recv()) {
+            for (key, tex) in texs {
+                assets.insert_tex(key, tex);
+            }
+        }
         let t = from + i as f32 / fps;
         let mut errs = vec![];
-        let p = plan::build(&scene, &mut assets, t, res, &mut errs);
+        let p = cutout_core::prof::time(cutout_core::prof::Stage::Plan, || plan::build(&scene, &mut assets, t, res, &mut errs));
         for e in errs {
             if warned.insert(e.clone()) {
                 eprintln!("warning: {e}");
             }
         }
-        let img = cutout_core::cpu::render(&p);
-        let img = if img.width() != w || img.height() != h { image::imageops::crop_imm(&img, 0, 0, w, h).to_image() } else { img };
-        let bytes = if alpha { img.into_raw() } else { image::DynamicImage::ImageRgba8(img).to_rgb8().into_raw() };
-        if tx.send(bytes).is_err() {
+        if ptx.send(p).is_err() {
             break;
         }
         if i % 30 == 0 {
             eprint!("\r  frame {}/{}", i + 1, n);
         }
     }
-    drop(tx);
+    drop(prefetch);
+    drop(ptx);
+    drawer.join().map_err(|_| anyhow!("draw thread panicked"))??;
     writer.join().map_err(|_| anyhow!("writer thread panicked"))??;
     let st = child.wait()?;
     if !st.success() {
@@ -219,7 +257,83 @@ fn render(a: &Args) -> Result<()> {
     }
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("\rwrote {out}: {n} frames {w}x{h} @ {fps} fps in {secs:.1} s ({:.1} ms/frame)", secs * 1000.0 / n as f64);
+    if cutout_core::prof::on() {
+        eprintln!("{}", cutout_core::prof::report(n));
+    }
     Ok(())
+}
+
+/// The textures of the scene's own video layers, frame by frame on a thread
+/// of their own (decoding through the shared frame cache), a few frames ahead
+/// of the plan: ffmpeg decodes and the frames get padded and mipped while the
+/// rest of the frame is planned and drawn. One message per frame, in order.
+/// Stickered videos (textures keyed by their shown size) are only decoded.
+/// Frames that fail here are left for the plan to report.
+#[allow(clippy::type_complexity)]
+fn spawn_prefetch(scene: &Scene, root: PathBuf, times: Vec<f32>) -> std::sync::mpsc::Receiver<Vec<(String, std::sync::Arc<cutout_core::raster::Tex>)>> {
+    const AHEAD: usize = 3;
+    let layers: Vec<_> = scene.layers.iter().filter(|l| matches!(l.kind, LayerKind::Baked(_))).cloned().collect();
+    // two threads: one waits on ffmpeg, the other pads and mips what it decoded
+    let (dtx, drx) = std::sync::mpsc::sync_channel::<f32>(AHEAD);
+    let decode_layers = layers.clone();
+    let decode_root = root.clone();
+    std::thread::spawn(move || {
+        let assets = Assets::new(decode_root);
+        for &t in &times {
+            for l in decode_layers.iter().filter(|l| l.visible_at(t)) {
+                let LayerKind::Baked(s) = &l.kind else { continue };
+                let path = assets.resolve(&s.path);
+                if let Ok(n) = assets.video_frames(&path, s.fps) {
+                    let _ = assets.video_frame(&path, s.fps, Assets::baked_frame(s, l, t, n));
+                }
+            }
+            if dtx.send(t).is_err() {
+                return;
+            }
+        }
+    });
+    let (tx, rx) = std::sync::mpsc::sync_channel(AHEAD);
+    std::thread::spawn(move || {
+        let mut assets = Assets::new(root);
+        for t in drx {
+            let mut out = vec![];
+            for l in layers.iter().filter(|l| l.visible_at(t) && l.sticker.is_none()) {
+                if let Ok(Some((key, tex))) = assets.layer_tex(l, t) {
+                    assets.forget(&key);
+                    out.push((key, tex));
+                }
+            }
+            if tx.send(out).is_err() {
+                return; // the render stopped
+            }
+        }
+    });
+    rx
+}
+
+/// The GPU when there is an adapter (and no --cpu / CUTOUT_BACKEND=cpu), else the CPU.
+fn pick_backend(a: &Args) -> Box<dyn cutout_core::Backend + Send> {
+    let want_cpu = a.has("cpu") || std::env::var("CUTOUT_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("cpu"));
+    if !want_cpu {
+        match cutout_core::gpu::Gpu::headless() {
+            Ok(g) => return Box::new(g),
+            Err(e) => eprintln!("note: {e}; drawing on the CPU"),
+        }
+    }
+    Box::new(cutout_core::cpu::Cpu)
+}
+
+/// Drop the alpha channel (what ffmpeg's rgb24 input wants), in parallel rows.
+fn rgba_to_rgb(img: &image::RgbaImage) -> Vec<u8> {
+    use rayon::prelude::*;
+    let w = img.width() as usize;
+    let mut out = vec![0u8; w * img.height() as usize * 3];
+    out.par_chunks_mut(w * 3).zip(img.as_raw().par_chunks(w * 4)).for_each(|(o, i)| {
+        for (o, i) in o.chunks_exact_mut(3).zip(i.chunks_exact(4)) {
+            o.copy_from_slice(&i[..3]);
+        }
+    });
+    out
 }
 
 /// ffmpeg input args and filter graph (output label [a]) for the scene's audio,
@@ -291,17 +405,89 @@ fn mix_cmd(a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Like `audio_input`, for the full mix: a temp WAV (deleted on drop) cut to [from, from + dur].
-fn mix_input(scene: &Scene, assets: &Assets, from: f32, dur: f32) -> Result<(Vec<String>, String, TempFile)> {
-    let m = mix_scene(scene, assets)?;
-    let tmp = TempFile(std::env::temp_dir().join(format!("cutout_mix_{}.wav", std::process::id())));
-    cutout_core::mix::write_wav(&tmp.0, &m.samples)?;
+/// Like `audio_input`, for the full mix: a WAV cut to [from, from + dur]. The
+/// mix is cached in renders/cache/mix/ under a hash of everything it reads (see
+/// `mix_key`), so re-rendering after a picture-only edit skips it.
+/// CUTOUT_NO_MIX_CACHE=1 always remixes (into a temp file).
+fn mix_input(scene: &Scene, assets: &Assets, from: f32, dur: f32) -> Result<(Vec<String>, String, Option<TempFile>)> {
+    let cached = std::env::var_os("CUTOUT_NO_MIX_CACHE").is_none().then(|| assets.root.join("renders/cache/mix").join(format!("{:016x}.wav", mix_key(scene, assets))));
+    let (wav, tmp) = match cached {
+        Some(path) if path.is_file() => {
+            eprintln!("mix: cached {}", path.display());
+            (path, None)
+        }
+        Some(path) => {
+            let m = mix_scene(scene, assets)?;
+            let dir = path.parent().unwrap();
+            std::fs::create_dir_all(dir)?;
+            let part = path.with_extension(format!("{}.part", std::process::id()));
+            cutout_core::mix::write_wav(&part, &m.samples)?;
+            std::fs::rename(&part, &path)?;
+            prune_mix_cache(dir, 6);
+            (path, None)
+        }
+        None => {
+            let m = mix_scene(scene, assets)?;
+            let tmp = TempFile(std::env::temp_dir().join(format!("cutout_mix_{}.wav", std::process::id())));
+            cutout_core::mix::write_wav(&tmp.0, &m.samples)?;
+            (tmp.0.clone(), Some(tmp))
+        }
+    };
     let mut f = vec![format!("atrim=start={from:.4}:end={:.4},asetpts=PTS-STARTPTS,apad,atrim=end={dur:.4}", from + dur)];
     if from > 0.0 {
         f.push("afade=t=in:d=0.05".into());
     }
-    let input = vec!["-i".into(), tmp.0.to_string_lossy().into_owned()];
+    let input = vec!["-i".into(), wav.to_string_lossy().into_owned()];
     Ok((input, format!("[1:a]{}[a]", f.join(",")), tmp))
+}
+
+/// What the mix depends on: the scene minus purely visual keys, every file
+/// its strings name (path, size, mtime), and the mixing code itself.
+fn mix_key(scene: &Scene, assets: &Assets) -> u64 {
+    use std::hash::{Hash, Hasher};
+    const VISUAL: &[&str] = &["transform", "effects", "mask", "matte", "shadow", "glow", "sticker", "grade", "wobble", "shake", "blend", "edge", "sampling", "notes", "camera", "post", "grain", "vignette", "background"];
+    fn strip(v: &mut serde_json::Value, files: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.retain(|k, _| !VISUAL.contains(&k.as_str()));
+                m.values_mut().for_each(|x| strip(x, files));
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|x| strip(x, files)),
+            serde_json::Value::String(s) => files.push(s.clone()),
+            _ => {}
+        }
+    }
+    let mut v = serde_json::to_value(scene).unwrap_or_default();
+    let mut files = vec![];
+    strip(&mut v, &mut files);
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.to_string().hash(&mut h);
+    for f in files {
+        let p = assets.resolve(&f);
+        if let Ok(m) = std::fs::metadata(&p) {
+            if m.is_file() {
+                (p, m.len(), m.modified().ok()).hash(&mut h);
+            }
+        }
+    }
+    for src in [include_str!("../../core/src/mix.rs"), include_str!("../../core/src/loudnorm.rs"), include_str!("../../core/src/dsp.rs"), include_str!("../../core/src/media.rs")] {
+        src.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Keep the `keep` newest WAVs in the mix cache.
+fn prune_mix_cache(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in v.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 struct TempFile(PathBuf);
