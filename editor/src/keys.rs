@@ -52,6 +52,8 @@ pub enum PropId {
     MaskFeather(u16),
     /// Mask n's opacity.
     MaskOpacity(u16),
+    /// An audio layer's level (dB).
+    AudioGain,
 }
 
 impl PropId {
@@ -87,6 +89,7 @@ impl PropId {
             PropId::Effect(..) => "Effect",
             PropId::MaskFeather(_) => "Mask feather",
             PropId::MaskOpacity(_) => "Mask opacity",
+            PropId::AudioGain => "Gain dB",
         }
     }
 }
@@ -190,6 +193,10 @@ impl<T: Clone + Serialize + DeserializeOwned + cutout_core::anim::Lerp + ValueTe
 }
 
 pub fn props_of(l: &Layer) -> Vec<PropId> {
+    if matches!(l.kind, LayerKind::Audio(_)) {
+        // sound only: no picture to move
+        return extra_props(l);
+    }
     let mut v = vec![PropId::Position, PropId::Scale, PropId::Rotation, PropId::Opacity, PropId::Anchor, PropId::Z, PropId::Yaw, PropId::Pitch];
     if let LayerKind::Image(im) = &l.kind {
         v.extend((0..im.marks.len()).map(PropId::Mark));
@@ -219,6 +226,9 @@ pub fn props_of(l: &Layer) -> Vec<PropId> {
 /// Props from the shape / blend / glow features (stretch, trim, points, shadow, glow).
 pub fn extra_props(l: &Layer) -> Vec<PropId> {
     let mut v = vec![];
+    if matches!(l.kind, LayerKind::Audio(_)) {
+        v.push(PropId::AudioGain);
+    }
     if l.transform.scale_xy.is_some() {
         v.push(PropId::Stretch);
     }
@@ -341,6 +351,10 @@ fn extra_track(l: &Layer, p: PropId) -> Option<&dyn KeyOps> {
         PropId::Effect(e, k) => return effect_track(&l.effects, e, k),
         PropId::MaskFeather(k) => &l.mask.get(k as usize)?.feather,
         PropId::MaskOpacity(k) => &l.mask.get(k as usize)?.opacity,
+        PropId::AudioGain => match &l.kind {
+            LayerKind::Audio(a) => &a.gain_db,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -363,6 +377,10 @@ fn extra_track_mut(l: &mut Layer, p: PropId) -> Option<&mut dyn KeyOps> {
         PropId::Effect(e, k) => return effect_track_mut(&mut l.effects, e, k),
         PropId::MaskFeather(k) => &mut l.mask.get_mut(k as usize)?.feather,
         PropId::MaskOpacity(k) => &mut l.mask.get_mut(k as usize)?.opacity,
+        PropId::AudioGain => match &mut l.kind {
+            LayerKind::Audio(a) => &mut a.gain_db,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -409,6 +427,11 @@ pub fn key_extra_here(l: &mut Layer, p: PropId, t: f32, eps: f32) {
         PropId::GlowAlpha => {
             if let Some(g) = &mut l.glow {
                 add_here(&mut g.alpha, t, eps)
+            }
+        }
+        PropId::AudioGain => {
+            if let LayerKind::Audio(a) = &mut l.kind {
+                add_here(&mut a.gain_db, t, eps)
             }
         }
         _ => {}

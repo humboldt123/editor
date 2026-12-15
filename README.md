@@ -18,6 +18,7 @@ cutout still  scene.json 5.9 out.png [--scale 0.5]
 cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio]
 cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
 cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
+cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto its own linked audio layer
 cutout library scene.json                 # the shelves and parts the Insert panel shows
 cutout preview scene-or-component.json [--params k=v …] [--times 0,1,2 | --frames 8] -o sheet.png   # contact sheet
 cutout new component "Progress ring"      # scaffold scripts/cutout/components/progress_ring.json
@@ -169,6 +170,35 @@ fields too.
   It measures the bus as mono when it is (a mono take), runs to the end of the
   last voice clip, and with `"sfx": true` takes the sound effects too (draft_reel
   put them in before loudnorm; edit.py + sfx_mix.py after).
+- **Audio layers** (`"type": "audio"`): a sound file as a clip on the timeline,
+  placed like a video (`in`/`out`, `start`, `speed`, `clips`, `loop`: the
+  same time mapping, so cuts and trims follow the source), with `gain_db`
+  (keyframeable), `fade_in`/`fade_out` from its in and to its out, `cut_fade`
+  (a number or `[in, out]`, default 0.012 s, at every piece edge, like a
+  video's `audio.fade`) and a `bus`: `"vo"` (default; mixed with the voice
+  bus, so levelled with the take and part of the duck key), `"sfx"` (with the
+  `sounds`, in stereo: after the voice levelling, through `loudnorm` with
+  `"sfx": true`, in the duck key unless it is `"vo"`) or `"music"` (next to
+  the bed, dipped with the bed's duck depth when `music.duck` is set; its own
+  level otherwise). Hidden audio layers are muted. Nothing is drawn.
+- **Detached audio and links**: `cutout detach-audio` (or the editor's Detach
+  audio) turns a video layer's own sound into an audio layer with the same
+  path, `start`, `speed`, `clips`, `loop`, in/out, gain and cut fades, on the
+  voice bus, right after the video in `layers` and on a new track just under
+  it; the video keeps its `audio` settings with `"mute": true`. The mix is
+  unchanged (same samples, same order). A video whose audio was off or muted
+  gives a hidden (muted) audio layer. Layers that share a `link` id move,
+  trim, split and delete together in the editor; `cutout check` warns about a
+  link with only one clip. `"mute": true` on any video's `audio` silences it
+  but keeps the settings.
+
+```json
+{"id": "face", "type": "baked", "path": "takes/indra/selects.mp4", "clips": [[5.82, 9.19], [9.92, 13.6]], "audio": {"mute": true}, "link": "face"},
+{"id": "face_audio", "type": "audio", "path": "takes/indra/selects.mp4", "clips": [[5.82, 9.19], [9.92, 13.6]], "bus": "vo", "link": "face"},
+{"id": "whoosh", "type": "audio", "path": "assets/audio/sfx/whoosh.wav", "bus": "sfx", "in": 3.2, "out": 4.1,
+ "gain_db": [{"t": 3.2, "v": -12}, {"t": 4.0, "v": -30}], "fade_out": 0.2}
+```
+
 - `bed`: room tone looped at `rms_db`. `master`: limiter at `limiter_db`;
   `limiter.mode` `true_peak` (music_mix.py: 2x-oversampled, Hann attack over
   `lookahead_ms`, `release_ms`) or `sample_peak` (sfx_mix.py: running max of
@@ -555,11 +585,25 @@ Procedural flame (a shader; `height` and the tip `color`):
   keyframeable), fill/gradient stops, stroke, trim, feather, blend and glow.
 - **Shortcuts:** ⌘B / ⌘K / S split, Q / W trim start/end to the playhead,
   ⌘D duplicate, K key the pose, `[` `]` previous/next key, ⌫ delete,
-  ⌘C/⌘V keys, ⌘Z/⇧⌘Z, ⌘J Claude panel.
+  ⌘C/⌘V keys, ⌘Z/⇧⌘Z, ⌘J Claude panel, ⌥⌘D detach (or reattach) audio,
+  ⌘L link/unlink clips.
 - **Audio:** with mixer fields the audio row plays and draws the full mix,
   remixed in the background a moment after each change; sound effects are
   flags on it (drag to retime). Inspector: Music, Voice, Sounds and Master
   sections on the scene; Sound on video layers.
+- **Audio clips:** Add › Audio… puts a sound file on its own track (sound
+  effects bus); audio clips draw their waveform (through cuts, speed, level
+  and fades) and move, trim, split and duplicate like other clips. The
+  inspector sets file, bus, gain (◆ keys it; the track's row is "Gain dB"),
+  fades, start, speed, loop and pieces. **Detach audio** (clip menu, the
+  video's Sound section, the split-arrows toolbar button or ⌥⌘D) splits a video's sound
+  onto a linked audio clip and mutes the video's; **Reattach audio** folds it
+  back (and says what it couldn't keep: moved timing, gain keys, head/tail
+  fades, another bus). Linked clips (a chain mark on the clip) move, trim (also Q/W),
+  split and delete together; hold ⌥ while dragging to move or trim just one,
+  "Split only this clip" in the menu, and the chain button or ⌘L links the
+  selected clips or unlinks them. "Mute clip audio" in the clip menu mutes a
+  video's own sound or an audio clip.
 - **Words:** click a caption word to edit it in the inspector, drag it or its
   edges to retime, double-click for the whole transcript as text. Saved back
   to the words file with the scene.

@@ -140,13 +140,32 @@ pub struct SourceSpan {
     pub rate: f64,
 }
 
+/// How a layer that plays a file (video or audio) maps its own time to the
+/// file: `start + speed·(t − in)` into the clip list (or the file).
+#[derive(Clone, Copy, Debug)]
+pub struct FileTiming<'a> {
+    pub start: f32,
+    pub speed: f32,
+    pub clips: &'a [Clip],
+    pub looped: bool,
+}
+
 impl Layer {
+    /// Start, speed, clips and loop of a video (`baked`) or `audio` layer.
+    pub fn file_timing(&self) -> Option<FileTiming<'_>> {
+        match &self.kind {
+            LayerKind::Baked(b) => Some(FileTiming { start: b.start, speed: b.speed, clips: &b.clips, looped: b.looped }),
+            LayerKind::Audio(a) => Some(FileTiming { start: a.start, speed: a.speed, clips: &a.clips, looped: a.looped }),
+            _ => None,
+        }
+    }
+
     /// Seconds into the layer's own timeline (the clip list laid end to end,
     /// or the sub-scene) at scene time t: `start + speed·(t − in)`. None for
     /// layers that don't play media.
     pub fn local_time(&self, t: f32) -> Option<f32> {
         match &self.kind {
-            LayerKind::Baked(b) => Some(b.start + (t - self.t_in) * b.speed),
+            LayerKind::Baked(_) | LayerKind::Audio(_) => self.file_timing().map(|f| f.start + (t - self.t_in) * f.speed),
             LayerKind::Comp(c) => Some(c.start + integrate(&c.speed, self.t_in, t)),
             _ => None,
         }
@@ -163,8 +182,8 @@ impl Layer {
             return None;
         }
         let local = self.local_time(t)?;
-        match &self.kind {
-            LayerKind::Baked(b) if !b.clips.is_empty() => clip_at(&b.clips, local as f64, b.looped).map(|(src, _)| src as f32),
+        match self.file_timing() {
+            Some(f) if !f.clips.is_empty() => clip_at(f.clips, local as f64, f.looped).map(|(src, _)| src as f32),
             _ => (local >= 0.0).then_some(local),
         }
     }
@@ -205,6 +224,7 @@ impl Layer {
         match (&mut self.kind, local) {
             (LayerKind::Baked(b), Some(l)) => b.start = l.max(0.0),
             (LayerKind::Comp(c), Some(l)) => c.start = l.max(0.0),
+            (LayerKind::Audio(a), Some(l)) => a.start = l.max(0.0),
             _ => {}
         }
         self.t_in = t_in;
@@ -221,7 +241,8 @@ impl Layer {
             return out;
         }
         match &self.kind {
-            LayerKind::Baked(bk) => {
+            LayerKind::Baked(_) | LayerKind::Audio(_) => {
+                let bk = self.file_timing().unwrap();
                 // in f64 throughout: the sample a clip lands on
                 let rate = bk.speed as f64;
                 let local_at = |t: f64| bk.start as f64 + (t - self.t_in as f64) * rate;
@@ -240,7 +261,7 @@ impl Layer {
                     let local = local_at(cur);
                     let total: f64 = bk.clips.iter().map(Clip::len).sum();
                     let local = if bk.looped && total > 0.0 { local.rem_euclid(total) } else { local };
-                    let Some((src, k)) = clip_at(&bk.clips, local, false) else {
+                    let Some((src, k)) = clip_at(bk.clips, local, false) else {
                         if local < 0.0 {
                             // before the first piece: skip ahead to where it starts
                             cur += -local / rate;
@@ -395,7 +416,7 @@ pub fn clip_at(clips: &[Clip], local: f64, looped: bool) -> Option<(f64, usize)>
 
 /// Layer-time of each cut between clips (for drawing them on the timeline).
 pub fn cut_times(layer: &Layer) -> Vec<f32> {
-    let LayerKind::Baked(b) = &layer.kind else { return vec![] };
+    let Some(b) = layer.file_timing() else { return vec![] };
     if b.clips.len() < 2 || b.speed <= 0.0 {
         return vec![];
     }

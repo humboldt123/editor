@@ -924,6 +924,8 @@ dependencies = [
  "eframe",
  "egui-phosphor",
  "image",
+ "log",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",

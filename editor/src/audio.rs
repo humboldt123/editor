@@ -32,9 +32,23 @@ struct Shared {
     pos: AtomicU64,
     /// What the output stream plays; replaced when a new mix arrives.
     samples: Mutex<Arc<Vec<f32>>>,
+    /// Output frames the device has pulled while playing (diagnostics).
+    pulled: AtomicU64,
+    /// When the device last pulled, in µs since `base` (to interpolate the clock between callbacks).
+    last_cb: AtomicU64,
+    /// Length of the last callback's buffer, in µs.
+    cb_len: AtomicU64,
+    base: Instant,
 }
 
-type Slot = Arc<Mutex<Option<Result<Decoded, String>>>>;
+/// Results from a decode/mix thread, in order (a quick mix, then the full
+/// one), and whether the thread is done.
+#[derive(Default)]
+struct SlotState {
+    results: Vec<Result<Decoded, String>>,
+    done: bool,
+}
+type Slot = Arc<Mutex<SlotState>>;
 
 /// The mixer side of `Audio`: what was mixed last and when the fields changed.
 struct MixState {
@@ -57,6 +71,11 @@ pub struct Audio {
 }
 
 fn decode(path: &std::path::Path) -> Result<Decoded, String> {
+    Ok(analyze(decode_samples(path)?))
+}
+
+/// Interleaved stereo f32 at RATE.
+fn decode_samples(path: &std::path::Path) -> Result<Vec<f32>, String> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
@@ -66,12 +85,11 @@ fn decode(path: &std::path::Path) -> Result<Decoded, String> {
     if !out.status.success() {
         return Err(format!("ffmpeg could not decode {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    Ok(analyze(samples))
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
 
-/// Waveform peaks and beats for interleaved stereo at RATE.
-fn analyze(samples: Vec<f32>) -> Decoded {
+/// (min, max) of the mid signal per 1/BINS s.
+fn peaks_of(samples: &[f32]) -> Vec<(f32, f32)> {
     let frames = samples.len() / 2;
     let per = (RATE as f32 / BINS) as usize;
     let mut peaks = Vec::with_capacity(frames / per + 1);
@@ -84,6 +102,12 @@ fn analyze(samples: Vec<f32>) -> Decoded {
         }
         peaks.push((lo, hi));
     }
+    peaks
+}
+
+/// Waveform peaks and beats for interleaved stereo at RATE.
+fn analyze(samples: Vec<f32>) -> Decoded {
+    let peaks = peaks_of(&samples);
     let beats = onsets(&samples);
     Decoded { samples: Arc::new(samples), peaks, beats, summary: String::new() }
 }
@@ -131,19 +155,35 @@ fn onsets(st: &[f32]) -> Vec<f32> {
 
 impl Audio {
     pub fn load(path: String, abs: std::path::PathBuf) -> Audio {
-        let slot = Arc::new(Mutex::new(None));
+        let slot: Slot = Default::default();
         let s2 = slot.clone();
         std::thread::spawn(move || {
             let r = decode(&abs);
-            *s2.lock().unwrap() = Some(r);
+            let mut g = s2.lock().unwrap();
+            g.results.push(r);
+            g.done = true;
         });
-        Audio { path, pending: Some(slot), data: None, shared: new_shared(), stream: None, error: None, mix: None }
+        let mut a = Audio { path, pending: Some(slot), data: None, shared: new_shared(), stream: None, error: None, mix: None };
+        a.start_stream();
+        a
     }
 
     /// Mix mode: plays the scene's soundtrack, remixed as its audio fields change.
     pub fn mixer() -> Audio {
         let mix = MixState { cache: Arc::new(cutout_core::mix::Cache::new()), key: String::new(), dirty: None, summary: String::new() };
-        Audio { path: "mix".into(), pending: None, data: None, shared: new_shared(), stream: None, error: None, mix: Some(mix) }
+        let mut a = Audio { path: "mix".into(), pending: None, data: None, shared: new_shared(), stream: None, error: None, mix: Some(mix) };
+        a.start_stream();
+        a
+    }
+
+    /// Open the output stream now, before there is anything to play: it is
+    /// the playback clock from the first frame (playing silence until the
+    /// samples arrive, which then come in at the right place).
+    fn start_stream(&mut self) {
+        if let Err(e) = self.open_stream() {
+            log::warn!("audio output: {e}");
+            self.error = Some(e);
+        }
     }
     pub fn is_mix(&self) -> bool {
         self.mix.is_some()
@@ -173,23 +213,33 @@ impl Audio {
             return;
         }
         m.dirty = None;
-        let slot: Slot = Arc::new(Mutex::new(None));
+        let slot: Slot = Default::default();
         let (s2, scene, root, cache) = (slot.clone(), scene.clone(), root.to_path_buf(), m.cache.clone());
+        // nothing playing yet and the voice gets loudnorm (the slow part): mix
+        // once without it first so there is sound sooner, then the real thing
+        let quick = self.data.is_none() && scene.vo.as_ref().and_then(|v| v.normalize.as_ref()).is_some_and(|n| n.loudnorm.is_some());
         std::thread::spawn(move || {
-            let r = cutout_core::mix::mix(&scene, &root, &cache).map_err(|e| format!("{e:#}")).map(|mx| {
-                let st = &mx.stats;
-                let mut line = format!("mix: peak {:.1} dBFS", st.peak_db);
-                if scene.music.is_some() {
-                    line += &format!(", music {:.1} dB under speech, outro {:.1} dBFS", st.snr_db, st.outro_music_db);
+            let run = |scene: &cutout_core::Scene, tag: &str| {
+                let t0 = Instant::now();
+                // its own threads: loudnorm's par_iter must not queue behind texture builds
+                let r = mix_pool().install(|| mix_one(scene, &root, &cache));
+                log::info!(target: "cutout::audio", "{tag} mix took {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
+                r
+            };
+            if quick {
+                let mut q = scene.clone();
+                if let Some(n) = q.vo.as_mut().and_then(|v| v.normalize.as_mut()) {
+                    n.loudnorm = None;
                 }
-                if let Some(w) = mx.warnings.first() {
-                    line += &format!(" ({} warning{}: {w})", mx.warnings.len(), if mx.warnings.len() == 1 { "" } else { "s" });
+                if let Ok(mut d) = run(&q, "quick (no loudnorm)") {
+                    d.summary = format!("{} (quick preview mix; loudnorm pass running)", d.summary);
+                    s2.lock().unwrap().results.push(Ok(d));
                 }
-                let mut d = analyze(mx.samples);
-                d.summary = line;
-                d
-            });
-            *s2.lock().unwrap() = Some(r);
+            }
+            let r = run(&scene, "full");
+            let mut g = s2.lock().unwrap();
+            g.results.push(r);
+            g.done = true;
         });
         self.pending = Some(slot);
     }
@@ -197,32 +247,74 @@ impl Audio {
     /// Pick up the decoded audio when the thread is done. True when it just arrived.
     pub fn poll(&mut self) -> bool {
         let Some(slot) = &self.pending else { return false };
-        let Some(r) = slot.lock().unwrap().take() else { return false };
-        self.pending = None;
+        let (got, done) = {
+            let mut g = slot.lock().unwrap();
+            (g.results.pop(), g.done)
+        };
+        if done {
+            self.pending = None;
+        }
+        let Some(r) = got else { return false };
         match r {
             Ok(mut d) => {
                 if let Some(m) = &mut self.mix {
                     m.summary = std::mem::take(&mut d.summary);
                 }
+                // swapped under the running stream: it carries on at its position
                 *self.shared.samples.lock().unwrap() = d.samples.clone();
+                log::info!(target: "cutout::audio", "{} arrived: {:.1} s of audio", self.path, d.samples.len() as f32 / 2.0 / RATE as f32);
                 self.data = Some(d);
-                self.error = None;
-                if self.stream.is_none() {
-                    if let Err(e) = self.open_stream() {
-                        self.error = Some(e);
-                    }
+                if self.stream.is_some() {
+                    self.error = None;
                 }
                 true
             }
             Err(e) => {
+                log::warn!(target: "cutout::audio", "{e}");
                 self.error = Some(e);
                 true
             }
         }
     }
+}
 
+fn mix_pool() -> &'static rayon::ThreadPool {
+    static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    P.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("cutout-mix-{i}")).build().expect("mix threads"))
+}
+
+/// One mix, analyzed for the waveform, with its summary line.
+fn mix_one(scene: &cutout_core::Scene, root: &std::path::Path, cache: &cutout_core::mix::Cache) -> Result<Decoded, String> {
+    let mx = cutout_core::mix::mix(scene, root, cache).map_err(|e| format!("{e:#}"))?;
+    let st = &mx.stats;
+    let mut line = format!("mix: peak {:.1} dBFS", st.peak_db);
+    if scene.music.is_some() {
+        line += &format!(", music {:.1} dB under speech, outro {:.1} dBFS", st.snr_db, st.outro_music_db);
+    }
+    if let Some(w) = mx.warnings.first() {
+        line += &format!(" ({} warning{}: {w})", mx.warnings.len(), if mx.warnings.len() == 1 { "" } else { "s" });
+    }
+    let mut d = analyze(mx.samples);
+    d.summary = line;
+    Ok(d)
+}
+
+impl Audio {
+    /// The output stream is running: it is the playback clock (whether or not
+    /// the samples have arrived yet).
     pub fn ready(&self) -> bool {
-        self.data.is_some() && self.stream.is_some()
+        self.stream.is_some()
+    }
+    /// One line for the playback log: what's loaded and how much the device has pulled.
+    pub fn describe(&self) -> String {
+        let sh = &self.shared;
+        format!(
+            "audio: {}{}, device pulled {:.2} s, pos {:.2} s",
+            if self.stream.is_some() { "stream on" } else { "NO STREAM" },
+            if self.data.is_some() { "" } else if self.pending.is_some() { ", samples pending" } else { ", no samples" },
+            sh.pulled.load(Ordering::Relaxed) as f64 / RATE as f64,
+            f64::from_bits(sh.pos.load(Ordering::Relaxed)) / RATE as f64
+        )
     }
     pub fn loading(&self) -> bool {
         self.pending.is_some()
@@ -240,7 +332,9 @@ impl Audio {
         }
         let config: cpal::StreamConfig = cfg.into();
         let ch = config.channels as usize;
-        let step = RATE as f64 / config.sample_rate.0 as f64;
+        let rate = config.sample_rate.0;
+        let step = RATE as f64 / rate as f64;
+        log::info!(target: "cutout::audio", "output: {} ch at {} Hz ({:?})", ch, rate, config.buffer_size);
         let sh = self.shared.clone();
         let stream = dev
             .build_output_stream(
@@ -250,6 +344,10 @@ impl Audio {
                         out.iter_mut().for_each(|s| *s = 0.0);
                         return;
                     }
+                    let n = (out.len() / ch.max(1)) as u64;
+                    sh.pulled.fetch_add((n as f64 * step) as u64, Ordering::Relaxed);
+                    sh.last_cb.store(sh.base.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    sh.cb_len.store(n * 1_000_000 / rate as u64, Ordering::Relaxed);
                     let data = sh.samples.lock().unwrap().clone();
                     let frames = data.len() / 2;
                     let mut pos = f64::from_bits(sh.pos.load(Ordering::Relaxed));
@@ -280,19 +378,45 @@ impl Audio {
     pub fn play(&self, t: f32, offset: f32) {
         let pos = ((t + offset) as f64 * RATE as f64).max(-1e9);
         self.shared.pos.store(pos.to_bits(), Ordering::Relaxed);
+        self.shared.last_cb.store(0, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
+    }
+    pub fn has_samples(&self) -> bool {
+        self.data.is_some()
+    }
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Ordering::Relaxed)
     }
     pub fn stop(&self) {
         self.shared.playing.store(false, Ordering::Relaxed);
     }
     /// Scene time the audio is at.
+    /// Between callbacks the position is carried on by the wall clock (at
+    /// most one buffer), so the picture moves every display frame.
     pub fn time(&self, offset: f32) -> f32 {
-        (f64::from_bits(self.shared.pos.load(Ordering::Relaxed)) / RATE as f64) as f32 - offset
+        let sh = &self.shared;
+        let pos = f64::from_bits(sh.pos.load(Ordering::Relaxed)) / RATE as f64;
+        let last = sh.last_cb.load(Ordering::Relaxed);
+        let extra = if last == 0 || !sh.playing.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            let since = sh.base.elapsed().as_micros() as u64 - last.min(sh.base.elapsed().as_micros() as u64);
+            since.min(sh.cb_len.load(Ordering::Relaxed)) as f64 / 1e6
+        };
+        (pos + extra) as f32 - offset
     }
 }
 
 fn new_shared() -> Arc<Shared> {
-    Arc::new(Shared { playing: AtomicBool::new(false), pos: AtomicU64::new(0), samples: Mutex::new(Arc::new(vec![])) })
+    Arc::new(Shared {
+        playing: AtomicBool::new(false),
+        pos: AtomicU64::new(0),
+        samples: Mutex::new(Arc::new(vec![])),
+        pulled: AtomicU64::new(0),
+        last_cb: AtomicU64::new(0),
+        cb_len: AtomicU64::new(0),
+        base: Instant::now(),
+    })
 }
 
 /// Everything the mix depends on, as a string to compare between frames.
@@ -300,11 +424,86 @@ fn mix_key(s: &cutout_core::Scene) -> String {
     let clips: Vec<_> = s
         .layers
         .iter()
-        .filter(|l| l.audio.is_some())
+        .filter(|l| l.audio.is_some() || matches!(l.kind, cutout_core::LayerKind::Audio(_)))
         // the whole video spec: path, start, speed, clips and loop all move the audio
         .map(|l| (&l.kind, l.t_in, l.t_out, l.hidden, &l.audio))
         .collect();
     serde_json::to_string(&(s.duration, &s.audio, &s.sounds, &s.music, &s.vo, &s.master, &s.bed, clips)).unwrap_or_default()
+}
+
+type PeaksSlot = Arc<Mutex<Option<Result<Arc<Vec<(f32, f32)>>, String>>>>;
+
+/// Waveform peaks of the files audio clips play, decoded once each on a
+/// background thread (the clip draws empty until they arrive).
+#[derive(Default)]
+pub struct Waves {
+    map: Mutex<std::collections::HashMap<std::path::PathBuf, PeaksSlot>>,
+}
+impl Waves {
+    pub fn peaks(&self, abs: &std::path::Path, ctx: &egui::Context) -> Option<Arc<Vec<(f32, f32)>>> {
+        let mut map = self.map.lock().unwrap();
+        let slot = map.entry(abs.to_path_buf()).or_insert_with(|| {
+            let slot: PeaksSlot = Arc::new(Mutex::new(None));
+            let (s2, p, ctx) = (slot.clone(), abs.to_path_buf(), ctx.clone());
+            std::thread::spawn(move || {
+                let r = decode_samples(&p).map(|v| Arc::new(peaks_of(&v)));
+                *s2.lock().unwrap() = Some(r);
+                ctx.request_repaint();
+            });
+            slot
+        });
+        let got = slot.lock().unwrap();
+        got.as_ref().and_then(|r| r.as_ref().ok().cloned())
+    }
+}
+
+/// An audio clip's waveform inside its timeline box `r` (below the label
+/// strip): the file's peaks through the clip's time mapping, scaled by its
+/// level and fades.
+pub fn paint_clip_wave(app: &App, p: &egui::Painter, l: &cutout_core::Layer, r: Rect, left: f32, col: Color32) {
+    let cutout_core::LayerKind::Audio(a) = &l.kind else { return };
+    let Some(peaks) = app.waves.peaks(&app.assets.resolve(&a.path), p.ctx()) else { return };
+    if peaks.is_empty() {
+        return;
+    }
+    let tl = &app.tl;
+    let (top, bot) = (r.min.y + 15.0, r.max.y - 1.0);
+    if bot - top < 3.0 {
+        return;
+    }
+    let (cy, hh) = ((top + bot) * 0.5, (bot - top) * 0.5);
+    let clip = p.with_clip_rect(Rect::from_min_max(pos2(r.min.x.max(left), top), pos2(r.max.x, bot)).intersect(p.clip_rect()));
+    let total = peaks.len() as f32 / BINS;
+    let end = l.end(app.scene.duration);
+    let mut x = r.min.x.max(left).max(p.clip_rect().min.x).floor();
+    let x_end = r.max.x.min(p.clip_rect().max.x);
+    while x < x_end {
+        let t = tl.scroll_t + (x - left) / tl.pps;
+        let t1 = t + 1.0 / tl.pps;
+        if let Some(s0) = l.source_time(t) {
+            let wrap = |s: f32| if a.looped && a.clips.is_empty() && total > 0.0 { s.rem_euclid(total) } else { s };
+            let s0 = wrap(s0);
+            let s1 = l.source_time(t1).map(wrap).filter(|s1| *s1 >= s0 && *s1 - s0 < 4.0 * a.speed / tl.pps + 0.01).unwrap_or(s0 + a.speed / tl.pps);
+            let (ba, bb) = ((s0 * BINS).floor().max(0.0) as usize, ((s1 * BINS).ceil() as usize).max((s0 * BINS).floor().max(0.0) as usize + 1));
+            if ba < peaks.len() {
+                let (mut lo, mut hi) = (0.0f32, 0.0f32);
+                for &(pl, ph) in &peaks[ba..bb.min(peaks.len())] {
+                    lo = lo.min(pl);
+                    hi = hi.max(ph);
+                }
+                let mut g = 10f32.powf(a.gain_db.eval(t) / 20.0);
+                if a.fade_in > 0.0 {
+                    g *= ((t - l.t_in) / a.fade_in).clamp(0.0, 1.0);
+                }
+                if a.fade_out > 0.0 {
+                    g *= ((end - t) / a.fade_out).clamp(0.0, 1.0);
+                }
+                let (lo, hi) = ((lo * g).max(-1.0), (hi * g).min(1.0));
+                clip.line_segment([pos2(x, cy - hi * hh), pos2(x, cy - lo * hh + 0.5)], Stroke::new(1.0f32, col));
+            }
+        }
+        x += 1.0;
+    }
 }
 
 /// Scene time 0 in the playing buffer: the audio ref's offset, or 0 for the mix.
