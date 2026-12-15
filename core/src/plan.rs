@@ -717,11 +717,28 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
                     })
                 }),
                 LayerKind::Group(g) => group_tex(cx, assets, layer, g, tt).map(Some),
+                LayerKind::Baked(_) if assets.background && crate::assets::playback() => {
+                    // editor playback: video decodes at (about) the size it's shown; the
+                    // texture says what it got (a proxy can be smaller than asked)
+                    let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
+                    let r = crate::assets::with_raster_k(crate::assets::video_scale_step(shown), || assets.layer_tex(layer, tt));
+                    if let Ok(Some((_, tex))) = &r {
+                        kt = (tex.w as f32 - 2.0 * tex.origin[0]) / tex.size[0].max(1e-3);
+                    }
+                    r
+                }
                 _ => {
                     // shown bigger than 1:1? text and stickers are rebuilt at that size
                     let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
                     kt = crate::assets::raster_bucket(layer, shown);
-                    crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt))
+                    let r = crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt));
+                    if matches!(layer.kind, LayerKind::Baked(_)) && assets.background {
+                        // a preview frame still on screen from playback is smaller than asked
+                        if let Ok(Some((_, tex))) = &r {
+                            kt = (tex.w as f32 - 2.0 * tex.origin[0]) / tex.size[0].max(1e-3);
+                        }
+                    }
+                    r
                 }
             };
             let (key, tex) = match got {
