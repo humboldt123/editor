@@ -24,7 +24,7 @@ pub struct Caret {
     #[serde(default = "d_blink")]
     pub blink_hz: f32,
     /// Default: the text color.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::scene::de_opt_rgba")]
     pub color: Option<Rgba>,
     /// Blink while typing too (instconv's script card); otherwise it's solid until the text is out.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -55,7 +55,7 @@ impl RevealMode {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TextStroke {
     pub width: f32,
-    #[serde(default = "d_stroke_col")]
+    #[serde(default = "d_stroke_col", deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
 }
 fn d_stroke_col() -> Rgba {
@@ -74,13 +74,35 @@ impl Default for Caret {
 /// (after `{value}`; line breaks count as one character).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Mark {
-    pub range: [usize; 2],
+    /// [a, b): numbers, `"p.key"` params or expressions (`"[p.a, p.a + 4]"`).
+    #[serde(serialize_with = "ser_range")]
+    pub range: Track<Vec2>,
     /// 0 = nothing, 1 = the whole range.
     #[serde(default = "one")]
     pub progress: Track<f32>,
-    #[serde(default = "d_mark")]
+    #[serde(default = "d_mark", deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
 }
+impl Mark {
+    pub fn new(a: usize, b: usize) -> Mark {
+        Mark { range: Track::constant([a as f32, b as f32]), progress: one(), color: d_mark() }
+    }
+    /// The characters [a, b) at t, ordered (in the current expression scope).
+    pub fn range_at(&self, t: f32) -> (usize, usize) {
+        let r = self.range.eval(t).map(|x| if x.is_finite() { x.round().max(0.0) as usize } else { 0 });
+        (r[0].min(r[1]), r[0].max(r[1]))
+    }
+}
+
+/// A plain range stays `[a, b]` in whole numbers.
+fn ser_range<S: serde::Serializer>(r: &Track<Vec2>, s: S) -> Result<S::Ok, S::Error> {
+    let v = r.keys[0].v;
+    if r.keys.len() == 1 && r.expr.is_none() && v.iter().all(|x| x.fract() == 0.0 && *x >= 0.0) {
+        return [v[0] as u64, v[1] as u64].serialize(s);
+    }
+    r.serialize(s)
+}
+
 fn d_mark() -> Rgba {
     [255, 226, 64, 255]
 }
@@ -167,6 +189,9 @@ pub fn key_state(s: &TextSpec, t: f32) -> String {
     }
     for m in &s.marks {
         k += &format!("|m{}", (m.progress.eval(t).clamp(0.0, 1.0) * 512.0).round() as i32);
+        if m.range.has_expr() || m.range.is_animated() {
+            k += &format!("{:?}", m.range_at(t));
+        }
     }
     if let Some(tl) = &s.tail {
         k += &format!("|tl{}", (tl.progress.eval(t).clamp(0.0, 1.0) * 256.0).round() as i32);
@@ -391,6 +416,7 @@ fn tail_shape(tl: &Tail, w: f32, h: f32, p: f32) -> Option<TailShape> {
 
 /// Build a text layer's texture at time t.
 pub fn build(assets: &Assets, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex> {
+    let s = &s.resolved(t);
     use ab_glyph::{Font, ScaleFont};
     let (text, lines_text) = Assets::text_at(s, t);
     // paragraphs, each with its style, then wrapped into runs
@@ -398,12 +424,12 @@ pub fn build(assets: &Assets, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex
     if s.lines.is_empty() {
         let f = assets.font(&s.font)?;
         for ln in text.split('\n') {
-            paras.push((ln.to_string(), f.clone(), s.size, s.color));
+            paras.push((ln.to_string(), f.clone(), s.size_px(), s.color));
         }
     } else {
         for (l, txt) in s.lines.iter().zip(lines_text) {
             let f = assets.font(l.font.as_deref().unwrap_or(&s.font))?;
-            paras.push((txt, f, l.size.unwrap_or(s.size), l.color.unwrap_or(s.color)));
+            paras.push((txt, f, l.size.unwrap_or(s.size_px()), l.color.unwrap_or(s.color)));
         }
     }
     let mut runs = vec![];
@@ -482,7 +508,7 @@ pub fn build(assets: &Assets, layer: &Layer, s: &TextSpec, t: f32) -> Result<Tex
     let top = |l: &Run, b: f32| ty + b - l.font.as_scaled(raster::px_scale(&l.font, l.size)).ascent();
 
     for m in &s.marks {
-        let (a, b) = (m.range[0].min(m.range[1]), m.range[0].max(m.range[1]));
+        let (a, b) = m.range_at(t);
         let mut done = m.progress.eval(t).clamp(0.0, 1.0) * (b - a) as f32;
         for (l, &bl) in runs.iter().zip(&baselines) {
             let n = l.text.chars().count();

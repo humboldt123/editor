@@ -40,6 +40,8 @@ pub enum ParamKind {
     Color,
     Number,
     Bool,
+    /// A JSON array (mark boxes, points, gradient stops, highlight ranges).
+    List,
 }
 
 /// A choice: a plain value, or one that also sets other variables.
@@ -650,7 +652,7 @@ mod tests {
         let LayerKind::Text(tx) = &l.kind else { panic!() };
         assert_eq!(tx.text, "FAKE!");
         assert_eq!(tx.color, [70, 200, 110, 255]);
-        assert_eq!(tx.size, 40.0);
+        assert_eq!(tx.size.eval(0.0), 40.0);
         assert_eq!(l.t_in, 2.0);
         assert!((l.t_out.unwrap() - 5.3).abs() < 1e-4);
         assert_eq!(l.transform.scale.keys.iter().map(|k| k.t).collect::<Vec<_>>(), vec![2.0, 2.18]);

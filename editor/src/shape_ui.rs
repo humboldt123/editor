@@ -101,7 +101,7 @@ pub fn gradient_ui(ui: &mut egui::Ui, fill: &mut Option<Fill>, size: Vec2, color
         None | Some(Fill::Color(_)) | Some(Fill::Keyed(_)) => 0,
         Some(Fill::Gradient(Gradient::Linear(_))) => 1,
         Some(Fill::Gradient(Gradient::Radial(_))) => 2,
-        Some(Fill::Gradient(Gradient::Noise(_))) => 3,
+        Some(Fill::Gradient(Gradient::Noise(_) | Gradient::Nprand(_) | Gradient::Npnormal(_))) => 3,
         Some(Fill::Gradient(Gradient::Checker(_))) => 4,
         Some(Fill::Gradient(Gradient::Stripes(_))) => 5,
     };
@@ -176,6 +176,18 @@ pub fn fill_ui(ui: &mut egui::Ui, f: &mut Fill, salt: &str) -> bool {
                     ch |= num(ui, "Speed", &mut n.speed, 0.01);
                     ch |= num(ui, "Seed", &mut n.seed, 1.0);
                     ch |= switch(ui, &mut n.invert, "Invert");
+                }
+                Gradient::Nprand(c) | Gradient::Npnormal(c) => {
+                    ch |= num(ui, "Cell px", &mut c.scale, 0.05);
+                    let mut sd = c.seed as f32;
+                    if num(ui, "Seed", &mut sd, 1.0) {
+                        c.seed = sd.max(0.0).round() as u64;
+                        ch = true;
+                    }
+                    ch |= num(ui, "Mean", &mut c.mean, 0.005);
+                    ch |= num(ui, "Sigma", &mut c.sigma, 0.005);
+                    ch |= num(ui, "FPS", &mut c.fps, 0.1);
+                    ch |= switch(ui, &mut c.invert, "Invert");
                 }
                 Gradient::Checker(c) => {
                     ch |= num(ui, "Size", &mut c.size, 0.5);
@@ -297,7 +309,7 @@ pub fn shape_inspector(ui: &mut egui::Ui, s: &mut ShapeSpec, t: f32, eps: f32) -
             Fill::Color(_) | Fill::Keyed(_) => 0,
             Fill::Gradient(Gradient::Linear(_)) => 1,
             Fill::Gradient(Gradient::Radial(_)) => 2,
-            Fill::Gradient(Gradient::Noise(_)) => 3,
+            Fill::Gradient(Gradient::Noise(_) | Gradient::Nprand(_) | Gradient::Npnormal(_)) => 3,
             Fill::Gradient(Gradient::Checker(_)) => 4,
             Fill::Gradient(Gradient::Stripes(_)) => 5,
         };

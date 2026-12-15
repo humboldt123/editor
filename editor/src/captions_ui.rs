@@ -220,8 +220,15 @@ pub fn text_extras(ui: &mut egui::Ui, s: &mut TextSpec, t: f32, eps: f32) -> boo
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             label(ui, "Highlight");
-            ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut m.range[0]).range(0..=total)).on_hover_text("First character").changed();
-            ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut m.range[1]).range(0..=total)).on_hover_text("End (exclusive)").changed();
+            if m.range.has_expr() || m.range.is_animated() {
+                ui.label(RichText::new("range from an expression").size(11.0)).on_hover_text("Set in the scene file");
+            } else {
+                let v = &mut m.range.keys[0].v;
+                let (mut a, mut b) = (v[0].max(0.0) as usize, v[1].max(0.0) as usize);
+                ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut a).range(0..=total)).on_hover_text("First character").changed();
+                ch |= ui.add_sized([44.0, 20.0], egui::DragValue::new(&mut b).range(0..=total)).on_hover_text("End (exclusive)").changed();
+                *v = [a as f32, b as f32];
+            }
             ch |= ui.color_edit_button_srgba_unmultiplied(&mut m.color).changed();
             if ui.add(egui::Button::new(RichText::new(ph::X).size(11.0)).frame(false)).clicked() {
                 del = Some(k);
@@ -236,7 +243,7 @@ pub fn text_extras(ui: &mut egui::Ui, s: &mut TextSpec, t: f32, eps: f32) -> boo
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         if ui.button(format!("{}  Highlight", ph::PLUS)).on_hover_text("A highlighter mark behind some characters").clicked() {
-            s.marks.push(Mark { range: [0, total], progress: Track::constant(1.0), color: [255, 226, 64, 255] });
+            s.marks.push(Mark::new(0, total));
             ch = true;
         }
     });

@@ -710,6 +710,11 @@ fn form_window(app: &mut App, ctx: &egui::Context) {
                             *v = serde_json::json!(s);
                         }
                     }
+                    ParamKind::List => {
+                        if let Some(x) = json_list_edit(ui, ("part_list", &p.key), v, 250.0) {
+                            *v = x;
+                        }
+                    }
                     ParamKind::Bool => {
                         let mut b = v.as_bool().unwrap_or(false);
                         if ui.checkbox(&mut b, "").changed() {
@@ -855,4 +860,28 @@ pub fn handle_drop(app: &mut App, ctx: &egui::Context) {
         Drag::Media(it, mode) => insert_media(app, it, *mode, drop),
         Drag::Part(path) => open_form(app, path),
     }
+}
+
+/// A list param as one line of JSON: the new array once what's typed parses as one.
+pub(crate) fn json_list_edit(ui: &mut egui::Ui, id: impl std::hash::Hash, v: &serde_json::Value, width: f32) -> Option<serde_json::Value> {
+    let id = egui::Id::new(id);
+    let shown = if v.is_null() { "[]".to_string() } else { v.to_string() };
+    let mut buf: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| shown.clone());
+    let ok = serde_json::from_str::<serde_json::Value>(&buf).map_or(false, |x| x.is_array());
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).font(egui::TextStyle::Monospace).desired_width(width).text_color_opt((!ok).then_some(Color32::from_rgb(240, 120, 90))))
+        .on_hover_text("A JSON array, e.g. [[x, y, w, h], ...]");
+    let mut out = None;
+    if r.changed() {
+        if let Ok(x) = serde_json::from_str::<serde_json::Value>(&buf) {
+            if x.is_array() && x != *v {
+                out = Some(x);
+            }
+        }
+    }
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, buf));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    out
 }

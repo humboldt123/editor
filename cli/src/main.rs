@@ -326,6 +326,12 @@ fn check(a: &Args) -> Result<()> {
     problems.extend(fe);
     warnings.extend(fw);
     problems.extend(cutout_core::fx::check_shaders(&assets.root, &scene));
+    // a component's own params: defaults must fit their types
+    if !scene.params.is_empty() {
+        let raw: Option<serde_json::Value> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let decl: Vec<cutout_core::parts::Param> = raw.and_then(|r| serde_json::from_value(r["params"].clone()).ok()).unwrap_or_default();
+        problems.extend(cutout_core::component::check_params(&decl));
+    }
     // component instances: params must exist and fit their types
     for l in &scene.layers {
         if let LayerKind::Comp(c) = &l.kind {
@@ -334,6 +340,7 @@ fn check(a: &Args) -> Result<()> {
             match raw {
                 Some(raw) if cutout_core::component::is_component(&raw) => {
                     let decl: Vec<cutout_core::parts::Param> = serde_json::from_value(raw["params"].clone()).unwrap_or_default();
+                    problems.extend(cutout_core::component::check_params(&decl).into_iter().map(|e| format!("{}: {}: {e}", l.id, c.path)));
                     problems.extend(cutout_core::component::check_instance(&l.id, &decl, &c.params));
                 }
                 Some(_) if !c.params.is_empty() => problems.push(format!("{}: {} has no params to set", l.id, c.path)),
@@ -419,9 +426,10 @@ fn check(a: &Args) -> Result<()> {
                 }
             }
             let n = cutout_core::Assets::text_at(s, 0.0).0.chars().count().max(s.lines.iter().map(|l| l.text.chars().count() + 1).sum::<usize>());
-            for m in &s.marks {
-                if m.range[0] >= m.range[1] || m.range[1] > n {
-                    problems.push(format!("{}: highlight range {:?} is outside the text's {n} characters", l.id, m.range));
+            for m in s.marks.iter().filter(|m| !m.range.has_expr() && !m.range.is_animated()) {
+                let (a, b) = m.range_at(0.0);
+                if a >= b || b > n {
+                    problems.push(format!("{}: highlight range [{a}, {b}] is outside the text's {n} characters", l.id));
                 }
             }
             if s.wrap.map_or(false, |w| w <= 0.0) {
@@ -615,16 +623,52 @@ fn library(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// `--params 'a=1 label="two words" pts=[[0, 0], [10, 20]]'`: key=value
+/// pairs split at spaces outside quotes and brackets.
+fn split_params(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth, mut quote) = (vec![], String::new(), 0i32, None::<char>);
+    for ch in s.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '[' | '{' | '(') => depth += 1,
+            (None, ']' | '}' | ')') => depth -= 1,
+            (None, c) if c.is_whitespace() && depth <= 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// A --params value: JSON if it parses (numbers, arrays, "quoted"), a 'single-quoted' or bare string otherwise.
+fn param_value(v: &str) -> serde_json::Value {
+    let v = v.trim();
+    if let Ok(x) = serde_json::from_str(v) {
+        return x;
+    }
+    let bare = v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).unwrap_or(v);
+    serde_json::json!(bare)
+}
+
 /// `cutout preview`: frames in a grid with their times, for seeing motion at a glance.
 fn preview(a: &Args) -> Result<()> {
     let path = PathBuf::from(&a.pos[1]);
     let out = a.pos.iter().position(|p| p == "-o").and_then(|i| a.pos.get(i + 1)).cloned().or_else(|| a.all("out").pop()).unwrap_or_else(|| "preview.png".into());
     let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))?;
     let mut inst = serde_json::Map::new();
-    for kv in a.all("params").iter().flat_map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>()) {
+    for kv in a.all("params").iter().flat_map(|s| split_params(s)) {
         let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("--params wants key=value, got {kv}"))?;
-        let val = serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!(v));
-        inst.insert(k.to_string(), val);
+        inst.insert(k.trim().to_string(), param_value(v));
     }
     let raw = std::sync::Arc::new(raw);
     let comp = cutout_core::component::is_component(&raw);
@@ -738,4 +782,17 @@ fn new_component(a: &Args) -> Result<()> {
     println!("{}", path.display());
     eprintln!("next: cutout preview {} --frames 8 -o /tmp/{slug}.png", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preview_params_split_quote_aware() {
+        let v = super::split_params(r#"value=40 label="two words" pts=[[0, 0], [10, 20]] name='a b' color=[40,120,220,255]"#);
+        assert_eq!(v, vec!["value=40", r#"label="two words""#, "pts=[[0, 0], [10, 20]]", "name='a b'", "color=[40,120,220,255]"]);
+        assert_eq!(super::param_value(r#""two words""#), serde_json::json!("two words"));
+        assert_eq!(super::param_value("'a b'"), serde_json::json!("a b"));
+        assert_eq!(super::param_value("[[0, 0], [10, 20]]"), serde_json::json!([[0, 0], [10, 20]]));
+        assert_eq!(super::param_value("hello"), serde_json::json!("hello"));
+    }
 }

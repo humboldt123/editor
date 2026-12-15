@@ -139,8 +139,10 @@ impl Assets {
         }
         let w = self.worker();
         let arrived = self.arrived.clone();
+        // the texture is built as keyed: at this raster scale, marks at this shown scale
+        let (k, shown) = (raster_k(), crate::marks::shown_scale());
         build_pool().spawn(move || {
-            let r = w.build(&layer, t).map_err(|e| format!("layer \"{}\": {e:#}", layer.id));
+            let r = crate::marks::with_shown_scale(shown, || with_raster_k(k, || w.build(&layer, t))).map_err(|e| format!("layer \"{}\": {e:#}", layer.id));
             arrived.lock().unwrap().push((key, r));
         });
     }
@@ -349,7 +351,7 @@ impl Assets {
             LayerKind::Solid(s) => format!("solid|{}|{style}", serde_json::to_string(s)?),
             LayerKind::Text(s) => {
                 let (a, b) = Self::text_at(s, t);
-                let mut s2 = s.clone();
+                let mut s2 = s.resolved(t);
                 s2.value = None;
                 format!("text|{}|{a:?}|{b:?}|{style}{}", serde_json::to_string(&s2)?, crate::textfx::key_state(s, t))
             }
@@ -500,6 +502,13 @@ impl Assets {
     /// Round corners and grade-before-sticker, then pad, sticker, shadow and glow masks.
     /// Under `with_raster_k(k)` the texture has k px per layer px (the
     /// picture is resized first unless it was laid out at that size).
+    pub(crate) fn with_prescaled<R>(f: impl FnOnce() -> R) -> R {
+        PRESCALED.with(|c| c.set(true));
+        let r = f();
+        PRESCALED.with(|c| c.set(false));
+        r
+    }
+
     pub(crate) fn finish_t(layer: &Layer, mut img: RgbaImage, mut origin: [f32; 2], mut size: [f32; 2], t: f32) -> Tex {
         let k = raster_k();
         let scaled;
@@ -541,10 +550,10 @@ impl Assets {
         let p = Self::pad_for_k(layer, k);
         img = raster::pad(&img, p);
         if let Some(s) = &layer.sticker {
-            let mut k = Some(s);
-            while let Some(st) = k {
-                raster::sticker(&mut img, st);
-                k = st.outer.as_deref();
+            let mut next = Some(s);
+            while let Some(st) = next {
+                raster::sticker(&mut img, st, k);
+                next = st.outer.as_deref();
             }
         }
         raster::make_tex_glow(&img, [origin[0] + p as f32, origin[1] + p as f32], size, Self::shadow_sigma(layer).map(|v| v * k), Self::glow_sigma(layer).map(|v| v * k))
@@ -712,7 +721,7 @@ impl Assets {
             return crate::textfx::build(self, layer, s, t);
         }
         // lay the text out at the size it's shown (finish_t then skips its resize)
-        let s2 = scale_text(s, k);
+        let s2 = scale_text(&s.resolved(t), k);
         PRESCALED.with(|c| c.set(true));
         let r = crate::textfx::build(self, layer, &s2, t);
         PRESCALED.with(|c| c.set(false));
@@ -837,7 +846,7 @@ pub fn raster_bucket(layer: &Layer, shown: f32) -> f32 {
 /// A text spec with every length times k.
 fn scale_text(s: &TextSpec, k: f32) -> TextSpec {
     let mut s = s.clone();
-    s.size *= k;
+    s.size = crate::anim::Track::constant(s.size_px() * k);
     for l in &mut s.lines {
         if let Some(z) = &mut l.size {
             *z *= k;

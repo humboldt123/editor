@@ -73,8 +73,71 @@ fn eval_value(p: &Param, v: &Value, t: f32) -> Value {
             Value::String(s) => Value::Bool(matches!(s.as_str(), "true" | "yes" | "on" | "1")),
             _ => Value::Bool(false),
         },
+        // a list of lines
+        ParamKind::Text => match v {
+            Value::Array(a) => Value::String(a.iter().map(text_of).collect::<Vec<_>>().join("\n")),
+            _ => v.clone(),
+        },
         _ => v.clone(),
     }
+}
+
+/// What a value of each type looks like (for messages).
+fn kind_help(k: ParamKind) -> &'static str {
+    match k {
+        ParamKind::Number => "number: a number, keys [{\"t\", \"v\"}, ...] or an expression",
+        ParamKind::Color => "color: [r, g, b], [r, g, b, a], \"#rrggbb\", keys or per-channel expressions",
+        ParamKind::Bool => "bool: true/false or 0/1",
+        ParamKind::Choice => "choice: one of its choices",
+        ParamKind::List => "list: a JSON array, e.g. [[x, y, w, h], ...]",
+        ParamKind::Text => "text: a string (or a list of lines)",
+        ParamKind::Image => "image: a path",
+    }
+}
+
+/// Does a value (an instance's or a default) fit the param's type? Err says why not.
+pub fn fits(p: &Param, v: &Value) -> Result<(), String> {
+    let num_or_str = |x: &Value| x.is_number() || x.is_string();
+    let ok = match p.kind {
+        ParamKind::Number => match v {
+            // a list of plain numbers is a list param, not keys
+            Value::Array(a) if !a.iter().all(|k| k.is_object()) => false,
+            _ => serde_json::from_value::<Track<f32>>(v.clone()).map_or(false, |tr| tr.expr.as_ref().map_or(true, |x| x.errors().is_empty())),
+        },
+        ParamKind::Color => match v {
+            Value::String(s) => crate::parts::parse_color(s).is_some() || crate::expr::Expr::parse(s).is_ok(),
+            Value::Array(a) if a.iter().all(|k| k.is_object()) => serde_json::from_value::<Track<[u8; 4]>>(v.clone()).is_ok(),
+            Value::Array(a) => (a.len() == 3 || a.len() == 4) && a.iter().all(num_or_str),
+            _ => false,
+        },
+        ParamKind::Bool => v.is_boolean() || v.is_number() || matches!(v.as_str(), Some("true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0")),
+        ParamKind::Choice => v.as_str().map_or(false, |s| p.choices.is_empty() || p.choices.iter().any(|c| c.value() == s)),
+        ParamKind::List => v.is_array(),
+        ParamKind::Text => v.is_string() || v.is_number() || v.as_array().map_or(false, |a| a.iter().all(num_or_str)),
+        ParamKind::Image => v.is_string(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("doesn't fit its type ({})", kind_help(p.kind)))
+    }
+}
+
+/// Problems with a component's own param declarations: duplicate keys, defaults that don't fit their type.
+pub fn check_params(decl: &[Param]) -> Vec<String> {
+    let mut out = vec![];
+    for (i, p) in decl.iter().enumerate() {
+        if decl[..i].iter().any(|q| q.key == p.key) {
+            out.push(format!("param \"{}\" is declared twice", p.key));
+        }
+        if p.default.is_null() {
+            continue;
+        }
+        if let Err(e) = fits(p, &p.default) {
+            out.push(format!("param \"{}\": default {} {e}", p.key, p.default));
+        }
+    }
+    out
 }
 
 /// Numbers the expressions see as `p.key` (bools as 0/1; text that parses as a number too).
@@ -93,6 +156,15 @@ pub fn numeric(values: &Map<String, Value>) -> Arc<HashMap<String, f64>> {
             })
             .collect(),
     )
+}
+
+/// Run `f` with a component scene's params readable as `p.key` (its defaults,
+/// which an instance's values have replaced). Plain scenes: just `f`.
+pub fn with_scene_params<R>(scene: &Scene, t: f32, f: impl FnOnce() -> R) -> R {
+    if scene.params.is_empty() {
+        return f();
+    }
+    crate::expr::with_params(numeric(&resolve(&scene.params, &Default::default(), t)), f)
 }
 
 /// The template with these values put in. Param defaults become the values,
@@ -127,7 +199,8 @@ pub fn instantiate(raw: &Arc<Value>, inst: &Map<String, Value>, t: f32) -> Resul
             o.insert("background".into(), serde_json::json!([0, 0, 0, 0]));
         }
     }
-    let mut s: Scene = serde_json::from_value(v).map_err(|e| anyhow!("{e} (after putting in the params)"))?;
+    // fields read once at load (sticker widths) may be expressions of the params
+    let mut s: Scene = crate::expr::with_params(numeric(&values), || serde_json::from_value(v)).map_err(|e| anyhow!("{e} (after putting in the params)"))?;
     s.template = Some(raw.clone());
     Ok(s)
 }
@@ -203,15 +276,8 @@ pub fn check_instance(id: &str, decl: &[Param], inst: &Map<String, Value>) -> Ve
             out.push(format!("{id}: component has no param \"{k}\" (it has: {})", decl.iter().map(|p| p.key.as_str()).collect::<Vec<_>>().join(" ")));
             continue;
         };
-        let ok = match p.kind {
-            ParamKind::Number => serde_json::from_value::<Track<f32>>(v.clone()).map_or(false, |tr| tr.expr.as_ref().map_or(true, |x| x.errors().is_empty())),
-            ParamKind::Color => v.as_str().map_or(false, |s| crate::parts::parse_color(s).is_some()) || serde_json::from_value::<Track<[u8; 4]>>(v.clone()).is_ok() || serde_json::from_value::<[u8; 3]>(v.clone()).is_ok(),
-            ParamKind::Bool => v.is_boolean() || v.is_number(),
-            ParamKind::Choice => v.as_str().map_or(false, |s| p.choices.is_empty() || p.choices.iter().any(|c| c.value() == s)),
-            _ => v.is_string(),
-        };
-        if !ok {
-            out.push(format!("{id}: param \"{k}\" = {v} doesn't fit its type ({:?})", p.kind));
+        if let Err(e) = fits(p, v) {
+            out.push(format!("{id}: param \"{k}\" = {v} {e}"));
         }
     }
     out

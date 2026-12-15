@@ -100,7 +100,7 @@ pub struct ShapeSpec {
     pub radius: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::scene::de_opt_rgba")]
     pub stroke: Option<Rgba>,
     /// Keyframeable (a number, keys or an expression).
     #[serde(default = "d_stroke_w")]
@@ -214,6 +214,78 @@ pub enum Gradient {
     Checker(Checker),
     /// Bands along `angle`; each band runs through the stops.
     Stripes(Stripes),
+    /// numpy grain: cell (col, row) of a `grid` is `default_rng(seed).random((rows, cols))[row, col]`.
+    Nprand(NpFill),
+    /// As `nprand` with `default_rng(seed).normal(size=(rows, cols))`, placed at `mean + sigma*z` along the stops.
+    Npnormal(NpFill),
+}
+
+/// `{"npnormal": {"seed": 7, "grid": [270, 480], "scale": 4, "mean": 0.5, "sigma": 0.15, "fps": 30}}`:
+/// numpy's random field drawn natively (row-major, like `rng.random((h, w))`),
+/// one cell per `scale` layer px, read through the stops.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NpFill {
+    #[serde(default)]
+    pub seed: u64,
+    /// [cols, rows] of the array.
+    pub grid: [u32; 2],
+    /// Layer px per cell (nearest-neighbour upscale).
+    #[serde(default = "d_one_px")]
+    pub scale: f32,
+    /// npnormal: stop position = mean + sigma * z.
+    #[serde(default = "d_half", skip_serializing_if = "is_half")]
+    pub mean: f32,
+    #[serde(default = "d_sigma", skip_serializing_if = "is_sigma")]
+    pub sigma: f32,
+    /// A new field every 1/fps s (seed + frame); 0 = still.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fps: f32,
+    #[serde(default = "d_grey_stops")]
+    pub stops: Vec<Stop>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invert: bool,
+}
+fn d_one_px() -> f32 {
+    1.0
+}
+fn d_half() -> f32 {
+    0.5
+}
+fn is_half(v: &f32) -> bool {
+    *v == 0.5
+}
+fn d_sigma() -> f32 {
+    0.15
+}
+fn is_sigma(v: &f32) -> bool {
+    *v == 0.15
+}
+
+impl NpFill {
+    fn seed_at(&self, time: f32) -> u64 {
+        self.seed + if self.fps > 0.0 { (time * self.fps + 1e-4).floor().max(0.0) as u64 } else { 0 }
+    }
+    fn cell(&self, p: Vec2) -> u64 {
+        let s = self.scale.abs().max(1e-3);
+        let (cols, rows) = (self.grid[0].max(1) as i64, self.grid[1].max(1) as i64);
+        let c = ((p[0] / s).floor() as i64).clamp(0, cols - 1);
+        let r = ((p[1] / s).floor() as i64).clamp(0, rows - 1);
+        (r * cols + c) as u64
+    }
+    fn value(&self, normal: bool, seed: u64, i: u64) -> f32 {
+        if normal {
+            self.mean + self.sigma * crate::expr::np_normal_at(seed, i) as f32
+        } else {
+            crate::expr::np_uniform_at(seed, i) as f32
+        }
+    }
+    /// Every cell's stop position, row-major.
+    fn grid_at(&self, normal: bool, time: f32) -> Vec<f32> {
+        let seed = self.seed_at(time);
+        let n = self.grid[0].max(1) as u64 * self.grid[1].max(1) as u64;
+        let mut r = crate::expr::NpRng::new(seed);
+        (0..n).map(|_| if normal { self.mean + self.sigma * r.next_normal() as f32 } else { r.next_double() as f32 }).collect()
+    }
 }
 
 /// `{"noise": {"scale": 120, "octaves": 4, "stops": [...], "speed": 0.5}}`
@@ -343,6 +415,7 @@ impl Fill {
     pub fn animated(&self) -> bool {
         match self {
             Fill::Keyed(k) => k.is_animated() || k.has_expr(),
+            Fill::Gradient(Gradient::Nprand(n) | Gradient::Npnormal(n)) => n.fps > 0.0,
             _ => matches!(self, Fill::Gradient(Gradient::Noise(NoiseFill { speed, .. }) | Gradient::Stripes(Stripes { speed, .. })) if *speed != 0.0),
         }
     }
@@ -359,6 +432,7 @@ impl Gradient {
             Gradient::Noise(n) => &n.stops,
             Gradient::Checker(c) => &c.stops,
             Gradient::Stripes(c) => &c.stops,
+            Gradient::Nprand(c) | Gradient::Npnormal(c) => &c.stops,
         }
     }
     pub fn stops_mut(&mut self) -> &mut Vec<Stop> {
@@ -368,6 +442,7 @@ impl Gradient {
             Gradient::Noise(n) => &mut n.stops,
             Gradient::Checker(c) => &mut c.stops,
             Gradient::Stripes(c) => &mut c.stops,
+            Gradient::Nprand(c) | Gradient::Npnormal(c) => &mut c.stops,
         }
     }
     fn invert(&self) -> bool {
@@ -377,11 +452,14 @@ impl Gradient {
             Gradient::Noise(n) => n.invert,
             Gradient::Checker(c) => c.invert,
             Gradient::Stripes(c) => c.invert,
+            Gradient::Nprand(c) | Gradient::Npnormal(c) => c.invert,
         }
     }
     /// Gradient position (before invert) at layer px p and time `time`.
     fn pos(&self, p: Vec2, time: f32) -> f32 {
         match self {
+            Gradient::Nprand(n) => n.value(false, n.seed_at(time), n.cell(p)),
+            Gradient::Npnormal(n) => n.value(true, n.seed_at(time), n.cell(p)),
             Gradient::Noise(n) => {
                 let sx = (n.scale * n.stretch[0]).abs().max(0.5) as f64;
                 let sy = (n.scale * n.stretch[1]).abs().max(0.5) as f64;
@@ -544,7 +622,7 @@ impl Blend {
 /// blurred mask and may go past 1 for a hotter glow (clamped per pixel).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Glow {
-    #[serde(default = "d_glow_col")]
+    #[serde(default = "d_glow_col", deserialize_with = "crate::scene::de_rgb")]
     pub color: [u8; 3],
     #[serde(default = "d_glow_r")]
     pub radius: f32,
@@ -797,6 +875,12 @@ pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill
     let sorted = sorted_stops(g.stops());
     let m = mask.data();
     let wu = w as usize;
+    // numpy fields: the whole array once, in draw order
+    let np = match g {
+        Gradient::Nprand(n) => Some((n, n.grid_at(false, time))),
+        Gradient::Npnormal(n) => Some((n, n.grid_at(true, time))),
+        _ => None,
+    };
     use rayon::prelude::*;
     pm.data_mut().par_chunks_mut(wu * 4).enumerate().for_each(|(y, row)| {
         for x in 0..wu {
@@ -804,7 +888,14 @@ pub fn fill_path(pm: &mut tiny_skia::Pixmap, path: &tiny_skia::Path, fill: &Fill
             if cov <= 0.0 {
                 continue;
             }
-            let c = g.at_sorted([x as f32 + 0.5 - off[0], y as f32 + 0.5 - off[1]], &sorted, time);
+            let lp = [x as f32 + 0.5 - off[0], y as f32 + 0.5 - off[1]];
+            let c = match &np {
+                Some((n, grid)) => {
+                    let v = grid[n.cell(lp) as usize].clamp(0.0, 1.0);
+                    eval_stops(&sorted, if n.invert { 1.0 - v } else { v })
+                }
+                None => g.at_sorted(lp, &sorted, time),
+            };
             let a = c[3] * cov;
             let px = &mut row[x * 4..x * 4 + 4];
             // premultiplied src over premultiplied dst
@@ -1041,7 +1132,8 @@ pub fn check_layer(l: &crate::scene::Layer) -> Vec<String> {
             out.push(format!("{id}: glow radius must be > 0"));
         }
     }
-    if let Some(xy) = &l.transform.scale_xy {
+    // (an expression's keys are only its base, not what it evaluates to)
+    if let Some(xy) = l.transform.scale_xy.as_ref().filter(|xy| !xy.has_expr()) {
         if xy.keys.iter().any(|k| k.v[0] == 0.0 || k.v[1] == 0.0) {
             out.push(format!("{id}: a scale_xy key has a zero axis (the layer vanishes)"));
         }

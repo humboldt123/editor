@@ -407,6 +407,8 @@ enum KeysRepr<T> {
 #[serde(untagged)]
 enum TrackRepr<T> {
     Const(T),
+    /// true/false as 1/0 (a component's bool param put where a number goes).
+    Bool(bool),
     Keys(Vec<Key<T>>),
     Expr(crate::expr::ExprSrc),
     Full { keys: KeysRepr<T>, expr: crate::expr::ExprSrc },
@@ -435,6 +437,7 @@ impl<T: TrackValue> From<TrackRepr<T>> for Track<T> {
     fn from(r: TrackRepr<T>) -> Self {
         match r {
             TrackRepr::Const(v) => Track::constant(v),
+            TrackRepr::Bool(b) => Track::constant(T::from_comps(&[if b { 1.0 } else { 0.0 }])),
             TrackRepr::Keys(keys) => Track { keys: keys_of(KeysRepr::Keys(keys)), expr: None },
             TrackRepr::Expr(src) => {
                 let src = src.normalized();

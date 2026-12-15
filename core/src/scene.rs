@@ -9,10 +9,64 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT_VERSION: u32 = 1;
+/// v2: a group's children are placed in the group's px (from its top-left);
+/// v1 measured them from its anchor point (still read that way).
+pub const FORMAT_VERSION: u32 = 2;
 
 pub type Rgba = [u8; 4];
 pub type Rgb = [u8; 3];
+
+/// A color in JSON: [r, g, b], [r, g, b, a] (numbers, rounded and clamped) or
+/// "#rrggbb[aa]", so a component's color param (always 4 channels) fits
+/// wherever a color goes.
+pub fn color_from(v: &serde_json::Value) -> Option<Rgba> {
+    match v {
+        serde_json::Value::String(s) => crate::parts::parse_color(s),
+        serde_json::Value::Array(a) if a.len() == 3 || a.len() == 4 => {
+            let c: Vec<u8> = a.iter().map(|x| x.as_f64().map(|f| f.round().clamp(0.0, 255.0) as u8)).collect::<Option<_>>()?;
+            Some([c[0], c[1], c[2], c.get(3).copied().unwrap_or(255)])
+        }
+        _ => None,
+    }
+}
+fn color_err<E: serde::de::Error>(v: &serde_json::Value) -> E {
+    E::custom(format!("{v} is not a color ([r, g, b], [r, g, b, a] or \"#rrggbb\")"))
+}
+pub fn de_rgba<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rgba, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    color_from(&v).ok_or_else(|| color_err(&v))
+}
+pub fn de_rgb<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rgb, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    color_from(&v).map(|c| [c[0], c[1], c[2]]).ok_or_else(|| color_err(&v))
+}
+pub fn de_opt_rgba<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Rgba>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    color_from(&v).map(Some).ok_or_else(|| color_err(&v))
+}
+
+/// A number in JSON, or an expression evaluated once when the scene loads
+/// (in a component, after its params are put in: `"p.rough * 2"`).
+pub fn de_num<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    use serde::de::Error;
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Ok(n.as_f64().unwrap_or(0.0) as f32),
+        serde_json::Value::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
+        serde_json::Value::String(s) => {
+            let e = crate::expr::Expr::parse(&s).map_err(|e| D::Error::custom(format!("\"{s}\": {e}")))?;
+            let v = e.eval(&crate::expr::vars_at(0.0));
+            if v.is_finite() {
+                Ok(v as f32)
+            } else {
+                Err(D::Error::custom(format!("\"{s}\" isn't a number here")))
+            }
+        }
+        v => Err(D::Error::custom(format!("{v} is not a number"))),
+    }
+}
 
 fn d_version() -> u32 {
     FORMAT_VERSION
@@ -53,7 +107,7 @@ pub struct Scene {
     #[serde(default = "d_fps")]
     pub fps: f32,
     pub duration: f32,
-    #[serde(default = "d_bg")]
+    #[serde(default = "d_bg", deserialize_with = "crate::scene::de_rgba")]
     pub background: Rgba,
     #[serde(default)]
     pub camera: Camera,
@@ -556,6 +610,7 @@ impl Adjust {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SolidSpec {
+    #[serde(deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
     pub size: Vec2,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -576,9 +631,10 @@ pub struct TextSpec {
     /// "serif" (Instrument Serif), "mono" (Latin Modern Mono) or a path to a font.
     #[serde(default = "d_font")]
     pub font: String,
+    /// px; keys or an expression grow it (re-rastered at each whole px).
     #[serde(default = "d_size")]
-    pub size: f32,
-    #[serde(default = "d_ink")]
+    pub size: Track<f32>,
+    #[serde(default = "d_ink", deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
     #[serde(default = "d_lh")]
     pub line_height: f32,
@@ -614,8 +670,33 @@ pub struct TextSpec {
 fn d_font() -> String {
     "serif".into()
 }
-fn d_size() -> f32 {
-    60.0
+fn d_size() -> Track<f32> {
+    Track::constant(60.0)
+}
+
+impl TextSpec {
+    /// The size at t: a moving size snaps to whole px (one texture per px,
+    /// like PIL re-rendering each size); a fixed one is used as written.
+    pub fn size_at(&self, t: f32) -> f32 {
+        if self.size.has_expr() || self.size.is_animated() {
+            let v = self.size.eval(t);
+            if v.is_finite() { v.round().max(1.0) } else { 1.0 }
+        } else {
+            self.size.keys[0].v
+        }
+    }
+    /// The spec with its size fixed at t (what a texture is built from and keyed by).
+    pub fn resolved(&self, t: f32) -> TextSpec {
+        let mut s = self.clone();
+        if s.size.has_expr() || s.size.is_animated() {
+            s.size = Track::constant(self.size_at(t));
+        }
+        s
+    }
+    /// The size of a resolved spec.
+    pub fn size_px(&self) -> f32 {
+        self.size.keys[0].v
+    }
 }
 fn d_ink() -> Rgba {
     [24, 20, 16, 255]
@@ -631,14 +712,15 @@ pub struct TextLine {
     pub font: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::scene::de_opt_rgba")]
     pub color: Option<Rgba>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TextBox {
+    #[serde(deserialize_with = "crate::scene::de_rgba")]
     pub fill: Rgba,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::scene::de_opt_rgba")]
     pub outline: Option<Rgba>,
     #[serde(default = "d_ow")]
     pub outline_width: f32,
@@ -824,7 +906,7 @@ pub struct Grade {
     pub saturation: Track<f32>,
     #[serde(default = "zero_track")]
     pub tint: Track<f32>,
-    #[serde(default = "tint_red")]
+    #[serde(default = "tint_red", deserialize_with = "crate::scene::de_rgb")]
     pub tint_color: [u8; 3],
 }
 fn tint_red() -> [u8; 3] {
@@ -893,7 +975,7 @@ pub struct Sticker {
     pub width: f32,
     #[serde(default = "d_rough")]
     pub rough: f32,
-    #[serde(default = "d_paper")]
+    #[serde(default = "d_paper", deserialize_with = "crate::scene::de_rgb")]
     pub color: Rgb,
     #[serde(default)]
     pub seed: u32,
@@ -906,13 +988,13 @@ impl<'de> Deserialize<'de> for Sticker {
         use serde::de::Error;
         #[derive(Deserialize)]
         struct One {
-            #[serde(default = "d_outline")]
+            #[serde(default = "d_outline", deserialize_with = "de_num")]
             width: f32,
-            #[serde(default = "d_rough")]
+            #[serde(default = "d_rough", deserialize_with = "de_num")]
             rough: f32,
-            #[serde(default = "d_paper")]
+            #[serde(default = "d_paper", deserialize_with = "de_rgb")]
             color: Rgb,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "de_seed")]
             seed: u32,
             #[serde(default)]
             outer: Option<Box<Sticker>>,
@@ -933,6 +1015,9 @@ impl<'de> Deserialize<'de> for Sticker {
             v => serde_json::from_value::<One>(v).map(one).map_err(D::Error::custom),
         }
     }
+}
+fn de_seed<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    de_num(d).map(|v| v.max(0.0).round() as u32)
 }
 impl Sticker {
     /// Widths and roughness times k (outer outlines too).
@@ -972,7 +1057,7 @@ pub struct Shadow {
     /// Blur in screen px.
     #[serde(default = "d_blur")]
     pub blur: f32,
-    #[serde(default = "d_shadow_col")]
+    #[serde(default = "d_shadow_col", deserialize_with = "crate::scene::de_rgb")]
     pub color: Rgb,
 }
 fn d_blur() -> f32 {
