@@ -54,7 +54,9 @@ pub struct TlState {
 enum TlDrag {
     Scrub,
     Keys { start_x: f32, anchor: f32, orig: Vec<f32>, moved: bool },
-    Clips { lead: usize, start: Pos2, orig: Vec<(usize, Layer)>, edge: Edge, moved: bool },
+    /// `orig` holds the dragged clips and their linked partners; `solo`: one
+    /// clip picked (it may change track).
+    Clips { lead: usize, start: Pos2, orig: Vec<(usize, Layer)>, edge: Edge, moved: bool, solo: bool },
     Marquee { start: Pos2, add: bool },
     Track { from: u32, start_y: f32, moved: bool },
     Word { i: usize, edge: Edge, start_x: f32, orig: (f32, f32) },
@@ -111,6 +113,7 @@ pub fn type_color(l: &Layer) -> Color32 {
         LayerKind::Adjustment(_) => Color32::from_rgb(120, 120, 70),
         LayerKind::Group(_) => Color32::from_rgb(90, 90, 120),
         LayerKind::Shader(_) => Color32::from_rgb(130, 60, 140),
+        LayerKind::Audio(_) => Color32::from_rgb(38, 112, 104),
     }
 }
 pub fn type_icon(l: &Layer) -> &'static str {
@@ -125,6 +128,7 @@ pub fn type_icon(l: &Layer) -> &'static str {
         LayerKind::Adjustment(_) => ph::SLIDERS_HORIZONTAL,
         LayerKind::Group(_) => ph::FOLDER_SIMPLE,
         LayerKind::Shader(_) => ph::CODE,
+        LayerKind::Audio(_) => ph::WAVEFORM,
     }
 }
 const CAMERA_COL: Color32 = Color32::from_rgb(72, 104, 66);
@@ -154,6 +158,11 @@ fn clip_for(app: &App, track: u32) -> Option<usize> {
     c.iter().copied().find(|&i| app.scene.layers[i].visible_at(app.t) || (app.t >= app.scene.layers[i].t_in && app.t < app.scene.layers[i].end(app.scene.duration))).or(c.first().copied())
 }
 fn props_on(app: &App, track: u32) -> Vec<PropId> {
+    let on = clips_on(app, track);
+    if !on.is_empty() && on.iter().all(|&i| matches!(app.scene.layers[i].kind, LayerKind::Audio(_))) {
+        // an audio track: its level is all there is to key
+        return vec![PropId::AudioGain];
+    }
     let mut v = vec![PropId::Position, PropId::Scale, PropId::Rotation, PropId::Opacity, PropId::Anchor, PropId::Z];
     if clips_on(app, track).iter().any(|&i| keys::props_of(&app.scene.layers[i]).contains(&PropId::Value)) {
         v.push(PropId::Value);
@@ -332,6 +341,10 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                     ui.close_menu();
                     crate::panels::add_video(app);
                 }
+                if ui.button(format!("{}  Audio…", ph::WAVEFORM)).on_hover_text("A sound file as a clip (sound-effects bus; the inspector changes it)").clicked() {
+                    ui.close_menu();
+                    crate::panels::add_audio(app);
+                }
                 if ui.button(format!("{}  Scene (comp)…", ph::FILM_REEL)).on_hover_text("Another scene drawn as one layer").clicked() {
                     ui.close_menu();
                     crate::panels::add_comp(app);
@@ -368,6 +381,21 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             }
             if icon_button(ui, ph::TRASH, "Delete clip (⌫ when no keys are selected)", has) {
                 delete_clips(app);
+            }
+            divider(ui);
+            let linked = app.selected.is_some_and(|i| app.scene.layers[i].link.is_some());
+            let (icon, tip) = if linked { (ph::LINK_BREAK, "Unlink the clip from its partners (⌘L)") } else { (ph::LINK, "Link the selected clips: they move, trim and split together (⌘L); hold ⌥ while dragging to move one") };
+            if icon_button(ui, icon, tip, linked || many >= 2) {
+                crate::panels::layer_action(app, app.selected.unwrap(), "link");
+            }
+            let sel = app.selected;
+            let detached = sel.is_some_and(|i| cutout_core::link::detached_audio_of(&app.scene, i).is_some() || cutout_core::link::video_of(&app.scene, i).is_some());
+            if detached {
+                if icon_button(ui, ph::ARROWS_MERGE, "Reattach audio to its video (⌥⌘D)", true) {
+                    crate::panels::layer_action(app, sel.unwrap(), "reattach");
+                }
+            } else if icon_button(ui, ph::ARROWS_SPLIT, "Detach audio: the video's sound on its own linked clip (⌥⌘D)", sel.is_some_and(|i| cutout_core::link::can_detach(&app.scene, &app.assets.root, i).is_ok())) {
+                crate::panels::layer_action(app, sel.unwrap(), "detach");
             }
             divider(ui);
             if icon_button(ui, ph::FOLDER_SIMPLE_PLUS, "Group the selected clips' tracks (⌘G); shift-click clips to pick several", many >= 1) {
@@ -409,8 +437,8 @@ fn delete_clips(app: &mut App) {
     if v.is_empty() {
         v.extend(app.selected);
     }
-    v.sort();
-    v.dedup();
+    // linked partners go too (a video and its detached audio)
+    let v = cutout_core::link::with_partners(&app.scene, &v);
     app.tl.sel.clear();
     app.tl.curve = None;
     for i in v.into_iter().rev() {
@@ -724,11 +752,14 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                             app.tl.expanded.insert(t);
                         }
                     } else {
-                        let movers: Vec<usize> = if edge == Edge::Body { app.tl.clips.clone() } else { vec![i] };
+                        let picked: Vec<usize> = if edge == Edge::Body { app.tl.clips.clone() } else { vec![i] };
+                        let solo = picked.len() == 1;
+                        // linked clips come along (⌥ drags just this one)
+                        let movers = if mods.alt { picked } else { cutout_core::link::with_partners(&app.scene, &picked) };
                         let orig: Vec<(usize, Layer)> = movers.into_iter().filter(|&c| !app.scene.layers[c].locked).map(|c| (c, app.scene.layers[c].clone())).collect();
                         if !orig.is_empty() {
                             app.scene.normalize_tracks();
-                            app.tl.drag = Some(TlDrag::Clips { lead: i, start: pos, orig, edge, moved: false });
+                            app.tl.drag = Some(TlDrag::Clips { lead: i, start: pos, orig, edge, moved: false, solo });
                         }
                     }
                 }
@@ -898,7 +929,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 }
                 app.tl.drag = Some(TlDrag::Keys { start_x, anchor, orig, moved });
             }
-            Some(TlDrag::Clips { lead, start, orig, edge, mut moved }) => {
+            Some(TlDrag::Clips { lead, start, orig, edge, mut moved, solo }) => {
                 moved |= (pos - start).length() > 3.0;
                 if moved {
                     let d_raw = (pos.x - start.x) / pps;
@@ -916,7 +947,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                             }
                             app.tl.snap_line = s;
                             // vertical: move to another track when the lead clip fits there
-                            let target = if orig.len() == 1 { drop_target(app, &rows, pos.y) } else { None };
+                            let target = if solo { drop_target(app, &rows, pos.y) } else { None };
                             for (c, o) in &orig {
                                 let mut l = o.clone();
                                 l.t_in = (o.t_in + d).max(0.0);
@@ -942,21 +973,28 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         Edge::In => {
                             let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
                             app.tl.snap_line = s;
-                            let mut l = lead_o.clone();
-                            // trimming the head of a video or comp skips into it, like a real editor
-                            l.retime_in(nt.clamp(0.0, lead_o.end(dur) - fd));
-                            app.scene.layers[lead] = l;
+                            let d = nt.clamp(0.0, lead_o.end(dur) - fd) - lead_o.t_in;
+                            // linked partners trim by the same amount
+                            for (c, o) in &orig {
+                                let mut l = o.clone();
+                                // trimming the head of a video or comp skips into it, like a real editor
+                                l.retime_in((o.t_in + d).clamp(0.0, (o.end(dur) - fd).max(0.0)));
+                                app.scene.layers[*c] = l;
+                            }
                         }
                         Edge::Out => {
                             let (nt, s) = snap(app, lead_o.end(dur) + d_raw, &[], pps, snap_on);
                             app.tl.snap_line = s;
-                            let o = nt.clamp(lead_o.t_in + fd, dur);
-                            app.scene.layers[lead].t_out = if o >= dur - 1e-4 { None } else { Some(o) };
+                            let d = nt.clamp(lead_o.t_in + fd, dur) - lead_o.end(dur);
+                            for (c, o) in &orig {
+                                let e = (o.end(dur) + d).clamp(o.t_in + fd, dur);
+                                app.scene.layers[*c].t_out = if e >= dur - 1e-4 { None } else { Some(e) };
+                            }
                         }
                     }
                     app.edited();
                 }
-                app.tl.drag = Some(TlDrag::Clips { lead, start, orig, edge, moved });
+                app.tl.drag = Some(TlDrag::Clips { lead, start, orig, edge, moved, solo });
             }
             Some(TlDrag::Marquee { start, add }) => {
                 let r = Rect::from_two_pos(start, pos);
@@ -977,7 +1015,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     }
     if released || !down {
         match app.tl.drag.take() {
-            Some(TlDrag::Clips { lead, moved: true, edge: Edge::Body, orig, .. }) if orig.len() == 1 => {
+            Some(TlDrag::Clips { lead, moved: true, edge: Edge::Body, solo: true, .. }) => {
                 if let Some((t, true)) = ptr.and_then(|p| drop_target(app, &rows, p.y)) {
                     app.scene.layers[lead].track = Some(t);
                     app.scene.layers[lead].group = None;
@@ -1062,6 +1100,15 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     // keyboard
     if !ui.ctx().wants_keyboard_input() {
         use egui::{Key, Modifiers};
+        // ⌥⌘D before ⌘D (consume_key ignores extra ⌥)
+        let (detach, link) = ui.input_mut(|i| (i.consume_key(Modifiers::COMMAND | Modifiers::ALT, Key::D), i.consume_key(Modifiers::COMMAND, Key::L)));
+        if let (true, Some(i)) = (detach, app.selected) {
+            let back = cutout_core::link::detached_audio_of(&app.scene, i).is_some() || cutout_core::link::video_of(&app.scene, i).is_some();
+            crate::panels::layer_action(app, i, if back { "reattach" } else { "detach" });
+        }
+        if let (true, Some(i)) = (link, app.selected) {
+            crate::panels::layer_action(app, i, "link");
+        }
         let (del, copy, pastek, kall, esc, dup, split, grp, ungrp) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace),
@@ -1106,11 +1153,18 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             let t = app.quantize(app.t);
             let dur = app.scene.duration;
             let l = &app.scene.layers[i];
-            if q && t > l.t_in && t < l.end(dur) {
-                app.scene.layers[i].retime_in(t);
-                app.edited();
-            } else if w && t > l.t_in && t < l.end(dur) {
-                app.scene.layers[i].t_out = Some(t);
+            if (q || w) && t > l.t_in && t < l.end(dur) {
+                // linked partners that span the playhead trim with it
+                for j in cutout_core::link::with_partners(&app.scene, &[i]) {
+                    let lj = &app.scene.layers[j];
+                    if t > lj.t_in && t < lj.end(dur) {
+                        if q {
+                            app.scene.layers[j].retime_in(t);
+                        } else {
+                            app.scene.layers[j].t_out = Some(t);
+                        }
+                    }
+                }
                 app.edited();
             }
         }
@@ -1201,6 +1255,41 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui) {
             crate::panels::layer_action(app, i, "split");
             ui.close_menu();
         }
+        let has_link = app.scene.layers[i].link.is_some();
+        if has_link && ui.button("Split only this clip").on_hover_text("Leave its linked partners whole").clicked() {
+            crate::panels::layer_action(app, i, "split_one");
+            ui.close_menu();
+        }
+        ui.separator();
+        let l = &app.scene.layers[i];
+        let is_video = matches!(l.kind, LayerKind::Baked(_));
+        let is_audio = matches!(l.kind, LayerKind::Audio(_));
+        let muted = if is_audio { l.hidden } else { l.audio.as_ref().is_none_or(|a| a.mute) };
+        if cutout_core::link::detached_audio_of(&app.scene, i).is_some() || cutout_core::link::video_of(&app.scene, i).is_some() {
+            if ui.button(format!("{}  Reattach audio  ⌥⌘D", ph::ARROWS_MERGE)).clicked() {
+                crate::panels::layer_action(app, i, "reattach");
+                ui.close_menu();
+            }
+        } else if is_video && ui.add_enabled(cutout_core::link::can_detach(&app.scene, &app.assets.root, i).is_ok(), egui::Button::new(format!("{}  Detach audio  ⌥⌘D", ph::ARROWS_SPLIT))).clicked() {
+            crate::panels::layer_action(app, i, "detach");
+            ui.close_menu();
+        }
+        if is_video || is_audio {
+            let label = if muted { format!("{}  Unmute clip audio", ph::SPEAKER_HIGH) } else { format!("{}  Mute clip audio", ph::SPEAKER_SLASH) };
+            if ui.button(label).clicked() {
+                crate::panels::layer_action(app, i, "mute");
+                ui.close_menu();
+            }
+        }
+        let many = app.tl.clips.len() >= 2 && app.tl.clips.contains(&i);
+        if has_link || many {
+            let label = if has_link { format!("{}  Unlink  ⌘L", ph::LINK_BREAK) } else { format!("{}  Link clips  ⌘L", ph::LINK) };
+            if ui.button(label).clicked() {
+                crate::panels::layer_action(app, i, "link");
+                ui.close_menu();
+            }
+        }
+        ui.separator();
         if ui.button("Start clip at playhead").clicked() {
             let t = app.quantize(app.t);
             let d = t - app.scene.layers[i].t_in;
@@ -1464,6 +1553,9 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
     if let LayerKind::Captions(c) = &l.kind {
         crate::captions_ui::paint_groups(app, lane, c, r, left, compact);
     }
+    if matches!(l.kind, LayerKind::Audio(_)) {
+        crate::audio::paint_clip_wave(app, lane, l, r, left, if l.hidden { Color32::from_white_alpha(50) } else { Color32::from_rgb(150, 220, 205) });
+    }
     // text clips say what they say; other clips show their name
     let said = match &l.kind {
         LayerKind::Text(tx) => {
@@ -1483,7 +1575,13 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
         }
         return;
     }
-    let lock = if l.locked { format!("  {}", ph::LOCK_SIMPLE) } else { String::new() };
+    let mut lock = if l.locked { format!("  {}", ph::LOCK_SIMPLE) } else { String::new() };
+    if l.link.is_some() {
+        lock += &format!("  {}", ph::LINK_SIMPLE);
+    }
+    if l.audio.as_ref().is_some_and(|a| a.mute) || (matches!(l.kind, LayerKind::Audio(_)) && l.hidden) {
+        lock += &format!("  {}", ph::SPEAKER_SLASH);
+    }
     let label = match &said {
         Some(t) => format!("{}  {t}{lock}", type_icon(l)),
         None => format!("{}  {}{lock}", type_icon(l), l.id),

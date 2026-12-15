@@ -6,6 +6,7 @@
 //!   cutout mix    <scene.json> <out.wav>
 //!   cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
 //!   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
+//!   cutout detach-audio <scene.json> <layer-id> [-o out.json]
 //!   cutout library <scene.json>
 //!   cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [-o sheet.png]
 //!   cutout new component <name>
@@ -27,6 +28,9 @@ const USAGE: &str = "usage:
                                              the scene back, or to -o
   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
                                              apply an effect preset (flash_red, pop_in, flip_in…)
+  cutout detach-audio <scene.json> <layer-id> [-o out.json]
+                                             split a video clip's sound into a linked audio layer
+                                             (same source and cuts; the video's audio is muted)
   cutout library <scene.json>                list the shelves and parts the editor's Insert panel shows
   cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [--width px] [-o sheet.png]
                                              a contact sheet: frames in a grid, each stamped with its time
@@ -104,6 +108,7 @@ fn run() -> Result<()> {
         Some("insert-part") if a.pos.len() >= 3 => insert_part(&a),
         Some("effect") if a.pos.len() >= 4 => effect(&a),
         Some("library") if a.pos.len() == 2 => library(&a),
+        Some("detach-audio") if a.pos.len() >= 3 => detach_audio(&a),
         Some("preview") if a.pos.len() >= 2 => preview(&a),
         Some("new") if a.pos.len() == 3 && a.pos[1] == "component" => new_component(&a),
         _ => {
@@ -754,6 +759,17 @@ fn effect(a: &Args) -> Result<()> {
     cutout_core::effects::apply(&mut scene, i, &pos[3], t).map_err(|e| anyhow!(e))?;
     scene.save(&out)?;
     eprintln!("{} on {} at {t}s -> {}", pos[3], pos[2], out.display());
+    Ok(())
+}
+
+fn detach_audio(a: &Args) -> Result<()> {
+    let (pos, out) = out_path(a);
+    let (mut scene, assets) = open(&pos[1])?;
+    let i = scene.layers.iter().position(|l| l.id == pos[2]).ok_or_else(|| anyhow!("no layer \"{}\"", pos[2]))?;
+    let ai = cutout_core::link::detach_audio(&mut scene, &assets.root, i)?;
+    scene.save(&out)?;
+    let al = &scene.layers[ai];
+    eprintln!("{} -> audio layer {}{} (link \"{}\") -> {}", pos[2], al.id, if al.hidden { ", muted like the video's audio was" } else { "" }, al.link.as_deref().unwrap_or(""), out.display());
     Ok(())
 }
 

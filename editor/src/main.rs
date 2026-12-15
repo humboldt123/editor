@@ -6,12 +6,14 @@ mod ai;
 mod audio;
 mod captions_ui;
 mod cover;
+mod diag;
 mod fx_ui;
 mod insert;
 mod keys;
 mod overlay;
 mod words_edit;
 mod panels;
+mod proxy;
 mod shape_ui;
 mod stage;
 mod timeline;
@@ -23,13 +25,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 fn main() -> eframe::Result<()> {
+    diag::init();
     let arg = std::env::args().nth(1).map(PathBuf::from);
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 980.0]).with_min_inner_size([900.0, 600.0]).with_title("cutout"),
         ..Default::default()
     };
-    eframe::run_native("cutout", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, arg)))))
+    let r = eframe::run_native("cutout", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, arg)))));
+    if let Err(e) = &r {
+        log::error!("eframe stopped: {e}");
+    }
+    r
 }
 
 pub struct History {
@@ -77,6 +84,8 @@ pub struct App {
     words_key: Option<(String, u32)>,
     pub beats: Vec<f32>,
     pub audio: Option<audio::Audio>,
+    /// Waveforms of the files audio clips play.
+    pub waves: audio::Waves,
     pub export: Option<Export>,
     pub ai: ai::Ai,
     pub show_ai: bool,
@@ -86,6 +95,41 @@ pub struct App {
     pub comp_trail: Vec<PathBuf>,
     /// The Insert panel (⌘I): media shelves, parts, effects.
     pub insert: insert::InsertState,
+    /// CUTOUT_AUTOPLAY: start playing once the scene has loaded.
+    autoplay: bool,
+    /// CUTOUT_QUIT_AFTER: close the window at this time.
+    quit_at: Option<Instant>,
+    pub stats: diag::PlayStats,
+    /// How long the last stage draw took (any resolution), ms.
+    last_draw_ms: f32,
+    /// Stage resolution while playing (the toolbar's playback resolution).
+    pub play_res: PlayRes,
+    /// Playback reads the low-res proxies (renders/proxies) when they're made.
+    pub use_proxies: bool,
+    pub proxies: proxy::Proxies,
+    /// A scene opened at this time still needs its proxies looked for.
+    proxy_scan: Option<Instant>,
+}
+
+/// The stage's resolution during playback (paused is always full).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayRes {
+    /// Half, or a quarter when half can't keep up.
+    Auto,
+    Full,
+    Half,
+    Quarter,
+}
+impl PlayRes {
+    pub const ALL: [PlayRes; 4] = [PlayRes::Auto, PlayRes::Full, PlayRes::Half, PlayRes::Quarter];
+    pub fn label(&self) -> &'static str {
+        match self {
+            PlayRes::Auto => "Auto",
+            PlayRes::Full => "Full",
+            PlayRes::Half => "1/2",
+            PlayRes::Quarter => "1/4",
+        }
+    }
 }
 
 pub struct Export {
@@ -106,6 +150,11 @@ pub fn empty_scene() -> Scene {
 impl App {
     fn new(cc: &eframe::CreationContext, arg: Option<PathBuf>) -> App {
         let rs = cc.wgpu_render_state.clone().expect("cutout-editor needs the wgpu renderer");
+        // wgpu panics on an uncaptured error by default (inside winit's callback,
+        // where it can't be seen); log instead, and say when the device goes away
+        rs.device.on_uncaptured_error(Box::new(|e| log::error!("wgpu: {e}")));
+        rs.device.set_device_lost_callback(|why, msg| log::error!("wgpu device lost ({why:?}): {msg}"));
+        log::info!(target: "cutout", "gpu: {:?}", rs.adapter.get_info());
         let gpu = Gpu::new(rs.device.clone(), rs.queue.clone());
         style(&cc.egui_ctx);
         let root = scene::find_root(&arg.clone().unwrap_or_else(|| std::env::current_dir().unwrap()));
@@ -146,6 +195,7 @@ impl App {
             words_key: None,
             beats: vec![],
             audio: None,
+            waves: Default::default(),
             export: None,
             ai: ai::Ai::new(),
             show_ai: false,
@@ -153,6 +203,14 @@ impl App {
             transcript: None,
             comp_trail: vec![],
             insert: Default::default(),
+            autoplay: diag::autoplay(),
+            quit_at: diag::quit_after().map(|s| Instant::now() + Duration::from_secs_f32(s)),
+            stats: Default::default(),
+            last_draw_ms: 0.0,
+            play_res: PlayRes::Auto,
+            use_proxies: true,
+            proxies: Default::default(),
+            proxy_scan: None,
         };
         if let Some(p) = arg {
             app.open(&p);
@@ -181,6 +239,8 @@ impl App {
                 self.rev += 1;
                 self.status = format!("opened {}", self.rel(p));
                 self.warm_up();
+                // proxies start once the first audio mix is in (both want every core)
+                self.proxy_scan = Some(Instant::now());
                 let auto = self.autosave_path();
                 self.autosave_offer = auto.filter(|a| mtime(a).zip(self.mtime).map_or(false, |(a, f)| a > f));
             }
@@ -424,7 +484,20 @@ impl App {
         if self.assets.captions.set_scene_words(&self.words) {
             self.rev += 1;
         }
-        let res = if self.interacting && self.draw_ms > 12.0 { 0.5 } else { 1.0 };
+        let res = if self.playing.is_some() {
+            match self.play_res {
+                PlayRes::Full => 1.0,
+                PlayRes::Half => 0.5,
+                PlayRes::Quarter => 0.25,
+                // a quarter once half-res frames take longer than a 30 fps frame has
+                PlayRes::Auto if self.stats.slow => 0.25,
+                PlayRes::Auto => 0.5,
+            }
+        } else if self.interacting && self.draw_ms > 12.0 {
+            0.5
+        } else {
+            1.0
+        };
         let key = (self.t, self.rev, res, self.camera_on);
         if self.drawn == Some(key) {
             return;
@@ -445,6 +518,24 @@ impl App {
         }
         if res == 1.0 {
             self.draw_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        }
+        self.last_draw_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if self.playing.is_some() {
+            self.stats.draws += 1;
+            self.stats.draw_ms += t0.elapsed().as_secs_f32() * 1000.0;
+            // the first video layer: which source frame it shows, and whether that's the one wanted
+            if let Some(it) = p.items.iter().find(|it| it.key.starts_with("baked|")) {
+                let shown = it.key.split('|').nth(2).and_then(|v| v.parse::<usize>().ok());
+                let layer = &self.scene.layers[it.layer];
+                if let (Some(shown), cutout_core::LayerKind::Baked(b)) = (shown, &layer.kind) {
+                    let want = Assets::baked_frame(b, layer, self.t, usize::MAX);
+                    self.stats.shown.push(shown);
+                    if shown != want {
+                        self.stats.dropped += 1;
+                        self.stats.dropped_total += 1;
+                    }
+                }
+            }
         }
         self.errors = errs;
         self.last_plan = Some(p);
@@ -546,13 +637,33 @@ fn style(ctx: &egui::Context) {
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(232, 140, 64);
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        log::info!(target: "cutout", "window closed: exiting (t = {:.2}s, playing: {})", self.t, self.playing.is_some());
+        log::logger().flush();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         if !self.in_gesture {
             self.pre = Some(self.scene.clone());
         }
         self.poll_disk();
         self.autosave();
         self.keyboard(ctx);
+        if self.autoplay && self.path.is_some() && self.playing.is_none() {
+            self.autoplay = false;
+            log::info!(target: "cutout", "autoplay: playing from {:.2}s", self.t);
+            self.toggle_play();
+        }
+        if let Some(q) = self.quit_at {
+            if Instant::now() >= q {
+                log::info!(target: "cutout", "CUTOUT_QUIT_AFTER reached: closing");
+                self.quit_at = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                ctx.request_repaint_after(q - Instant::now());
+            }
+        }
 
         if self.assets.collect() {
             self.drawn = None;
@@ -560,7 +671,29 @@ impl eframe::App for App {
         if self.assets.busy() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
+        let sync_t = Instant::now();
         audio::sync(self);
+        let sync_ms = sync_t.elapsed().as_secs_f32() * 1000.0;
+        if let Some(at) = self.proxy_scan {
+            let audio_settled = self.audio.as_ref().map_or(true, |a| a.has_samples() || a.error.is_some());
+            if audio_settled || at.elapsed() > Duration::from_secs(10) {
+                self.proxy_scan = None;
+                self.proxies.scan(&self.scene, &self.assets.root);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        }
+        if self.proxies.status().is_some() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // playing or not (playback can stop from the timeline too): video decoding and the audio follow
+        cutout_core::assets::set_playback(self.playing.is_some());
+        cutout_core::assets::set_use_proxies(self.use_proxies);
+        if self.playing.is_none() {
+            if let Some(a) = self.audio.as_ref().filter(|a| a.is_playing()) {
+                a.stop();
+            }
+        }
         if self.audio.as_ref().is_some_and(|a| a.busy()) {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -569,9 +702,15 @@ impl eframe::App for App {
 
         // playback clock: the audio device's position when there is audio
         if let Some((start, t0)) = self.playing {
+            let wall = t0 + start.elapsed().as_secs_f32();
             let mut t = match self.audio.as_ref().filter(|a| a.ready()) {
-                Some(a) => a.time(off),
-                None => t0 + start.elapsed().as_secs_f32(),
+                Some(a) if a.is_playing() => a.time(off),
+                Some(a) => {
+                    // the stream came up after play was pressed: it takes over the clock here
+                    a.play(wall, off);
+                    wall
+                }
+                None => wall,
             };
             if t >= self.scene.duration {
                 t = 0.0;
@@ -640,6 +779,19 @@ impl eframe::App for App {
         );
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         ctx.request_repaint_after(Duration::from_secs(1)); // disk polling
+        let took = frame_start.elapsed().as_secs_f32() * 1000.0;
+        if took > 250.0 {
+            log::warn!(target: "cutout::play", "slow UI frame: {took:.0} ms (audio sync {:.0} ms, stage draw {:.0} ms)", sync_ms, self.last_draw_ms);
+        }
+        if self.playing.is_some() {
+            self.stats.frames += 1;
+            self.stats.update_max_ms = self.stats.update_max_ms.max(frame_start.elapsed().as_secs_f32() * 1000.0);
+            let audio = match &self.audio {
+                Some(a) => a.describe(),
+                None => "no audio".into(),
+            };
+            self.stats.tick(self.t, || audio);
+        }
     }
 }
 
@@ -839,6 +991,7 @@ impl App {
                 None
             }
             None => {
+                self.stats.reset();
                 let t = if self.t >= self.scene.duration - 1e-3 { 0.0 } else { self.t };
                 if let Some(a) = self.audio.as_ref().filter(|a| a.ready()) {
                     a.play(t, off);

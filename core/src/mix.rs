@@ -430,6 +430,10 @@ fn d_bed_db() -> f32 {
 /// A layer's own sound (a video clip's audio), into the voice bus.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct LayerAudio {
+    /// Silence the clip's audio but keep its settings (a detached clip's
+    /// video is muted this way: its sound plays from the audio layer).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mute: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gain_db: f32,
     /// Linear fade at both cut edges, seconds.
@@ -452,13 +456,110 @@ fn d_clip_fade() -> f32 {
 }
 impl Default for LayerAudio {
     fn default() -> Self {
-        LayerAudio { gain_db: 0.0, fade: d_clip_fade(), fade_in: None, fade_out: None }
+        LayerAudio { mute: false, gain_db: 0.0, fade: d_clip_fade(), fade_in: None, fade_out: None }
+    }
+}
+
+/// Which bus an audio layer plays into.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Bus {
+    /// The voice bus, with the scene `audio` and video clip audio: high-pass,
+    /// levelling and loudnorm from `vo`, and the key the music ducks under.
+    #[default]
+    Vo,
+    /// With the sound effects: after the voice levelling (through loudnorm
+    /// with `loudnorm.sfx`), part of the duck key unless it is `"vo"`.
+    Sfx,
+    /// Next to the music bed: ducked with it under the voice when the
+    /// scene's `music` has a `duck`.
+    Music,
+}
+impl Bus {
+    pub const ALL: [Bus; 3] = [Bus::Vo, Bus::Sfx, Bus::Music];
+    pub fn label(&self) -> &'static str {
+        match self {
+            Bus::Vo => "Voice",
+            Bus::Sfx => "Sound effects",
+            Bus::Music => "Music",
+        }
+    }
+}
+
+/// An audio clip on the timeline (`"type": "audio"`): a sound file placed
+/// like a video layer (`in`/`out`, `start`, `speed`, `clips`, `loop` map
+/// scene time to the file the same way, see `media.rs`), with a keyframeable
+/// level, head and tail fades, and the bus it plays into.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AudioSpec {
+    pub path: String,
+    /// Seconds into the file (or the clip list) at the layer's `in` time.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start: f32,
+    /// Playback rate (tape speed: pitch follows).
+    #[serde(default = "d_one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+    /// Pieces of the file laid back to back, source seconds (as on video).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<crate::media::Clip>,
+    #[serde(default, skip_serializing_if = "is_false", rename = "loop")]
+    pub looped: bool,
+    #[serde(default)]
+    pub bus: Bus,
+    /// Level in dB (keyframeable).
+    #[serde(default = "zero_track", skip_serializing_if = "is_zero_track")]
+    pub gain_db: Track<f32>,
+    /// Fade in from the layer's `in`, seconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_in: f32,
+    /// Fade out to the layer's `out`, seconds.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_out: f32,
+    /// Short linear fades at every piece edge (each cut in `clips`, and the
+    /// clip's ends): one number, or `[in, out]`. Same as a video's `audio.fade`.
+    #[serde(default = "d_cut_fade", skip_serializing_if = "is_cut_fade")]
+    pub cut_fade: CutFade,
+}
+fn d_cut_fade() -> CutFade {
+    CutFade::Both(d_clip_fade())
+}
+fn is_cut_fade(c: &CutFade) -> bool {
+    *c == d_cut_fade()
+}
+
+/// One fade for both edges of each piece, or `[in, out]`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum CutFade {
+    Both(f32),
+    InOut([f32; 2]),
+}
+impl CutFade {
+    pub fn fades(&self) -> (f32, f32) {
+        match *self {
+            CutFade::Both(f) => (f, f),
+            CutFade::InOut([a, b]) => (a, b),
+        }
+    }
+    /// One number while they match, two once they differ.
+    pub fn from_fades(fi: f32, fo: f32) -> CutFade {
+        if fi == fo {
+            CutFade::Both(fi)
+        } else {
+            CutFade::InOut([fi, fo])
+        }
+    }
+}
+
+impl AudioSpec {
+    pub fn new(path: String, bus: Bus) -> AudioSpec {
+        AudioSpec { path, start: 0.0, speed: 1.0, clips: vec![], looped: false, bus, gain_db: zero_track(), fade_in: 0.0, fade_out: 0.0, cut_fade: d_cut_fade() }
     }
 }
 
 /// Does the scene use the mixer? If not, `cutout render` muxes `audio` the old way.
 pub fn uses_mix(s: &Scene) -> bool {
-    !s.sounds.is_empty() || s.music.is_some() || s.vo.is_some() || s.master.is_some() || s.bed.is_some() || s.layers.iter().any(|l| l.audio.is_some())
+    !s.sounds.is_empty() || s.music.is_some() || s.vo.is_some() || s.master.is_some() || s.bed.is_some() || s.layers.iter().any(|l| l.audio.is_some() || matches!(l.kind, LayerKind::Audio(_)))
 }
 
 // ---------------------------------------------------------------- decoding
@@ -655,6 +756,33 @@ fn place_rate(l: &mut [f64], r: &mut [f64], src: &[f32], src_from: f64, rate: f6
     }
 }
 
+/// Add a file-playing layer's audio into l/r through its time mapping
+/// (`source_spans`: clip list, speed, in/out), one linear piece per span with
+/// its own edge fades. Returns the output sample where the last piece ends.
+#[allow(clippy::too_many_arguments)]
+fn place_spans(l: &mut [f64], r: &mut [f64], layer: &crate::scene::Layer, duration: f32, src: &[f32], pts: Option<&PtsMap>, fade: (usize, usize), g: f64, warnings: &mut Vec<String>) -> usize {
+    let n = l.len();
+    let at_src = |t: f64| pts.map_or(t * SRF, |m| m.index(t, SRF));
+    let mut end = 0usize;
+    for sp in layer.source_spans(layer.t_in, layer.end(duration)) {
+        if sp.rate <= 0.0 {
+            warnings.push(format!("{}: audio can't play at speed {}", layer.id, sp.rate));
+            break;
+        }
+        let at = (sp.t0 * SRF).round() as i64;
+        let len = ((sp.t1 * SRF).round() - (sp.t0 * SRF).round()).max(0.0) as usize;
+        if (sp.rate - 1.0).abs() < 1e-6 {
+            // the source sample a cut starts on is truncated, like draft_reel's int(s * SR) (edit.py's
+            // millisecond cuts are whole samples either way); the micro-epsilon absorbs float noise
+            place(l, r, src, (at_src(sp.src) + 1e-6).floor() as i64, at, len, fade, g);
+        } else {
+            place_rate(l, r, src, at_src(sp.src), sp.rate, at, len, fade, g);
+        }
+        end = end.max((at.max(0) as usize + len).min(n));
+    }
+    end
+}
+
 /// Mix the scene's soundtrack. `root` resolves relative paths.
 pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
     let resolve = |p: &str| -> PathBuf {
@@ -684,9 +812,71 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
             Err(e) => warnings.push(format!("audio: {e:#}")),
         }
     }
+    // the sound-effects bus (stereo: audio layers on it keep their image; sounds are centered)
+    let (mut sl, mut sr) = (vec![0.0f64; n], vec![0.0f64; n]);
+    // audio layers on the music bus, ducked with the bed below
+    let mut music_clips: Option<(Vec<f64>, Vec<f64>)> = None;
     for layer in &scene.layers {
-        let Some(la) = &layer.audio else { continue };
         if layer.hidden {
+            continue;
+        }
+        if let LayerKind::Audio(a) = &layer.kind {
+            let p = resolve(&a.path);
+            let src = match decode_file(cache, &p) {
+                Ok(v) => v,
+                Err(e) => {
+                    warnings.push(format!("{}: {e:#}", layer.id));
+                    continue;
+                }
+            };
+            let pts = match pts_map(cache, &p) {
+                Ok(m) => m,
+                Err(e) => {
+                    warnings.push(format!("{}: {e:#}", layer.id));
+                    None
+                }
+            };
+            let (fi, fo) = a.cut_fade.fades();
+            let fade = ((fi.max(0.0) as f64 * SRF) as usize, (fo.max(0.0) as f64 * SRF) as usize);
+            let (bl, br) = match a.bus {
+                Bus::Vo => (&mut vl, &mut vr),
+                Bus::Sfx => (&mut sl, &mut sr),
+                Bus::Music => {
+                    let mc = music_clips.get_or_insert_with(|| (vec![0.0; n], vec![0.0; n]));
+                    (&mut mc.0, &mut mc.1)
+                }
+            };
+            let plain = !a.gain_db.is_animated() && !a.gain_db.has_expr() && a.fade_in <= 0.0 && a.fade_out <= 0.0;
+            let end = if plain {
+                // a constant level: exactly what the same video clip's audio would add
+                place_spans(bl, br, layer, scene.duration, &src, pts.as_deref(), fade, undb(a.gain_db.keys[0].v as f64), &mut warnings)
+            } else {
+                let (mut tl, mut tr) = (vec![0.0f64; n], vec![0.0f64; n]);
+                let end = place_spans(&mut tl, &mut tr, layer, scene.duration, &src, pts.as_deref(), fade, 1.0, &mut warnings);
+                let (t0, t1) = (layer.t_in as f64, layer.end(scene.duration) as f64);
+                let a0 = ((t0 * SRF).round().max(0.0) as usize).min(n);
+                for i in a0..end {
+                    let t = i as f64 / SRF;
+                    let mut g = undb(a.gain_db.eval(t as f32) as f64);
+                    if a.fade_in > 0.0 {
+                        g *= ((t - t0) / a.fade_in as f64).clamp(0.0, 1.0);
+                    }
+                    if a.fade_out > 0.0 {
+                        g *= ((t1 - t) / a.fade_out as f64).clamp(0.0, 1.0);
+                    }
+                    bl[i] += tl[i] * g;
+                    br[i] += tr[i] * g;
+                }
+                end
+            };
+            if a.bus == Bus::Vo {
+                vo_end = vo_end.max(end);
+                stats.voice = true;
+            }
+            continue;
+        }
+        let Some(la) = &layer.audio else { continue };
+        if la.mute {
             continue;
         }
         let LayerKind::Baked(b) = &layer.kind else {
@@ -718,23 +908,8 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
                         None
                     }
                 };
-                let at_src = |t: f64| pts.as_ref().map_or(t * SRF, |m| m.index(t, SRF));
-                for sp in layer.source_spans(layer.t_in, layer.end(scene.duration)) {
-                    if sp.rate <= 0.0 {
-                        warnings.push(format!("{}: audio can't play at speed {}", layer.id, sp.rate));
-                        break;
-                    }
-                    let at = (sp.t0 * SRF).round() as i64;
-                    let len = ((sp.t1 * SRF).round() - (sp.t0 * SRF).round()).max(0.0) as usize;
-                    if (sp.rate - 1.0).abs() < 1e-6 {
-                        // the source sample a cut starts on is truncated, like draft_reel's int(s * SR) (edit.py's
-                        // millisecond cuts are whole samples either way); the micro-epsilon absorbs float noise
-                        place(&mut vl, &mut vr, &src, (at_src(sp.src) + 1e-6).floor() as i64, at, len, fade, g);
-                    } else {
-                        place_rate(&mut vl, &mut vr, &src, at_src(sp.src), sp.rate, at, len, fade, g);
-                    }
-                    vo_end = vo_end.max((at.max(0) as usize + len).min(n));
-                }
+                let end = place_spans(&mut vl, &mut vr, layer, scene.duration, &src, pts.as_deref(), fade, g, &mut warnings);
+                vo_end = vo_end.max(end);
                 stats.voice = true;
             }
             Err(e) => warnings.push(format!("{}: {e:#}", layer.id)),
@@ -770,7 +945,6 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
     }
 
     // ---- sound effects (mono, centered)
-    let mut sfx = vec![0.0f64; n];
     for s in &scene.sounds {
         let src = match decode_file(cache, &resolve(&s.path)) {
             Ok(v) => v,
@@ -804,7 +978,8 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
         for (j, v) in a.iter().enumerate() {
             let o = st + j as i64;
             if o >= 0 && (o as usize) < n {
-                sfx[o as usize] += v;
+                sl[o as usize] += v;
+                sr[o as usize] += v;
             }
         }
     }
@@ -815,10 +990,10 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
         if ln.sfx {
             // draft_reel wrote voice + SFX to a 16-bit WAV before loudnorm: they clip at full scale
             for i in 0..n {
-                vl[i] = (vl[i] + sfx[i]).clamp(-1.0, 1.0);
-                vr[i] = (vr[i] + sfx[i]).clamp(-1.0, 1.0);
+                vl[i] = (vl[i] + sl[i]).clamp(-1.0, 1.0);
+                vr[i] = (vr[i] + sr[i]).clamp(-1.0, 1.0);
             }
-            sfx.iter_mut().for_each(|v| *v = 0.0);
+            sl.iter_mut().chain(sr.iter_mut()).for_each(|v| *v = 0.0);
         }
         if end > 0 {
             let p = loudnorm::Params { i: ln.i as f64, lra: ln.lra as f64, tp: ln.tp as f64 };
@@ -829,14 +1004,16 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
     }
 
     // centered voice + SFX
-    let (mut l, mut r): (Vec<f64>, Vec<f64>) = ((0..n).map(|i| vl[i] + sfx[i]).collect(), (0..n).map(|i| vr[i] + sfx[i]).collect());
+    let (mut l, mut r): (Vec<f64>, Vec<f64>) = ((0..n).map(|i| vl[i] + sl[i]).collect(), (0..n).map(|i| vr[i] + sr[i]).collect());
     let key_sfx = scene.music.as_ref().and_then(|m| m.duck.as_ref()).is_none_or(|d| d.key == DuckKey::VoSfx);
-    let center_mono: Vec<f64> = (0..n).map(|i| 0.5 * (vl[i] + vr[i]) + if key_sfx { sfx[i] } else { 0.0 }).collect();
-    drop((vl, vr, sfx));
+    // (sounds alone are centered: 0.5 * (x + x) is x exactly)
+    let center_mono: Vec<f64> = (0..n).map(|i| 0.5 * (vl[i] + vr[i]) + if key_sfx { 0.5 * (sl[i] + sr[i]) } else { 0.0 }).collect();
+    drop((vl, vr, sl, sr));
 
     // ---- music
+    let mut duck_db: Option<Vec<f64>> = None;
     if let Some(m) = &scene.music {
-        match music_bus(m, &resolve(&m.path), &center_mono, stats.voice, n, cache, &mut stats) {
+        match music_bus(m, &resolve(&m.path), &center_mono, stats.voice, n, cache, &mut stats, &mut duck_db) {
             Ok((ml, mr)) => {
                 for i in 0..n {
                     l[i] += ml[i];
@@ -844,6 +1021,14 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
                 }
             }
             Err(e) => warnings.push(format!("music: {e:#}")),
+        }
+    }
+    // music-bus audio layers: ducked as the bed is (its duck depth, not its level calibration)
+    if let Some((cl, cr)) = music_clips {
+        for i in 0..n {
+            let g = duck_db.as_ref().map_or(1.0, |d| undb(d[i]));
+            l[i] += cl[i] * g;
+            r[i] += cr[i] * g;
         }
     }
 
@@ -893,7 +1078,9 @@ pub fn mix(scene: &Scene, root: &Path, cache: &Cache) -> Result<Mixed> {
 }
 
 /// The music bus, stereo, already ducked, levelled and faded.
-fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, cache: &Cache, stats: &mut Stats) -> Result<(Vec<f64>, Vec<f64>)> {
+/// `duck_out` gets the duck's dip in dB per sample (for music-bus audio layers).
+#[allow(clippy::too_many_arguments)]
+fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, cache: &Cache, stats: &mut Stats, duck_out: &mut Option<Vec<f64>>) -> Result<(Vec<f64>, Vec<f64>)> {
     if !path.is_file() {
         bail!("{} not found", path.display());
     }
@@ -1030,6 +1217,7 @@ fn music_bus(m: &Music, path: &Path, center: &[f64], has_voice: bool, n: usize, 
         for i in 0..n {
             gain_db[i] = base - dk.depth_db as f64 * vo_env[i];
         }
+        *duck_out = Some(vo_env.iter().map(|e| -(dk.depth_db as f64) * e).collect());
         speech_mask = has_mask.then_some(mask);
     } else {
         ml = full_l.clone();
@@ -1279,7 +1467,7 @@ pub fn check(scene: &Scene, root: &Path) -> (Vec<String>, Vec<String>) {
                 errs.push(format!("vo.normalize.loudnorm: need I in -70..-5, TP in -9..0, LRA in 1..50 (got {}, {}, {})", ln.i, ln.tp, ln.lra));
             }
         }
-        if scene.audio.is_none() && !scene.layers.iter().any(|l| l.audio.is_some()) {
+        if scene.audio.is_none() && !scene.layers.iter().any(|l| l.audio.is_some() || matches!(&l.kind, LayerKind::Audio(a) if a.bus == Bus::Vo)) {
             warns.push("vo is set but there's no voice: no scene audio and no layer audio".into());
         }
     }
@@ -1294,6 +1482,29 @@ pub fn check(scene: &Scene, root: &Path) -> (Vec<String>, Vec<String>) {
         }
     }
     for l in &scene.layers {
+        if let LayerKind::Audio(a) = &l.kind {
+            // a missing file is reported by `Assets::missing`
+            if !(a.speed > 0.0) {
+                errs.push(format!("{}: speed must be above 0 (got {})", l.id, a.speed));
+            }
+            for (k, c) in a.clips.iter().enumerate() {
+                if c.e <= c.s {
+                    errs.push(format!("{}: clip {} ends ({:.3}) before it starts ({:.3})", l.id, k + 1, c.e, c.s));
+                }
+            }
+            let (fi, fo) = a.cut_fade.fades();
+            if a.fade_in < 0.0 || a.fade_out < 0.0 || fi < 0.0 || fo < 0.0 {
+                errs.push(format!("{}: fades must be positive", l.id));
+            }
+            if a.bus == Bus::Music && scene.music.as_ref().map_or(true, |m| m.duck.is_none()) {
+                warns.push(format!("{}: on the music bus with no music duck, it plays at its own level", l.id));
+            }
+        }
+        if let Some(k) = &l.link {
+            if scene.layers.iter().filter(|o| o.link.as_ref() == Some(k)).count() < 2 {
+                warns.push(format!("{}: link \"{k}\" has no other clip", l.id));
+            }
+        }
         if l.audio.is_some() && !matches!(&l.kind, LayerKind::Baked(b) if !root.join(&b.path).is_dir() && !Path::new(&b.path).is_dir()) {
             warns.push(format!("{}: audio only plays from video-file layers", l.id));
         }
@@ -1391,5 +1602,66 @@ mod tests {
         assert!((at(1.75) - 5.5).abs() < 1e-3, "{}", at(1.75));
         // speed 2: 0.1 s of scene is 0.2 s of source
         assert!((at(1.35) - at(1.25) - 0.2).abs() < 1e-3);
+    }
+
+    fn ramp_cache() -> Cache {
+        let secs = 10.0;
+        let src: Vec<f32> = (0..(secs * SRF) as usize).flat_map(|i| [(i as f64 / SRF * 0.001) as f32; 2]).collect();
+        let cache = Cache::new();
+        cache.map.lock().unwrap().insert("file:/nonexistent/ramp.wav".into(), Arc::new(src));
+        // no ffprobe for the fake file: its timestamps don't jump
+        cache.pts.lock().unwrap().insert(PathBuf::from("/nonexistent/ramp.wav"), None);
+        cache
+    }
+
+    /// A detached audio layer mixes exactly as the video's own audio did.
+    #[test]
+    fn detached_audio_is_sample_identical() {
+        let cache = ramp_cache();
+        let mut s: Scene = serde_json::from_str(
+            r#"{"duration": 4, "vo": {}, "sounds": [], "layers": [{"id": "v", "type": "baked", "path": "/nonexistent/ramp.wav", "fps": 30,
+                "in": 0.5, "out": 3.2, "speed": 1.0, "start": 0.25, "clips": [[2, 3], [5, 6.5]], "audio": {"gain_db": -2, "fade_in": 0.01}}]}"#,
+        )
+        .unwrap();
+        let before = mix(&s, Path::new("/"), &cache).unwrap().samples;
+        crate::link::detach_audio(&mut s, Path::new("/"), 0).unwrap();
+        assert!(matches!(s.layers[1].kind, LayerKind::Audio(_)));
+        let after = mix(&s, Path::new("/"), &cache).unwrap().samples;
+        assert!(before.iter().any(|v| v.abs() > 1e-4));
+        assert_eq!(before, after);
+        // the video alone is muted now; the audio layer alone carries it
+        s.layers[1].hidden = true;
+        let silent = mix(&s, Path::new("/"), &cache).unwrap().samples;
+        assert!(silent.iter().all(|v| v.abs() < 1e-9));
+    }
+
+    #[test]
+    fn audio_layer_gain_fades_and_buses() {
+        let cache = ramp_cache();
+        let s: Scene = serde_json::from_str(
+            r#"{"duration": 4, "layers": [{"id": "a", "type": "audio", "path": "/nonexistent/ramp.wav", "bus": "sfx", "in": 1, "out": 3, "start": 2,
+                "gain_db": [{"t": 1, "v": 0}, {"t": 3, "v": -20}], "fade_in": 0.5, "cut_fade": 0}]}"#,
+        )
+        .unwrap();
+        assert!(uses_mix(&s));
+        let m = mix(&s, Path::new("/"), &cache).unwrap();
+        let at = |t: f64| m.samples[(t * SRF) as usize * 2] as f64 / 0.001;
+        assert!(at(0.9).abs() < 1e-6 && at(3.1).abs() < 1e-6);
+        // t = 1.25: source 2.25, half way up the fade, gain -2.5 dB
+        assert!((at(1.25) - 2.25 * 0.5 * undb(-2.5)).abs() < 2e-3, "{}", at(1.25));
+        // t = 2: source 3, -10 dB
+        assert!((at(2.0) - 3.0 * undb(-10.0)).abs() < 2e-3, "{}", at(2.0));
+        // round trip keeps the fields; defaults stay off the page
+        let j = serde_json::to_string(&s.layers[0]).unwrap();
+        assert!(j.contains("\"bus\":\"sfx\"") && j.contains("\"cut_fade\":0.0") && !j.contains("speed"), "{j}");
+        let back: crate::scene::Layer = serde_json::from_str(&j).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&s.layers[0]).unwrap());
+        // the music bus without a bed plays at its own level; with "vo" it goes through vo processing
+        let mut s2 = s.clone();
+        if let LayerKind::Audio(a) = &mut s2.layers[0].kind {
+            a.bus = Bus::Music;
+        }
+        let m2 = mix(&s2, Path::new("/"), &cache).unwrap();
+        assert_eq!(m.samples, m2.samples);
     }
 }

@@ -302,6 +302,10 @@ pub struct Layer {
     /// Travel along a path (motes, comets): replaces the position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<crate::fx::Follow>,
+    /// Clips sharing a link id move, trim and split together on the timeline
+    /// (a video and its detached audio, see `link`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     /// Fields this build doesn't know (notes, tool metadata), kept as written.
     #[serde(flatten, skip_serializing)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -310,7 +314,7 @@ pub struct Layer {
 /// Layer fields at the top level (not the kind's).
 const LAYER_FIELDS: &[&str] = &[
     "id", "transform", "in", "out", "sticker", "shadow", "grade", "blend", "glow", "wobble", "shake", "perspective", "edge_shade", "hidden", "locked", "track", "group", "audio", "effects", "mask", "matte", "repeat", "sampling",
-    "parent", "grade_before_sticker", "follow", "type",
+    "parent", "grade_before_sticker", "follow", "link", "type",
 ];
 
 impl<'de> Deserialize<'de> for Layer {
@@ -385,6 +389,7 @@ impl Layer {
             LayerKind::Adjustment(_) => "adjustment",
             LayerKind::Group(_) => "group",
             LayerKind::Shader(_) => "shader",
+            LayerKind::Audio(_) => "audio",
         }
     }
 }
@@ -408,6 +413,8 @@ pub enum LayerKind {
     Group(crate::fx::GroupSpec),
     /// A picture drawn by custom WGSL (see `shader`).
     Shader(crate::shader::ShaderSpec),
+    /// A sound clip: no picture, mixed into a bus (see `mix::AudioSpec`).
+    Audio(crate::mix::AudioSpec),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
