@@ -29,43 +29,45 @@ pub struct Progress {
 pub struct Proxies {
     pub progress: Arc<Mutex<Progress>>,
     /// Sources already handed to a builder (this session).
-    seen: HashSet<PathBuf>,
+    seen: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Proxies {
-    /// Find the scene's videos and start making the proxies that don't exist yet.
+    /// Find the scene's videos and start making the proxies that don't exist
+    /// yet, all on a thread of its own: finding them reads every comp's scene
+    /// file (iblis: ~0.6 s), which would stall the first seconds of playback.
     pub fn scan(&mut self, scene: &Scene, root: &Path) {
-        let mut videos = vec![];
-        let mut stack = vec![];
-        collect(scene, root, &mut videos, &mut stack);
-        let dir = root.join("renders/proxies");
-        let mut todo = vec![];
-        for v in videos {
-            if !self.seen.insert(v.clone()) {
-                continue;
-            }
-            let out = dir.join(format!("{}.mov", key(&v)));
-            if out.is_file() {
-                cutout_core::assets::register_proxy(&v, &out);
-            } else {
-                todo.push((v, out));
-            }
-        }
-        if todo.is_empty() {
-            return;
-        }
-        let _ = std::fs::create_dir_all(&dir);
-        {
-            let mut p = self.progress.lock().unwrap();
-            if p.done == p.total {
-                *p = Progress::default();
-            }
-            p.total += todo.len();
-        }
-        let prog = self.progress.clone();
+        let (scene, root) = (scene.clone(), root.to_path_buf());
+        let (seen, prog) = (self.seen.clone(), self.progress.clone());
         std::thread::Builder::new()
             .name("cutout-proxies".into())
             .spawn(move || {
+                let mut videos = vec![];
+                collect(&scene, &root, &mut videos, &mut vec![]);
+                let dir = root.join("renders/proxies");
+                let mut todo = vec![];
+                for v in videos {
+                    if !seen.lock().unwrap().insert(v.clone()) {
+                        continue;
+                    }
+                    let out = dir.join(format!("{}.mov", key(&v)));
+                    if out.is_file() {
+                        cutout_core::assets::register_proxy(&v, &out);
+                    } else {
+                        todo.push((v, out));
+                    }
+                }
+                if todo.is_empty() {
+                    return;
+                }
+                let _ = std::fs::create_dir_all(&dir);
+                {
+                    let mut p = prog.lock().unwrap();
+                    if p.done == p.total {
+                        *p = Progress::default();
+                    }
+                    p.total += todo.len();
+                }
                 for (src, out) in todo {
                     let name = src.file_name().map_or(String::new(), |n| n.to_string_lossy().to_string());
                     prog.lock().unwrap().current = Some((name.clone(), 0.0));

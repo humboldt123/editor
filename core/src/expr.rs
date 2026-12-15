@@ -276,11 +276,6 @@ const FUNCS: &[(&str, Func, usize, usize)] = &[
     ("sample", Func::Sample, 3, 3),
 ];
 
-/// Function names, for docs and the editor's help.
-pub fn func_names() -> impl Iterator<Item = &'static str> {
-    FUNCS.iter().map(|f| f.0)
-}
-
 #[derive(Clone, Debug)]
 enum Node {
     Num(f64),

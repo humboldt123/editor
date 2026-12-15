@@ -490,7 +490,7 @@ impl Assets {
     pub(super) fn baked_id(&self, s: &BakedSpec, layer: &Layer, t: f32) -> Result<(String, usize)> {
         let path = self.resolve(&s.path);
         if path.is_dir() {
-            let seq = self.sequence(&path, s.fps)?;
+            let seq = self.sequence(&path)?;
             let i = Self::baked_frame(s, layer, t, seq.len());
             return Ok((seq[i].display().to_string(), i));
         }
@@ -529,7 +529,7 @@ impl Assets {
                 // the editor decodes on a worker; the layer keeps its last frame meanwhile
                 if video().lock().unwrap().inflight.insert(fk.clone()) {
                     let arrived = self.arrived.clone();
-                    let (busy, marker) = (self.extracting.clone(), PathBuf::from(format!("{}#{i}", path.display())));
+                    let (busy, marker) = (self.decoding.clone(), PathBuf::from(format!("{}#{i}", path.display())));
                     busy.lock().unwrap().insert(marker.clone());
                     let n = sinfo.n;
                     let fk2 = fk.clone();
@@ -565,7 +565,7 @@ impl Assets {
     pub(super) fn baked_image(&self, s: &BakedSpec, layer: &Layer, t: f32) -> Result<(Arc<RgbaImage>, f32)> {
         let path = self.resolve(&s.path);
         if path.is_dir() {
-            let seq = self.sequence(&path, s.fps)?;
+            let seq = self.sequence(&path)?;
             let i = Self::baked_frame(s, layer, t, seq.len());
             return Ok((self.source(&seq[i])?, 1.0));
         }

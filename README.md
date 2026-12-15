@@ -692,6 +692,19 @@ Procedural flame (a shader; `height` and the tip `color`):
 - **Cover art:** the music's cover shows in the audio row's header and in the
   inspector (Audio and Music): the picture embedded in the file, else an
   image with the same name next to it, else a colored placeholder.
+- **Playback** runs on the audio device's clock (the wall clock until the
+  output stream, opened on its own thread, is up) and draws the stage at
+  half size (Auto; a quarter when half can't keep up). Frames that only go by once take cheaper routes to the
+  same look: shapes are rasterized over just what they cover, text rebuilt
+  as it plays (typing, counters) is laid out at the size shown, and effects
+  that change nothing at that moment (a beat flash between beats) are
+  skipped, so an adjustment layer doesn't re-render the frame on the CPU.
+  Paused and scrubbed frames, stills and renders never take them. Videos
+  play from low-res proxies (`renders/proxies/`, made in the background).
+  `CUTOUT_AUTOPLAY=1 CUTOUT_QUIT_AFTER=20 cutout-editor scene.json` plays and
+  quits by itself; the log (`~/Library/Logs/cutout-editor.log`) has a line per
+  second of playback, and `CUTOUT_PROFILE=1` adds where each second's stage
+  draws went (plan, texture builds by layer, draw).
 - **Export** renders the current state with audio to `renders/cutout/<name>.mp4`.
 - **Claude panel (⌘J):** runs `claude -p` in the project root on the open
   scene, resuming one session per scene

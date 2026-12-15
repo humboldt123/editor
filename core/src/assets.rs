@@ -26,12 +26,13 @@ pub struct Assets {
     tick: u64,
     /// Texture memory to keep before evicting least-recently-used ones.
     pub budget_bytes: usize,
-    /// Editor mode: slow work (image textures, video frame extraction) runs on
+    /// Editor mode: slow work (image textures, decoding paused video frames) runs on
     /// worker threads and the layer keeps its previous texture until it's done.
     pub background: bool,
     pending: Shared<HashSet<String>>,
     arrived: Shared<Vec<(String, std::result::Result<Tex, String>)>>,
-    extracting: Shared<HashSet<PathBuf>>,
+    /// Paused video frames being decoded (the editor keeps repainting meanwhile).
+    decoding: Shared<HashSet<PathBuf>>,
     failed: HashMap<String, String>,
     /// Last texture shown per layer id, shown while a new one builds.
     stale: HashMap<String, (String, Arc<Tex>)>,
@@ -45,7 +46,7 @@ pub struct Assets {
     pub(crate) loading: u32,
 }
 
-/// Returned (inside anyhow) while a video's frames are still being extracted.
+/// Returned (inside anyhow) while a texture's source (a video frame) is still loading.
 #[derive(Debug)]
 pub struct Pending;
 impl std::fmt::Display for Pending {
@@ -81,7 +82,7 @@ impl Assets {
             background: false,
             pending: Default::default(),
             arrived: Default::default(),
-            extracting: Default::default(),
+            decoding: Default::default(),
             failed: HashMap::new(),
             stale: HashMap::new(),
             fresh: false,
@@ -100,9 +101,15 @@ impl Assets {
         w
     }
 
+    /// Editor playback: frames go by once, so the picture may take cheaper
+    /// routes to the same look (paused frames and renders never do).
+    pub fn preview(&self) -> bool {
+        self.background && media_assets::playback()
+    }
+
     /// Is background work still running? (The editor keeps repainting while so.)
     pub fn busy(&self) -> bool {
-        !self.pending.lock().unwrap().is_empty() || !self.extracting.lock().unwrap().is_empty() || self.comps_busy()
+        !self.pending.lock().unwrap().is_empty() || !self.decoding.lock().unwrap().is_empty() || self.comps_busy()
     }
 
     /// Take finished background builds into the cache. True when anything new
@@ -114,7 +121,7 @@ impl Assets {
         let done: Vec<_> = std::mem::take(&mut *self.arrived.lock().unwrap());
         for (k, r) in done {
             if k.is_empty() {
-                // a video finished extracting
+                // a video frame was decoded
                 self.fresh = true;
                 continue;
             }
@@ -167,14 +174,6 @@ impl Assets {
         Ok(img)
     }
 
-    /// Decode a set of images on worker threads (the editor calls this before first draw).
-    pub fn preload(&self, paths: &[PathBuf]) {
-        use rayon::prelude::*;
-        paths.par_iter().for_each(|p| {
-            let _ = self.source(p);
-        });
-    }
-
     pub fn font(&self, name: &str) -> Result<ab_glyph::FontArc> {
         if let Some(f) = self.fonts.lock().unwrap().get(name) {
             return Ok(f.clone());
@@ -190,37 +189,14 @@ impl Assets {
         Ok(f)
     }
 
-    /// Frames of a baked layer: a folder of PNGs, or a video file whose
-    /// frames are extracted once (at the layer's fps, alpha kept) into
-    /// renders/cache/baked/.
-    pub fn sequence(&self, path: &Path, fps: f32) -> Result<Arc<Vec<PathBuf>>> {
-        let key = PathBuf::from(format!("{}@{fps}", path.display()));
+    /// Frames of a baked layer that is a folder of PNGs, in name order.
+    /// (Video files are decoded on demand; see media_assets.)
+    pub(crate) fn sequence(&self, dir: &Path) -> Result<Arc<Vec<PathBuf>>> {
         let mut seqs = self.seqs.lock().unwrap();
-        if let Some(s) = seqs.get(&key) {
+        if let Some(s) = seqs.get(dir) {
             return Ok(s.clone());
         }
-        let dir = if path.is_dir() {
-            path.to_path_buf()
-        } else if path.is_file() {
-            if self.background && !self.extracted(path, fps)?.is_dir() {
-                let ex = self.extracting.clone();
-                if ex.lock().unwrap().insert(path.to_path_buf()) {
-                    let w = self.worker();
-                    let (p, fresh_flag) = (path.to_path_buf(), self.arrived.clone());
-                    std::thread::spawn(move || {
-                        let _ = w.extract_video(&p, fps);
-                        ex.lock().unwrap().remove(&p);
-                        // an empty arrival makes collect() report a change
-                        fresh_flag.lock().unwrap().push((String::new(), Err(String::new())));
-                    });
-                }
-                return Err(anyhow::Error::new(Pending));
-            }
-            self.extract_video(path, fps)?
-        } else {
-            return Err(anyhow!("baked frames not found: {}", path.display()));
-        };
-        let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("png")))
             .collect();
@@ -229,48 +205,8 @@ impl Assets {
             return Err(anyhow!("no PNG frames in {}", dir.display()));
         }
         let v = Arc::new(v);
-        seqs.insert(key, v.clone());
+        seqs.insert(dir.to_path_buf(), v.clone());
         Ok(v)
-    }
-
-    /// Where a video's frames go (whether or not they're there yet).
-    fn extracted(&self, path: &Path, fps: f32) -> Result<PathBuf> {
-        use std::hash::{Hash, Hasher};
-        let meta = std::fs::metadata(path)?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        path.hash(&mut h);
-        meta.len().hash(&mut h);
-        meta.modified().ok().hash(&mut h);
-        fps.to_bits().hash(&mut h);
-        let stem = path.file_stem().map_or("video".into(), |s| s.to_string_lossy().to_string());
-        Ok(self.root.join("renders/cache/baked").join(format!("{stem}_{:012x}", h.finish() & 0xffff_ffff_ffff)))
-    }
-
-    fn extract_video(&self, path: &Path, fps: f32) -> Result<PathBuf> {
-        let dir = self.extracted(path, fps)?;
-        if dir.is_dir() {
-            return Ok(dir);
-        }
-        self.extract_into(path, fps, dir)
-    }
-
-    fn extract_into(&self, path: &Path, fps: f32, dir: PathBuf) -> Result<PathBuf> {
-        let tmp = dir.with_extension("partial");
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp)?;
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-i"])
-            .arg(path)
-            .args(["-vf", &format!("fps={fps}"), "-pix_fmt", "rgba"])
-            .arg(tmp.join("%05d.png"))
-            .output()
-            .map_err(|e| anyhow!("ffmpeg: {e}"))?;
-        if !out.status.success() {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(anyhow!("ffmpeg could not read {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim()));
-        }
-        std::fs::rename(&tmp, &dir)?;
-        Ok(dir)
     }
 
     /// Text after substituting the layer's counter at time t.
@@ -359,7 +295,7 @@ impl Assets {
                 let (frame, i) = self.baked_id(s, layer, t)?;
                 format!("baked|{frame}|{i}|{style}")
             }
-            LayerKind::Shape(s) => format!("shape|{}|{style}", serde_json::to_string(&s.at(t))?),
+            LayerKind::Shape(s) => format!("shape|{}|{style}{}", serde_json::to_string(&s.at(t))?, if self.tight_shape(layer) { "|tight" } else { "" }),
             LayerKind::Shader(s) => {
                 let (code, u) = self.shader_at(layer, s, t)?;
                 format!("shader|{:016x}|{}|{style}", crate::comp::str_hash(&code), u.key())
@@ -601,13 +537,25 @@ impl Assets {
                 }))
             }
             LayerKind::Shape(s) => {
-                let (img, origin) = crate::shape::rasterize(&s.at(t)).ok_or_else(|| anyhow!("shape too large"))?;
+                let (img, origin) = crate::shape::rasterize(&s.at(t), self.tight_shape(layer)).ok_or_else(|| anyhow!("shape too large"))?;
                 Ok(Self::finish_t(layer, img, origin, s.box_size_at(t), t))
             }
             LayerKind::Captions(_) => Err(anyhow!("captions are built by captions::layer_tex")),
             LayerKind::Comp(_) => Err(anyhow!("comp layers are drawn from their scene's plan")),
             LayerKind::Adjustment(_) | LayerKind::Group(_) | LayerKind::Audio(_) => Err(anyhow!("{} layers have no picture of their own", layer.type_name())),
         }
+    }
+
+    /// The layer's texture at 1 texture px per layer px is cached already.
+    pub(crate) fn has_full_tex(&self, layer: &Layer, t: f32) -> bool {
+        with_raster_k(1.0, || self.key_for(layer, t)).is_ok_and(|k| self.texs.contains_key(&k))
+    }
+
+    /// In playback a shape is rasterized over just what it covers, not its whole
+    /// box (a line drawn across a canvas-sized box is a few px wide; animated,
+    /// it's rebuilt and uploaded every frame). Effects measure the box, so not with those.
+    fn tight_shape(&self, layer: &Layer) -> bool {
+        self.preview() && !crate::plan::needs_fx(layer)
     }
 
     /// A shader layer's code and uniforms at t.

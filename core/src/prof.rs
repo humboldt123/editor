@@ -96,3 +96,14 @@ pub fn report(frames: usize) -> String {
     }
     out.join("\n")
 }
+
+/// `report`, then start over (the editor logs one per second of playback).
+pub fn take_report(frames: usize) -> String {
+    let r = report(frames);
+    for i in 0..N {
+        ACC[i].store(0, Ordering::Relaxed);
+        COUNT[i].store(0, Ordering::Relaxed);
+    }
+    static_named().lock().unwrap().clear();
+    r
+}

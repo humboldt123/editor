@@ -527,10 +527,13 @@ impl App {
         }
         let t0 = Instant::now();
         let mut errs = vec![];
-        let p = plan::build_opts(&self.scene, &mut self.assets, self.t, res, self.camera_on, &mut errs);
-        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        let resized = self.gpu.draw(&p, &mut enc);
-        self.gpu.queue.submit([enc.finish()]);
+        let p = cutout_core::prof::time(cutout_core::prof::Stage::Plan, || plan::build_opts(&self.scene, &mut self.assets, self.t, res, self.camera_on, &mut errs));
+        let resized = cutout_core::prof::time(cutout_core::prof::Stage::Draw, || {
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            let resized = self.gpu.draw(&p, &mut enc);
+            self.gpu.queue.submit([enc.finish()]);
+            resized
+        });
         if resized || self.tex_id.is_none() {
             let view = &self.gpu.targets().unwrap().display_view;
             let mut r = self.render_state.renderer.write();
@@ -667,12 +670,15 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
+        // where a slow frame went (logged with the slow-frame warning)
+        let mut marks: Vec<(&str, Instant)> = vec![];
         if !self.in_gesture {
             self.pre = Some(self.scene.clone());
         }
         self.poll_disk();
         self.autosave();
         self.keyboard(ctx);
+        marks.push(("disk/keys", Instant::now()));
         if self.autoplay && self.path.is_some() && self.playing.is_none() {
             self.autoplay = false;
             log::info!(target: "cutout", "autoplay: playing from {:.2}s", self.t);
@@ -688,6 +694,7 @@ impl eframe::App for App {
             }
         }
         projects::poll(self, ctx);
+        marks.push(("projects", Instant::now()));
         if self.browser.open {
             projects::browser(self, ctx);
             return;
@@ -696,6 +703,7 @@ impl eframe::App for App {
         if self.assets.collect() {
             self.drawn = None;
         }
+        marks.push(("collect", Instant::now()));
         if self.assets.busy() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
@@ -711,6 +719,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
+        marks.push(("proxies", Instant::now()));
         if self.proxies.status().is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
@@ -727,6 +736,7 @@ impl eframe::App for App {
         }
         let off = audio::offset(self);
         self.beats = self.audio.as_ref().map_or(vec![], |a| a.beats().iter().map(|b| b - off).collect());
+        marks.push(("audio", Instant::now()));
 
         // playback clock: the audio device's position when there is audio
         if let Some((start, t0)) = self.playing {
@@ -752,10 +762,15 @@ impl eframe::App for App {
         }
 
         panels::top_bar(self, ctx);
+        marks.push(("top bar", Instant::now()));
         panels::bottom_bar(self, ctx);
+        marks.push(("bottom bar", Instant::now()));
         timeline::timeline(self, ctx);
+        marks.push(("timeline", Instant::now()));
         panels::inspector(self, ctx);
+        marks.push(("inspector", Instant::now()));
         insert::panel(self, ctx);
+        marks.push(("insert", Instant::now()));
         if self.ai.poll() {
             ctx.request_repaint();
         }
@@ -775,6 +790,7 @@ impl eframe::App for App {
         }
         words_edit::transcript_window(self, ctx);
         panels::transport(self, ctx);
+        marks.push(("transport", Instant::now()));
         if let Some(t) = panels::take_jump(ctx) {
             if self.playing.is_some() {
                 self.toggle_play();
@@ -785,6 +801,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::default().fill(egui::Color32::from_rgb(20, 20, 22))).show(ctx, |ui| {
             stage::stage(self, ui);
         });
+        marks.push(("stage", Instant::now()));
         insert::handle_drop(self, ctx);
         self.banners(ctx);
 
@@ -809,7 +826,16 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_secs(1)); // disk polling
         let took = frame_start.elapsed().as_secs_f32() * 1000.0;
         if took > 250.0 {
-            log::warn!(target: "cutout::play", "slow UI frame: {took:.0} ms (audio sync {:.0} ms, stage draw {:.0} ms)", sync_ms, self.last_draw_ms);
+            let mut prev = frame_start;
+            let parts: Vec<String> = marks
+                .iter()
+                .filter_map(|(n, at)| {
+                    let ms = at.duration_since(prev).as_secs_f32() * 1000.0;
+                    prev = *at;
+                    (ms >= 1.0).then(|| format!("{n} {ms:.0}"))
+                })
+                .collect();
+            log::warn!(target: "cutout::play", "slow UI frame: {took:.0} ms (audio sync {:.0} ms, stage draw {:.0} ms; {})", sync_ms, self.last_draw_ms, parts.join(", "));
         }
         if self.playing.is_some() {
             self.stats.frames += 1;

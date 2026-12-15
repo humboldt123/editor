@@ -575,14 +575,6 @@ pub fn render_file(scene_file: &Path, t: f32, px: u32) -> Result<image::RgbaImag
     Ok(img)
 }
 
-/// The cover at full size (or `px` on the long side).
-pub fn render_cover(p: &Project, px: u32) -> Result<image::RgbaImage> {
-    if !p.has_cover() {
-        bail!("{} has no cover.json", p.dir.display());
-    }
-    render_file(&p.cover, 0.0, px)
-}
-
 /// The project's thumbnail as a cached PNG in <root>/renders/cache/covers/:
 /// the cover, or (without one) the timeline's middle frame. Re-rendered when
 /// the cover or anything it shows changes.

@@ -574,7 +574,12 @@ fn build_params(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera
                     if layer.visible_at(t) {
                         let p = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || pose(layer, t));
                         let (_, pop) = parent_frame(scene, layer, t);
-                        let fx: Vec<crate::fx::EffectAt> = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || layer.effects.iter().filter_map(|e| e.at(t, res)).collect());
+                        let mut fx: Vec<crate::fx::EffectAt> = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || layer.effects.iter().filter_map(|e| e.at(t, res)).collect());
+                        if assets.preview() {
+                            // playback: an adjustment that changes nothing (a beat flash between beats)
+                            // isn't worth re-rendering the whole frame on the CPU every frame
+                            fx.retain(|e| !e.is_noop());
+                        }
                         let masks: Vec<crate::fx::MaskAt> = crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || layer.mask.iter().map(|m| m.at(t, res)).collect());
                         let opacity = p.opacity * pop;
                         if opacity > 0.0 && (!fx.is_empty() || !masks.is_empty()) {
@@ -616,7 +621,10 @@ fn build_params(scene: &Scene, assets: &mut Assets, t: f32, res: f32, use_camera
         }
         // scene `post` effects over the finished frame
         if !scene.post.is_empty() {
-            let fx: Vec<crate::fx::EffectAt> = scene.post.iter().filter_map(|e| e.at(t, res)).collect();
+            let mut fx: Vec<crate::fx::EffectAt> = scene.post.iter().filter_map(|e| e.at(t, res)).collect();
+            if assets.preview() {
+                fx.retain(|e| !e.is_noop());
+            }
             if !fx.is_empty() {
                 match whole_frame(assets, &mut items, &fx, &[], t, res, ow, oh, background, "post") {
                     Ok(it) => items.push(it),
@@ -759,6 +767,11 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
                     // shown bigger than 1:1? text and stickers are rebuilt at that size
                     let shown = lview.then_after(&local_to_canvas(&p, [1.0, 1.0])).det().abs().sqrt();
                     kt = crate::assets::raster_bucket(layer, shown);
+                    if kt == 1.0 && shown < 1.0 && matches!(layer.kind, LayerKind::Text(_)) && assets.preview() && !assets.has_full_tex(layer, tt) {
+                        // playback, shown smaller than 1:1: text that's rebuilt as it plays (typing,
+                        // counters) is laid out at the size it's shown, unless the full one is at hand
+                        kt = ((shown * 8.0).ceil() / 8.0).clamp(0.25, 1.0);
+                    }
                     // highlighter marks are sized for the scale the image is shown at (camera aside)
                     let marks = match &layer.kind {
                         LayerKind::Image(im) if !im.marks.is_empty() => Some(crate::marks::shown_for(layer, p.scale, off.map_or(1.0, |o| o.scale), p.scale_xy, pf.det())),
@@ -891,8 +904,14 @@ fn fx_item(cx: &mut Ctx, assets: &mut Assets, layer: &Layer, base: DrawItem, t: 
     if base.tex.levels.is_empty() {
         return Some(base);
     }
-    let fxs: Vec<crate::fx::EffectAt> = layer.effects.iter().filter_map(|e| e.at(t, kt)).collect();
+    let mut fxs: Vec<crate::fx::EffectAt> = layer.effects.iter().filter_map(|e| e.at(t, kt)).collect();
     let masks: Vec<crate::fx::MaskAt> = layer.mask.iter().map(|m| m.at(t, kt)).collect();
+    if assets.preview() {
+        fxs.retain(|e| !e.is_noop());
+        if fxs.is_empty() && masks.is_empty() && layer.matte.is_none() {
+            return Some(base);
+        }
+    }
     let mut matte = None;
     if let Some(mt) = &layer.matte {
         use crate::fx::MatteMode;

@@ -149,6 +149,10 @@ impl PlayStats {
             self.dropped_total,
             extra()
         );
+        if cutout_core::prof::on() {
+            // CUTOUT_PROFILE=1: where this second's stage draws went
+            log::info!(target: "cutout::prof", "t {:.2}: {} draws\n{}", t, self.draws, cutout_core::prof::take_report(self.draws as usize));
+        }
         let avg = if self.draws > 0 { self.draw_ms / self.draws as f32 } else { 0.0 };
         // hysteresis: back to half once quarter-res frames are well under budget
         let slow = if self.slow { avg > 12.0 } else { avg > 30.0 };
