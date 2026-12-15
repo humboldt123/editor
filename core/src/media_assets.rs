@@ -635,7 +635,7 @@ impl Assets {
         if let Some(f) = frames().lock().unwrap().get(&(src.clone(), i)) {
             return Ok(f);
         }
-        decode(&src, info.n, i, 0)
+        crate::prof::time(crate::prof::Stage::Decode, || decode(&src, info.n, i, 0))
     }
 
     /// The scene behind a comp layer (reloaded when its file changes) and the
@@ -703,7 +703,7 @@ impl Assets {
             *used = self.tick;
             return tex.clone();
         }
-        let img = crate::cpu::render(plan);
+        let img = crate::prof::time(crate::prof::Stage::CompCpu, || crate::cpu::render(plan));
         let (w, h) = (img.width() as f32, img.height() as f32);
         let mut l = layer.clone();
         if let Some(s) = &mut l.sticker {

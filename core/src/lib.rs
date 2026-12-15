@@ -22,6 +22,7 @@ pub mod mix;
 mod npzig;
 pub mod parts;
 pub mod plan;
+pub mod prof;
 pub mod project;
 pub mod raster;
 pub mod scene;

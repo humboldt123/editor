@@ -91,50 +91,51 @@ pub fn adjust(img: &mut RgbaImage, a: &Adjust) {
 
 /// Separable gaussian blur of a single channel, in place.
 pub fn blur(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
-    if sigma <= 0.05 {
+    use rayon::prelude::*;
+    if sigma <= 0.05 || w == 0 || h == 0 {
         return;
     }
     let r = (sigma * 3.0).ceil() as i32;
     let mut k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
     let s: f32 = k.iter().sum();
     k.iter_mut().for_each(|v| *v /= s);
+    // rows in parallel; each pixel sums its taps in the same order as ever
     let mut tmp = vec![0.0f32; w * h];
-    for y in 0..h {
-        let row = &buf[y * w..(y + 1) * w];
-        for x in 0..w {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let xx = (x as i32 + j as i32 - r).clamp(0, w as i32 - 1) as usize;
-                acc += row[xx] * kv;
+    let ru = r as usize;
+    tmp.par_chunks_mut(w).zip(buf.par_chunks(w)).for_each(|(out, row)| {
+        // the row with its end pixels repeated r times each side (= clamped reads)
+        let mut ext = Vec::with_capacity(w + 2 * ru);
+        ext.extend(std::iter::repeat(row[0]).take(ru));
+        ext.extend_from_slice(row);
+        ext.extend(std::iter::repeat(row[w - 1]).take(ru));
+        for (j, kv) in k.iter().enumerate() {
+            for (o, s) in out.iter_mut().zip(&ext[j..j + w]) {
+                *o += s * kv;
             }
-            tmp[y * w + x] = acc;
         }
-    }
-    for x in 0..w {
-        for y in 0..h {
-            let mut acc = 0.0;
-            for (j, kv) in k.iter().enumerate() {
-                let yy = (y as i32 + j as i32 - r).clamp(0, h as i32 - 1) as usize;
-                acc += tmp[yy * w + x] * kv;
+    });
+    // the vertical pass a whole output row at a time (cache-friendly, same sums)
+    buf.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
+        out.fill(0.0);
+        for (j, kv) in k.iter().enumerate() {
+            let yy = (y as i32 + j as i32 - r).clamp(0, h as i32 - 1) as usize;
+            let src = &tmp[yy * w..(yy + 1) * w];
+            for (o, s) in out.iter_mut().zip(src) {
+                *o += s * kv;
             }
-            buf[y * w + x] = acc;
         }
-    }
+    });
 }
 
 /// Squared euclidean distance to the nearest `true` cell (Felzenszwalb & Huttenlocher).
 fn edt(inside: &[bool], w: usize, h: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     const INF: f32 = 1e20;
-    let mut f: Vec<f32> = inside.iter().map(|&b| if b { 0.0 } else { INF }).collect();
-    let n = w.max(h);
-    let mut d = vec![0.0f32; n];
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0f32; n + 1];
-    let mut line = vec![0.0f32; n];
-    let mut pass = |f: &mut Vec<f32>, len: usize, idx: &dyn Fn(usize) -> usize| {
-        for q in 0..len {
-            line[q] = f[idx(q)];
-        }
+    // one line's 1D transform (each line independent: columns, then rows, in parallel)
+    fn pass(line: &[f32], out: &mut [f32]) {
+        let len = line.len();
+        let mut v = vec![0usize; len];
+        let mut z = vec![0.0f32; len + 1];
         let mut k = 0usize;
         v[0] = 0;
         z[0] = -INF;
@@ -161,24 +162,29 @@ fn edt(inside: &[bool], w: usize, h: usize) -> Vec<f32> {
             }
         }
         k = 0;
-        for q in 0..len {
+        for (q, o) in out.iter_mut().enumerate() {
             while z[k + 1] < q as f32 {
                 k += 1;
             }
             let p = v[k];
             let dq = q as f32 - p as f32;
-            d[q] = dq * dq + line[p];
+            *o = dq * dq + line[p];
         }
-        for q in 0..len {
-            f[idx(q)] = d[q];
-        }
-    };
-    for x in 0..w {
-        pass(&mut f, h, &|q| q * w + x);
     }
-    for y in 0..h {
-        pass(&mut f, w, &|q| y * w + q);
+    let mut f = vec![0.0f32; w * h];
+    if w == 0 || h == 0 {
+        return f;
     }
+    // columns into a transposed buffer
+    let mut cols = vec![0.0f32; w * h];
+    cols.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
+        let line: Vec<f32> = (0..h).map(|y| if inside[y * w + x] { 0.0 } else { INF }).collect();
+        pass(&line, col);
+    });
+    f.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let line: Vec<f32> = (0..w).map(|x| cols[x * h + y]).collect();
+        pass(&line, row);
+    });
     f
 }
 
@@ -204,8 +210,15 @@ pub fn pad(img: &RgbaImage, pad: u32) -> RgbaImage {
     if pad == 0 {
         return img.clone();
     }
+    let (w, p) = (img.width() as usize, pad as usize);
+    let ow = w + 2 * p;
     let mut out = RgbaImage::new(img.width() + 2 * pad, img.height() + 2 * pad);
-    image::imageops::replace(&mut out, img, pad as i64, pad as i64);
+    if w > 0 {
+        for (y, row) in img.as_raw().chunks_exact(w * 4).enumerate() {
+            let o = ((y + p) * ow + p) * 4;
+            out.as_mut()[o..o + w * 4].copy_from_slice(row);
+        }
+    }
     out
 }
 
@@ -222,13 +235,14 @@ pub fn sticker(img: &mut RgbaImage, s: &Sticker, k: f32) {
     let mut dil: Vec<f32> = d2.iter().map(|&d| if d <= r2 + 0.5 { 255.0 } else { 0.0 }).collect();
     blur(&mut dil, w, h, s.rough);
     let seed = 0x5717c3 ^ s.seed;
-    for y in 0..h {
+    use rayon::prelude::*;
+    img.as_mut().par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
             let i = y * w + x;
             let n = value_noise(x as f32, y as f32, 12.0 * k, seed);
             let om = if dil[i] + (n - 0.5) * 127.5 > 127.5 { 255.0 } else { alpha[i] as f32 };
             // image over outline, straight alpha
-            let p = img.get_pixel_mut(x as u32, y as u32);
+            let p = &mut row[x * 4..x * 4 + 4];
             let sa = p[3] as f32 / 255.0;
             let da = om / 255.0;
             let oa = sa + da * (1.0 - sa);
@@ -241,21 +255,27 @@ pub fn sticker(img: &mut RgbaImage, s: &Sticker, k: f32) {
             }
             p[3] = (oa * 255.0).round() as u8;
         }
-    }
+    });
 }
 
 pub fn premultiply(img: &RgbaImage) -> Vec<u8> {
+    use rayon::prelude::*;
     let mut out = img.as_raw().clone();
-    for px in out.chunks_exact_mut(4) {
-        let a = px[3] as u32;
-        for c in 0..3 {
-            px[c] = ((px[c] as u32 * a + 127) / 255) as u8;
+    out.par_chunks_mut(1 << 16).for_each(|chunk| {
+        for px in chunk.chunks_exact_mut(4) {
+            let a = px[3] as u32;
+            for c in 0..3 {
+                px[c] = ((px[c] as u32 * a + 127) / 255) as u8;
+            }
         }
-    }
+    });
     out
 }
 
+/// Each level the 2x2 box average of the one above (odd edges repeat the
+/// last row / column), down to 1x1. Rows of a level in parallel.
 fn mip_chain(w: u32, h: u32, base: Vec<u8>, ch: usize) -> Vec<Level> {
+    use rayon::prelude::*;
     let mut levels = vec![Level { w, h, data: base }];
     loop {
         let prev = levels.last().unwrap();
@@ -265,18 +285,22 @@ fn mip_chain(w: u32, h: u32, base: Vec<u8>, ch: usize) -> Vec<Level> {
         let (pw, ph) = (prev.w as usize, prev.h as usize);
         let (nw, nh) = ((pw / 2).max(1), (ph / 2).max(1));
         let mut data = vec![0u8; nw * nh * ch];
-        for y in 0..nh {
+        let src = &prev.data;
+        let fill_row = |y: usize, row: &mut [u8]| {
+            let (y0, y1) = ((2 * y).min(ph - 1), (2 * y + 1).min(ph - 1));
+            let (r0, r1) = (&src[y0 * pw * ch..(y0 + 1) * pw * ch], &src[y1 * pw * ch..(y1 + 1) * pw * ch]);
             for x in 0..nw {
+                let (x0, x1) = ((2 * x).min(pw - 1) * ch, (2 * x + 1).min(pw - 1) * ch);
                 for c in 0..ch {
-                    let mut acc = 0u32;
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let sx = (2 * x + dx).min(pw - 1);
-                        let sy = (2 * y + dy).min(ph - 1);
-                        acc += prev.data[(sy * pw + sx) * ch + c] as u32;
-                    }
-                    data[(y * nw + x) * ch + c] = ((acc + 2) / 4) as u8;
+                    let acc = r0[x0 + c] as u32 + r0[x1 + c] as u32 + r1[x0 + c] as u32 + r1[x1 + c] as u32;
+                    row[x * ch + c] = ((acc + 2) / 4) as u8;
                 }
             }
+        };
+        if nw * nh >= 1 << 14 {
+            data.par_chunks_mut(nw * ch).enumerate().for_each(|(y, row)| fill_row(y, row));
+        } else {
+            data.chunks_mut(nw * ch).enumerate().for_each(|(y, row)| fill_row(y, row));
         }
         levels.push(Level { w: nw as u32, h: nh as u32, data });
     }

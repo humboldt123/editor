@@ -7,15 +7,15 @@ repo, e.g. `humboldt123/reels`; scene paths resolve against the nearest folder
 above the scene that has `assets/` and `scripts/`.
 
 One Cargo workspace, three crates: `core` (scene format, keyframes, textures,
-CPU and GPU renderers), `cli` (the `cutout` command, no GPU or display needed)
+CPU and GPU renderers), `cli` (the `cutout` command; no display needed, uses the GPU when there is one)
 and `editor` (`cutout-editor`).
 
 ```sh
 cargo install --path cli && cargo install --path editor   # puts cutout + cutout-editor in ~/.cargo/bin
 cutout check  scene.json
 cutout mix    scene.json out.wav          # just the soundtrack, 48 kHz float
-cutout still  scene.json 5.9 out.png [--scale 0.5]
-cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio]
+cutout still  scene.json 5.9 out.png [--scale 0.5] [--gpu]
+cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio] [--cpu] [--hw]
 cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
 cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
 cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto its own linked audio layer
@@ -26,6 +26,20 @@ cutout cover <project-dir|cover.json> [-o out.png] [--scale s]   # the project's
 cutout projects [editing-root] [--thumbs] # workspaces and projects under ~/Documents/Editing (--thumbs: render the browser's thumbnails)
 cutout-editor [scene.json | project-folder]   # no argument: the project browser
 ```
+
+**Render speed.** `cutout render` runs as a pipeline: the plan (layout, text
+and sticker textures) on one thread, video frames decoded and mipped a few
+frames ahead on two more, the frame drawn on the GPU (headless wgpu; `--cpu`
+or `CUTOUT_BACKEND=cpu` for the CPU compositor, also the fallback without an
+adapter) and RGB written to ffmpeg on another. The CPU path is bit-identical to
+`cutout still`; the GPU differs from it by about 0.05 levels on average (the
+backend tests hold the two together). The soundtrack mix is cached in
+`renders/cache/mix/` by a hash of what it reads (scene minus visual keys, the
+files it names, the mixing code), so picture-only re-renders skip it
+(`CUTOUT_NO_MIX_CACHE=1` remixes). `--hw` encodes with VideoToolbox instead of
+x264 (far less CPU at full size, slightly bigger files for the same look).
+`CUTOUT_PROFILE=1` prints ms/frame per stage (plan, decode, texture builds by
+layer, comps on the CPU, draw, write, waiting on video).
 
 ## Projects and workspaces
 
