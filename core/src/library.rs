@@ -234,7 +234,7 @@ impl Library {
 
     /// Other tools keep their own library.json files around (the reels repo's
     /// backdrop catalog): only ones with shelves or parts count.
-    fn looks_like_library(f: &Path) -> bool {
+    pub fn looks_like_library(f: &Path) -> bool {
         let Ok(s) = std::fs::read_to_string(f) else { return false };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) else { return false };
         v.get("shelves").is_some_and(|x| x.is_array()) || v.get("parts").is_some_and(|x| x.is_array()) || v.get("components").is_some_and(|x| x.is_array())

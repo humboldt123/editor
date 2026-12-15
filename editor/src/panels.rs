@@ -14,13 +14,17 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_button(ui, ph::FOLDER_OPEN, "Open scene (⌘O)", true) {
-                    app.open_dialog();
+                if icon_button(ui, ph::FOLDER_OPEN, "Projects (⌘O)", true) {
+                    app.browser.show();
                 }
                 if icon_button(ui, ph::FLOPPY_DISK, "Save (⌘S)", true) {
                     app.save();
                 }
                 ui.menu_button(RichText::new(ph::DOTS_THREE).size(16.0), |ui| {
+                    if ui.button("Open file…").clicked() {
+                        ui.close_menu();
+                        app.open_dialog();
+                    }
                     if ui.button("Save as…  ⌘⇧S").clicked() {
                         ui.close_menu();
                         app.save_as();
@@ -47,6 +51,7 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.add_space(8.0);
                 icon_toggle(ui, &mut app.insert.open, ph::PLUS_SQUARE, "Insert: media, parts and effects from the project library (⌘I)");
+                crate::projects::toolbar(app, ui);
                 // scene name, centred
                 let name = app.path.as_ref().and_then(|p| p.file_name()).map_or("untitled".into(), |n| n.to_string_lossy().to_string());
                 let title = format!("{name}{}", if app.dirty { "  •" } else { "" });
@@ -1318,8 +1323,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                     ch |= ui.selectable_value(&mut s.font, "mono".to_string(), "mono (Latin Modern Mono)").changed();
                 });
             });
-            ch |= num(ui, "Size", &mut s.size, 0.5);
-            s.size = s.size.clamp(4.0, 600.0);
+            ch |= row_f32(ui, "Size", &mut s.size, t, eps, 0.5, 4.0..=600.0);
             ch |= num(ui, "Line height", &mut s.line_height, 0.01);
             ch |= color_row(ui, "Color", &mut s.color);
             let mut has_box = s.bx.is_some();

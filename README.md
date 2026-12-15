@@ -22,7 +22,9 @@ cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto
 cutout library scene.json                 # the shelves and parts the Insert panel shows
 cutout preview scene-or-component.json [--params k=v …] [--times 0,1,2 | --frames 8] -o sheet.png   # contact sheet
 cutout new component "Progress ring"      # scaffold scripts/cutout/components/progress_ring.json
-cutout-editor scene.json
+cutout cover <project-dir|cover.json> [-o out.png] [--scale s]   # the project's cover; default renders/cutout/<name>_cover.png
+cutout projects [editing-root] [--thumbs] # workspaces and projects under ~/Documents/Editing (--thumbs: render the browser's thumbnails)
+cutout-editor [scene.json | project-folder]   # no argument: the project browser
 ```
 
 **Render speed.** `cutout render` runs as a pipeline: the plan (layout, text
@@ -39,6 +41,50 @@ x264 (far less CPU at full size, slightly bigger files for the same look).
 `CUTOUT_PROFILE=1` prints ms/frame per stage (plan, decode, texture builds by
 layer, comps on the CPU, draw, write, waiting on video).
 
+## Projects and workspaces
+
+The editor's project browser (on launch without a scene, ⌘O, or the folder
+button) scans an editing folder, `~/Documents/Editing` by default (click the
+path in the browser to change it; kept in `~/Library/Application
+Support/cutout/settings.json` with the recent list). Defined in
+`core/src/project.rs`.
+
+- A **project** is a folder holding a timeline named after it
+  (`subliminal/subliminal.json`), or a `project.json` manifest naming one
+  (`{"name", "timeline", "cover", "created"}`, written for projects made in the
+  editor; the reels don't need one). It may have `cover.json`, `inserts/` and
+  its own `assets/`.
+- A **workspace** is a folder whose projects share assets and a library: it has
+  `library.json` (top level, or `scripts/cutout/library.json` as the reels repo
+  keeps it) or `assets/` + `scripts/`. Its projects are cards in one section;
+  "New project…" makes one in `scripts/cutout/scenes/<slug>/` (or the workspace
+  top when it has no scenes folder): `<slug>.json`, empty `<slug>_words.json`
+  with a captions layer bound to the scene's words, `cover.json`, `inserts/`.
+- A **standalone** project (a vlog) has its own `assets/` and `library.json`:
+  it is its own asset root (`scene::find_root` stops at a folder with `assets/`
+  and `scripts/`, `library.json` or `project.json`) and its library wins over any
+  workspace around it. Projects not in a workspace are grouped by their folder
+  (`vlogs/`). "New standalone project…" makes `assets/{footage,images,backdrops,sfx,music}`,
+  `parts/`, a library with those shelves, the timeline and a cover.
+- Templates: vertical reel 1080×1920, horizontal video 1920×1080, square; 30 fps.
+- The scan goes six folders deep and skips hidden folders, `renders`, `takes`,
+  `assets`, `inserts`, `parts`, `components`, `node_modules`.
+
+**Covers.** Every card shows the project's cover: `cover.json` rendered small on
+the CPU off the UI thread and cached in `<root>/renders/cache/covers/<slug>_<hash>.png`,
+the hash covering cover.json and the mtimes of every file it names (so editing
+an image it uses re-renders it); without a cover, the timeline's middle frame.
+In the editor, the **Timeline | Cover** tabs in the toolbar switch the stage to
+the cover, a one-frame scene edited with the same tools (layers, inspector,
+Insert panel, components; made from a title template if missing). Over it the
+stage shades what Instagram's profile grid crops away (3:4, 1080×1440 centered)
+and dashes the feed's 4:5; wide covers get YouTube's duration-badge corner. The
+menu next to the tabs has **Cover from frame** (the timeline's layers on screen
+at the playhead, retimed so the cover's frame is that frame, keys kept;
+undoable) and **Export cover…** (full-size PNG at
+`renders/cutout/<name>_cover.png`, next to the video; Export does the same in
+the Cover tab). `cutout-editor path/to/cover.json` opens straight into the tab.
+
 ## Scene format
 
 Canvas, fps, duration, background; scene `audio` and caption `words` refs (each
@@ -54,7 +100,10 @@ perspective (kit.py `card_quad`; layer `perspective` = focal length, default
 2200; `edge_shade`, default 0.3, darkens it by |sin yaw| edge-on), so card
 flips need no baked frames; the shadow follows the turned card. Image layers
 take `marks`: highlighter sweeps (`{"boxes": [[x, y, w, h], ...], "progress":
-0..1 track, "color", "seed"}`, boxes in source px, kit.py `highlight`).
+0..1 track, "color", "seed"}`, boxes in source px, kit.py `highlight`). The
+band jitter and blur are sized for the scale the image is shown at: a keyed
+scale at its largest key, an expression scale at its value, times `scale_xy`
+and the parents' scale.
 Layers also take a `blend` mode (`normal multiply add screen difference`, the
 same premultiplied maths in both compositors) and a `glow` (`{color, radius, alpha}`: the layer's alpha blurred
 by `radius` layer px, tinted, drawn behind it; `alpha` is keyframeable and may
@@ -98,17 +147,20 @@ a scene that includes itself is refused. `Layer::source_time`/`source_spans`
 ```json
 {"id": "face", "type": "baked", "path": "takes/indra/selects.mp4", "fps": 30,
  "clips": [[5.82, 9.19], [9.9233, 13.6033]], "edge": "reflect", "transform": {"position": [540, 900], "scale": 1.16}}
-{"id": "insert", "type": "comp", "path": "scripts/cutout/scenes/subliminal_teacher.json", "speed": 1.25}
+{"id": "insert", "type": "comp", "path": "scripts/cutout/scenes/subliminal/inserts/parts_subliminal_teacher.json", "speed": 1.25}
 ```
 
 Scene camera zoom/focus/shake, grain and vignette. Eases: `linear
 hold in out inout smooth back` or `{"bezier": [x1, y1, x2, y2]}`; a key's ease
 shapes the move leaving it. Defined in `core/src/scene.rs` and `core/src/anim.rs`.
 
-Text extras: `wrap` (px, greedy word wrap), `reveal` (keyframed count of
+Text `size` is a track like any other: keys or an expression grow a title in
+one layer (it is re-rastered at each whole px size and each size cached, as PIL
+re-renders it; a fixed size is used exactly). Text extras: `wrap` (px, greedy word wrap), `reveal` (keyframed count of
 characters shown; the fraction fades the next one in), `caret`
 (`{blink_hz, color, blink_typing, hide_done}`), `marks` (highlighter swept
-behind characters `[a, b)`: `{range, progress, color}`) and `tail` (speech
+behind characters `[a, b)`: `{range, progress, color}`; `range` may be
+`["p.a", "p.b"]`, `"[p.a, p.a + 4]"` or a list param `"p.range"`) and `tail` (speech
 `wedge` or thought `dots` toward `to`, px from the box's top-left, with a
 keyframed `progress`; `from` is the box corner `to` and `root` are measured
 from, `top_left` by default, so a `bottom_right` tail stays at the corner
@@ -295,7 +347,9 @@ vignette = amount 0.28, wx 0.6, wy 0.5, coords linspace.
 A mask is any shape (`"shape": "rect"|"ellipse"` with `size`/`radius`, or a
 full shape object with `path` and `points`) in layer px, with `position`,
 `anchor`, `scale`, `rotation`, `feather` and `opacity` tracks, `invert`, and
-`mode` add/subtract/intersect. A track matte shows the layer through another
+`mode` add/subtract/intersect. `opacity` is how strongly the shape counts:
+an inverted mask at opacity 0 cuts nothing (the whole layer shows), at 1 a
+full hole; an inverted matte whose layer draws nothing shows everything too. A track matte shows the layer through another
 layer's `alpha`, `alpha_inverted`, `luma` or `luma_inverted`; the matte layer
 itself is hidden unless the matte says `"show": true`. Masks and mattes on a
 comp or group clip everything inside it.
@@ -327,7 +381,12 @@ strings. `value` is the keyed value (keys and an expression together:
   `prog(t, a, b)` (0..1 between two times), `linear(x, a, b, c, d)` (remap),
   `noise(x, [y, z])`, `fbm(x, …)`, `rand(seed…)` (stable 0..1),
   `wiggle(freq, amp, [seed, octaves])`, `nprand(seed, k)` (the k-th value of
-  numpy's `default_rng(seed).random()`, bit-exact), `sample(...)`.
+  numpy's `default_rng(seed).random()`, bit-exact for any k: PCG64 jump-ahead),
+  `npnormal(seed, k, [mu, sigma])` (the k-th of `default_rng(seed).normal(mu,
+  sigma)`, numpy's ziggurat bit-exact; draws are generated in order and kept
+  per seed, up to 2^25), `sample(...)`.
+- Vectors: `"[a, b]"`, and ternaries choosing between them (`"p.on ? [255, 0,
+  0, 255] : [0, 0, 0, 255]"`, nested, a scalar branch fills every component).
 - Text placeholders: `"text": "{floor(lerp(0, 100, ease_out(lt/2))):03}%"`,
   `"{x:.1}"` for one decimal, `"{100*t:,}"` thousands.
 
@@ -348,9 +407,15 @@ drops a wall of bricks. `count` is a track.
 `"parent": "<id>"` rides on another layer's transform (position relative to
 the parent's anchor, rotation and scale with it, opacity multiplied). A
 `group` layer (`size`, optional `unit`, alias `isolate`) is a handle for
-children; with `"unit": true` its children render together into one picture
-that gets the group's sticker, shadow, glow, effects, mask and blend once,
-and add/screen blends inside mix only with each other (comps always do).
+children, which sit in the group's own px: (0, 0) is its top-left corner
+and `size` its far corner, wherever its anchor is (scene format v2; files
+that say `"version": 1` keep measuring children from the group's anchor,
+and `"origin": "corner"|"anchor"` on a group picks either). With `"unit":
+true` its children render together into one picture that gets the group's
+sticker, shadow, glow, effects, mask and blend once, and add/screen blends
+inside mix only with each other (comps always do); the picture is drawn at
+the size it's shown (1/8 steps), so the sticker rim and its edge noise keep
+their proportion when the group is scaled down or up.
 
 An `adjustment` layer has no picture of its own: its `effects` (and `mask`,
 `matte`, `opacity`, `blend`, in/out) apply to everything composited below it
@@ -390,6 +455,12 @@ along the path.
   also takes `"p.color"` or an expression `"[200, 90 + copy*20, 70, 255]"`.
 - Point expressions see `i`, `n`, `u` = i/(n-1):
   `"points": ["[u*240, 40 + 20*sin(u*12 - t*4)]", …]` makes a travelling wave.
+- numpy grain as a fill: `{"nprand": {"seed": 7, "grid": [270, 480], "scale": 4}}`
+  (cell (c, r) of the `grid` [cols, rows] is `default_rng(seed).random((rows,
+  cols))[r, c]`, read through `stops`, one cell per `scale` layer px) and
+  `{"npnormal": {…, "mean": 0.5, "sigma": 0.15}}` (`rng.normal(size=(rows,
+  cols))`, at `mean + sigma*z` along the stops); `fps` draws a new field
+  (seed + frame) every frame.
 - Procedural fills: `{"noise": {"scale": 40, "octaves": 3, "speed": 0.5, "stops": […]}}`,
   `{"checker": {"size": 20, "a": […], "b": […]}}`,
   `{"stripes": {"width": 14, "angle": 30, "a": […], "b": […], "speed": 0}}`.
@@ -486,9 +557,17 @@ in library.json) with the parts and inserts a component as a comp layer.
            {"key": "color", "type": "color", "default": [214, 52, 40, 255]}]
 ```
 
-Types: `number`, `text`, `color`, `image`, `choice` (with `choices`), `bool`.
-Inside the component, expressions read `p.value`; any string field can splice
-`"{{p.label}}"`; a color field can be just `"p.color"`. An instance sets them
+Types: `number`, `text`, `color`, `image`, `choice` (with `choices`), `bool`,
+`list` (a JSON array: mark `boxes`, shape `points`, gradient `stops`, a text
+highlight `range`, used whole as `"p.boxes"`). Defaults may be arrays too
+(number keys, a color, a text's lines). `cutout check` checks every default
+against its type and every instance value. Inside the component, every
+expression (layers, camera, effects, post) reads `p.value`; any string field
+can splice `"{{p.label}}"`; a color field can be just `"p.color"` (colors
+everywhere take `[r, g, b]`, `[r, g, b, a]` or `"#rrggbb"`); a bool put where
+a number goes is 1/0 (`"opacity": "p.show"`); sticker `width`, `rough` and
+`seed` take a number or an expression of the params (read when the instance
+is made). An instance sets them
 on its comp layer, each a constant, keys or an expression:
 
 ```json
@@ -502,7 +581,10 @@ separately. A component without a `background` is transparent. In the editor
 the comp's inspector shows a control per param (sliders with key buttons,
 color pickers, image pickers from the param's `dir`). A part file can also be
 just a reference, `{"name": "Ring", "component": "scripts/cutout/components/progress_ring.json", "params": {"value": 30}}`.
-Check the look with `cutout preview component.json --params value=40 --params 'color=[40,120,220,255]' --frames 8 -o /tmp/sheet.png`.
+A component file loads on its own with its param defaults (`cutout check`,
+`cutout preview`, the editor). Check the look with `cutout preview
+component.json --params value=40 --params 'color=[40, 120, 220, 255] label="two words"' --frames 8 -o /tmp/sheet.png`
+(pairs split at spaces outside quotes and brackets; values are JSON when they parse).
 
 Googly eye (the pupil rattles around; `wobble` scales it):
 

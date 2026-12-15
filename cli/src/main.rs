@@ -10,6 +10,8 @@
 //!   cutout library <scene.json>
 //!   cutout preview <scene-or-component.json> [--params k=v …] [--times a,b,c | --frames N] [-o sheet.png]
 //!   cutout new component <name>
+//!   cutout cover <project-dir|cover.json> [-o out.png] [--scale s]
+//!   cutout projects [editing-root] [--thumbs]
 
 use anyhow::{anyhow, bail, Context, Result};
 use cutout_core::{plan, scene, Assets, Backend, LayerKind, Scene};
@@ -38,6 +40,12 @@ const USAGE: &str = "usage:
                                              JSON (colors [r,g,b,a] or keys) or text
   cutout new component <name> [--dir d]      start a component file (default: the project's
                                              scripts/cutout/components/, else ./components/)
+  cutout cover <project-dir|cover.json> [-o out.png] [--scale s]
+                                             render a project's cover (its one-frame cover.json) to PNG;
+                                             default renders/cutout/<name>_cover.png
+  cutout projects [editing-root] [--thumbs]  list workspaces and projects (default ~/Documents/Editing);
+                                             --thumbs renders the project browser's cover thumbnails
+                                             (cached in <root>/renders/cache/covers/)
 
   --fast      half size at half frame rate with ultrafast x264 (like FAST=1 in the kit)
   --cpu       draw on the CPU (default: the GPU when there is an adapter; CUTOUT_BACKEND=cpu too)
@@ -111,6 +119,8 @@ fn run() -> Result<()> {
         Some("detach-audio") if a.pos.len() >= 3 => detach_audio(&a),
         Some("preview") if a.pos.len() >= 2 => preview(&a),
         Some("new") if a.pos.len() == 3 && a.pos[1] == "component" => new_component(&a),
+        Some("cover") if a.pos.len() >= 2 => cover(&a),
+        Some("projects") if a.pos.len() <= 2 => projects(&a),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -512,6 +522,12 @@ fn check(a: &Args) -> Result<()> {
     problems.extend(fe);
     warnings.extend(fw);
     problems.extend(cutout_core::fx::check_shaders(&assets.root, &scene));
+    // a component's own params: defaults must fit their types
+    if !scene.params.is_empty() {
+        let raw: Option<serde_json::Value> = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok());
+        let decl: Vec<cutout_core::parts::Param> = raw.and_then(|r| serde_json::from_value(r["params"].clone()).ok()).unwrap_or_default();
+        problems.extend(cutout_core::component::check_params(&decl));
+    }
     // component instances: params must exist and fit their types
     for l in &scene.layers {
         if let LayerKind::Comp(c) = &l.kind {
@@ -520,6 +536,7 @@ fn check(a: &Args) -> Result<()> {
             match raw {
                 Some(raw) if cutout_core::component::is_component(&raw) => {
                     let decl: Vec<cutout_core::parts::Param> = serde_json::from_value(raw["params"].clone()).unwrap_or_default();
+                    problems.extend(cutout_core::component::check_params(&decl).into_iter().map(|e| format!("{}: {}: {e}", l.id, c.path)));
                     problems.extend(cutout_core::component::check_instance(&l.id, &decl, &c.params));
                 }
                 Some(_) if !c.params.is_empty() => problems.push(format!("{}: {} has no params to set", l.id, c.path)),
@@ -605,9 +622,10 @@ fn check(a: &Args) -> Result<()> {
                 }
             }
             let n = cutout_core::Assets::text_at(s, 0.0).0.chars().count().max(s.lines.iter().map(|l| l.text.chars().count() + 1).sum::<usize>());
-            for m in &s.marks {
-                if m.range[0] >= m.range[1] || m.range[1] > n {
-                    problems.push(format!("{}: highlight range {:?} is outside the text's {n} characters", l.id, m.range));
+            for m in s.marks.iter().filter(|m| !m.range.has_expr() && !m.range.is_animated()) {
+                let (a, b) = m.range_at(0.0);
+                if a >= b || b > n {
+                    problems.push(format!("{}: highlight range [{a}, {b}] is outside the text's {n} characters", l.id));
                 }
             }
             if s.wrap.map_or(false, |w| w <= 0.0) {
@@ -801,16 +819,52 @@ fn library(a: &Args) -> Result<()> {
     Ok(())
 }
 
+/// `--params 'a=1 label="two words" pts=[[0, 0], [10, 20]]'`: key=value
+/// pairs split at spaces outside quotes and brackets.
+fn split_params(s: &str) -> Vec<String> {
+    let (mut out, mut cur, mut depth, mut quote) = (vec![], String::new(), 0i32, None::<char>);
+    for ch in s.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '[' | '{' | '(') => depth += 1,
+            (None, ']' | '}' | ')') => depth -= 1,
+            (None, c) if c.is_whitespace() && depth <= 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// A --params value: JSON if it parses (numbers, arrays, "quoted"), a 'single-quoted' or bare string otherwise.
+fn param_value(v: &str) -> serde_json::Value {
+    let v = v.trim();
+    if let Ok(x) = serde_json::from_str(v) {
+        return x;
+    }
+    let bare = v.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).unwrap_or(v);
+    serde_json::json!(bare)
+}
+
 /// `cutout preview`: frames in a grid with their times, for seeing motion at a glance.
 fn preview(a: &Args) -> Result<()> {
     let path = PathBuf::from(&a.pos[1]);
     let out = a.pos.iter().position(|p| p == "-o").and_then(|i| a.pos.get(i + 1)).cloned().or_else(|| a.all("out").pop()).unwrap_or_else(|| "preview.png".into());
     let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))?;
     let mut inst = serde_json::Map::new();
-    for kv in a.all("params").iter().flat_map(|s| s.split_whitespace().map(String::from).collect::<Vec<_>>()) {
+    for kv in a.all("params").iter().flat_map(|s| split_params(s)) {
         let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("--params wants key=value, got {kv}"))?;
-        let val = serde_json::from_str(v).unwrap_or_else(|_| serde_json::json!(v));
-        inst.insert(k.to_string(), val);
+        inst.insert(k.trim().to_string(), param_value(v));
     }
     let raw = std::sync::Arc::new(raw);
     let comp = cutout_core::component::is_component(&raw);
@@ -924,4 +978,87 @@ fn new_component(a: &Args) -> Result<()> {
     println!("{}", path.display());
     eprintln!("next: cutout preview {} --frames 8 -o /tmp/{slug}.png", path.display());
     Ok(())
+}
+
+fn cover(a: &Args) -> Result<()> {
+    use cutout_core::project::{Project, COVER};
+    let (pos, out) = out_path(a);
+    let target = PathBuf::from(&pos[1]);
+    // a project folder, its timeline, or any cover-like scene file
+    let (file, default_out) = match Project::of(&target) {
+        Some(p) if target.is_dir() || target == p.cover || target == p.timeline => (p.cover.clone(), p.cover_export_path()),
+        _ if target.is_file() => (target.clone(), target.with_extension("png")),
+        _ => bail!("no project at {} (a folder with <name>.json or project.json)", target.display()),
+    };
+    if !file.is_file() {
+        bail!("{} has no {COVER}", target.display());
+    }
+    let out = if out == target { default_out } else { out };
+    let scale = a.num("scale")?.unwrap_or(1.0);
+    let t0 = Instant::now();
+    let scene = Scene::load(&file)?;
+    let mut assets = Assets::new(scene::find_root(&file));
+    let (img, errs) = cutout_core::render_still(&scene, &mut assets, 0.0, scale);
+    for e in &errs {
+        eprintln!("warning: {e}");
+    }
+    if let Some(d) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(d)?;
+    }
+    img.save(&out).with_context(|| format!("writing {}", out.display()))?;
+    eprintln!("wrote {} ({}x{}) in {:.0} ms", out.display(), img.width(), img.height(), t0.elapsed().as_secs_f64() * 1000.0);
+    Ok(())
+}
+
+fn projects(a: &Args) -> Result<()> {
+    use cutout_core::project::{self, GroupKind};
+    let root = match a.pos.get(1) {
+        Some(r) => PathBuf::from(r),
+        None => PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents/Editing"),
+    };
+    let root = std::fs::canonicalize(&root).with_context(|| format!("{}", root.display()))?;
+    for w in project::scan(&root) {
+        let kind = match w.kind {
+            GroupKind::Workspace => "workspace",
+            GroupKind::Folder => "folder",
+        };
+        println!("{}  ({kind}, {})", w.name, w.dir.display());
+        if let Some(l) = &w.library {
+            println!("  library {}", l.strip_prefix(&w.dir).unwrap_or(l).display());
+        }
+        for p in &w.projects {
+            println!(
+                "  {:<22} {:>5}  {}x{}  {}{}{}  {}",
+                p.name,
+                project::duration_label(p.duration),
+                p.width,
+                p.height,
+                if p.has_cover() { "cover" } else { "no cover" },
+                if p.standalone() { ", standalone" } else { "" },
+                if p.has_manifest { ", project.json" } else { "" },
+                p.dir.strip_prefix(&root).unwrap_or(&p.dir).display()
+            );
+            if a.has("thumbs") {
+                let t0 = Instant::now();
+                match project::thumbnail(p, project::THUMB_PX) {
+                    Ok(f) => println!("    thumbnail {} ({:.0} ms)", f.display(), t0.elapsed().as_secs_f64() * 1000.0),
+                    Err(e) => println!("    thumbnail failed: {e:#}"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn preview_params_split_quote_aware() {
+        let v = super::split_params(r#"value=40 label="two words" pts=[[0, 0], [10, 20]] name='a b' color=[40,120,220,255]"#);
+        assert_eq!(v, vec!["value=40", r#"label="two words""#, "pts=[[0, 0], [10, 20]]", "name='a b'", "color=[40,120,220,255]"]);
+        assert_eq!(super::param_value(r#""two words""#), serde_json::json!("two words"));
+        assert_eq!(super::param_value("'a b'"), serde_json::json!("a b"));
+        assert_eq!(super::param_value("[[0, 0], [10, 20]]"), serde_json::json!([[0, 0], [10, 20]]));
+        assert_eq!(super::param_value("hello"), serde_json::json!("hello"));
+    }
 }

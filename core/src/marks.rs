@@ -18,7 +18,7 @@ pub struct Mark {
     #[serde(default = "one_track")]
     pub progress: Track<f32>,
     /// Multiplied into the image (default: the kit's highlighter yellow).
-    #[serde(default = "d_yellow", skip_serializing_if = "is_yellow")]
+    #[serde(default = "d_yellow", skip_serializing_if = "is_yellow", deserialize_with = "crate::scene::de_rgb")]
     pub color: [u8; 3],
     /// Jitter of the band corners.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -49,10 +49,47 @@ impl Mark {
 }
 
 /// Source px per screen px for the jitter and blur: the kit draws them on the
-/// card at its on-screen size, so they shrink as the layer is scaled up.
+/// card at its on-screen size, so they shrink as the layer is scaled up. The
+/// plan says what scale the layer is shown at (`with_shown_scale`: its own
+/// scale with expressions, scale_xy and parents); without one, the largest
+/// keyed scale.
 pub fn unit(layer: &Layer) -> f32 {
-    let max_scale = layer.transform.scale.keys.iter().map(|k| k.v.abs()).fold(0.05f32, f32::max);
-    1.0 / max_scale
+    let s = SHOWN.with(|c| c.get()).unwrap_or_else(|| {
+        let tr = &layer.transform.scale;
+        if tr.has_expr() {
+            1.0
+        } else {
+            tr.keys.iter().map(|k| k.v.abs()).fold(0.0f32, f32::max)
+        }
+    });
+    1.0 / s.max(0.05)
+}
+
+thread_local! {
+    static SHOWN: std::cell::Cell<Option<f32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The scale marks are drawn for inside `f` (None: from the layer's keys).
+pub fn with_shown_scale<R>(s: Option<f32>, f: impl FnOnce() -> R) -> R {
+    let old = SHOWN.with(|c| c.replace(s));
+    let r = f();
+    SHOWN.with(|c| c.set(old));
+    r
+}
+
+/// The current `with_shown_scale` value (to carry onto worker threads).
+pub fn shown_scale() -> Option<f32> {
+    SHOWN.with(|c| c.get())
+}
+
+/// The scale an image's marks are drawn for: a keyed scale counts at its
+/// largest key (one texture for the whole move, as the kit drew it), an
+/// expression at its value now; times scale_xy, a repeater copy's scale and
+/// the parents' scale.
+pub fn shown_for(layer: &Layer, scale_now: f32, copy_scale: f32, scale_xy: [f32; 2], parents_det: f32) -> f32 {
+    let tr = &layer.transform.scale;
+    let own = if tr.has_expr() { scale_now.abs() } else { tr.keys.iter().map(|k| k.v.abs()).fold(0.0f32, f32::max) * copy_scale.abs() };
+    own * (scale_xy[0] * scale_xy[1]).abs().sqrt() * parents_det.abs().sqrt()
 }
 
 /// The spec as it affects pixels at t: each progress becomes its rounded

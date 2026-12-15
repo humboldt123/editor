@@ -825,10 +825,10 @@ pub fn along(pts: &[Vec2], frac: f32) -> Option<(Vec2, f32)> {
     None
 }
 
-/// A group layer: children (`parent` = this id) ride on its transform. With
-/// `unit`, they are drawn together into one picture of `size` (the group's
-/// anchor point is their origin) that gets this layer's sticker, shadow,
-/// glow, effects and blend as one.
+/// A group layer: children (`parent` = this id) ride on its transform, placed
+/// in the group's own px (0..size from its top-left, like a comp). With
+/// `unit`, they are drawn together into one picture of `size` that gets this
+/// layer's sticker, shadow, glow, effects and blend as one.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct GroupSpec {
     #[serde(default = "d_group_size")]
@@ -838,13 +838,32 @@ pub struct GroupSpec {
     /// other only, then the stack lands once. Comps are always isolated.
     #[serde(default, alias = "isolate", skip_serializing_if = "crate::scene::is_false")]
     pub unit: bool,
+    /// Where children's positions are measured from: `corner` (the group's
+    /// top-left; the default from scene format v2) or `anchor` (the group's
+    /// anchor point, as v1 files did). Unset: by the scene's version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<GroupOrigin>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupOrigin {
+    Corner,
+    Anchor,
+}
+
+impl GroupSpec {
+    /// Are children measured from the group's top-left in a scene of this format version?
+    pub fn corner_origin(&self, version: u32) -> bool {
+        self.origin.map_or(version >= 2, |o| o == GroupOrigin::Corner)
+    }
 }
 fn d_group_size() -> Vec2 {
     [1080.0, 1920.0]
 }
 impl Default for GroupSpec {
     fn default() -> Self {
-        GroupSpec { size: d_group_size(), unit: false }
+        GroupSpec { size: d_group_size(), unit: false, origin: None }
     }
 }
 
@@ -2089,11 +2108,13 @@ pub fn mask_coverage(masks: &[MaskAt], w: usize, h: usize, origin: Vec2) -> Vec<
         if m.feather > 0.05 {
             crate::raster::blur(&mut one, w, h, m.feather);
         }
+        // opacity is how strongly the shape counts: an inverted mask at 0
+        // cuts nothing (shows the whole layer), at 1 a full hole
         for v in &mut one {
+            *v *= m.opacity;
             if m.invert {
                 *v = 1.0 - *v;
             }
-            *v *= m.opacity;
         }
         if n == 0 {
             cov = match m.mode {

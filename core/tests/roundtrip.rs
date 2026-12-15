@@ -67,7 +67,17 @@ fn scenes_round_trip() {
     for f in files {
         let Ok(txt) = std::fs::read_to_string(&f) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
-        if !v.get("layers").map_or(false, |l| l.is_array()) || v.get("width").is_none() {
+        // scenes only: not words files, library.json or parts (no canvas)
+        let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !v.get("layers").map_or(false, |l| l.is_array()) || v.get("width").is_none() || name.ends_with("_words.json") || name == "library.json" || f.components().any(|c| c.as_os_str() == "parts") {
+            continue;
+        }
+        // a component template ("p.color" where a color goes) loads with its param defaults
+        if cutout_core::component::is_component(&v) {
+            match cutout_core::component::instantiate(&std::sync::Arc::new(v.clone()), &Default::default(), 0.0) {
+                Ok(_) => n += 1,
+                Err(e) => bad.push(format!("{}: component with defaults: {e:#}", f.display())),
+            }
             continue;
         }
         let s: Scene = match serde_json::from_value(v.clone()) {

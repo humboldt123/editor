@@ -225,7 +225,8 @@ pub fn pad(img: &RgbaImage, pad: u32) -> RgbaImage {
 /// bubble_lib.sticker(): dilate the silhouette by `width`, blur by `rough`,
 /// roughen the edge with noise, fill it paper-white and lay the image on top.
 /// `img` must already have at least width+rough+4 px of transparent padding.
-pub fn sticker(img: &mut RgbaImage, s: &Sticker) {
+/// `k` is texture px per layer px: the edge noise's 12 px cell is in layer px.
+pub fn sticker(img: &mut RgbaImage, s: &Sticker, k: f32) {
     let (w, h) = (img.width() as usize, img.height() as usize);
     let alpha: Vec<u8> = img.pixels().map(|p| p[3]).collect();
     let inside: Vec<bool> = alpha.iter().map(|&a| a > 127).collect();
@@ -238,7 +239,7 @@ pub fn sticker(img: &mut RgbaImage, s: &Sticker) {
     img.as_mut().par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         for x in 0..w {
             let i = y * w + x;
-            let n = value_noise(x as f32, y as f32, 12.0, seed);
+            let n = value_noise(x as f32, y as f32, 12.0 * k, seed);
             let om = if dil[i] + (n - 0.5) * 127.5 > 127.5 { 255.0 } else { alpha[i] as f32 };
             // image over outline, straight alpha
             let p = &mut row[x * 4..x * 4 + 4];

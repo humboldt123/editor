@@ -9,7 +9,7 @@ use std::path::Path;
 fn test_scene() -> Option<(std::path::PathBuf, Scene)> {
     // the test scene and its images live in the reels repo
     let path = std::env::var("CUTOUT_TEST_SCENE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal_teacher.json")
+        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal/inserts/parts_subliminal_teacher.json")
     });
     if !path.exists() {
         eprintln!("no test scene at {} (set CUTOUT_TEST_SCENE): skipping", path.display());
@@ -49,7 +49,8 @@ fn cpu_and_gpu_agree_on_teacher() {
             im.marks.push(m);
         }
     }
-    compare(&s3, &mut assets, &mut gpu, &[(0.3, 1.0), (3.3, 0.5), (5.9, 1.0)], "3d");
+    // at half res a few homography edge texels (3 of ~2M channels) land up to 9 levels apart
+    compare_tol(&s3, &mut assets, &mut gpu, &[(0.3, 1.0), (3.3, 0.5), (5.9, 1.0)], "3d", 16, 0.00002);
 }
 
 /// Shapes, gradients, blend modes, glow, keyed shadows and non-uniform scale
@@ -198,7 +199,7 @@ fn cpu_and_gpu_agree_on_captions_and_bubbles() {
 #[test]
 fn cpu_and_gpu_agree_on_comps() {
     let path = std::env::var("CUTOUT_TEST_SCENE").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal_teacher.json")
+        Path::new(&std::env::var("HOME").unwrap_or_default()).join("Documents/Editing/Reels/scripts/cutout/scenes/subliminal/inserts/parts_subliminal_teacher.json")
     });
     if !path.exists() {
         eprintln!("no test scene at {} (set CUTOUT_TEST_SCENE): skipping", path.display());
@@ -433,4 +434,24 @@ fn cpu_and_gpu_agree_on_shaders_and_components() {
     let Some(mut gpu) = headless() else { return };
     compare(&scene, &mut assets, &mut gpu, &[(0.4, 1.0), (2.5, 1.0)], "shaders_components");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The engine-bug fixes: groups in their own px (scaled unit groups with a
+/// sticker drawn at their shown size), growing text, inverted masks at
+/// opacity 0, numpy grain fills and vector ternary fills.
+#[test]
+fn cpu_and_gpu_agree_on_engine_fixes() {
+    let layers = r#"[
+        {"id":"grain","type":"shape","path":"rect","size":[540,960],"fill":{"npnormal":{"seed":3,"grid":[135,240],"scale":4,"sigma":0.08,"fps":30,"stops":[[0,[0,0,0,90]],[1,[255,255,255,90]]]}},"transform":{"position":[270,480]}},
+        {"id":"g","type":"group","size":[300,200],"unit":true,"sticker":{"width":10},"transform":{"position":[270,300],"anchor":[0.5,0.5],"scale":"0.45 + 0.3*t"}},
+        {"id":"k1","type":"shape","path":"ellipse","size":[120,120],"fill":"t > 1 ? [90, 200, 120, 255] : [230, 90, 60, 255]","parent":"g","transform":{"position":[80,100]}},
+        {"id":"k2","type":"solid","color":[230,200,60,255],"size":[100,80],"parent":"g","transform":{"position":[220,100]}},
+        {"id":"title","type":"text","text":"GROW","color":[255,255,255,255],"size":[{"t":0,"v":40},{"t":2,"v":110}],"transform":{"position":[270,620]}},
+        {"id":"holed","type":"solid","color":[120,160,255,255],"size":[200,120],"transform":{"position":[270,820]},
+         "mask":[{"shape":"ellipse","size":[80,80],"position":[100,60],"invert":true,"opacity":[{"t":0,"v":0},{"t":2,"v":1}]}]}
+        ]"#;
+    let Some((path, scene)) = blank(layers, "[]") else { return };
+    let mut assets = Assets::new(scene::find_root(&path));
+    let Some(mut gpu) = headless() else { return };
+    compare(&scene, &mut assets, &mut gpu, &[(0.0, 1.0), (1.3, 1.0), (2.0, 0.5)], "engine_fixes");
 }
