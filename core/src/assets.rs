@@ -14,6 +14,8 @@ type Shared<T> = Arc<Mutex<T>>;
 
 #[path = "media_assets.rs"]
 mod media_assets;
+pub(crate) use media_assets::video_scale_step;
+pub use media_assets::{playback, register_proxy, set_playback, set_use_proxies, DECODED, RESTARTS};
 
 pub struct Assets {
     pub root: PathBuf,
@@ -54,6 +56,17 @@ impl std::fmt::Display for Pending {
 impl std::error::Error for Pending {}
 
 const MARGIN: f32 = 4.0;
+
+/// Background texture builds (editor) run on a pool of their own: queued on
+/// rayon's global pool, hundreds of them (a scene's prebuild) would stall
+/// every `par_iter` the UI thread runs while drawing (blurs, comps) behind them.
+fn build_pool() -> &'static rayon::ThreadPool {
+    static P: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(2).max(2);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("cutout-build-{i}")).build().expect("texture build threads")
+    })
+}
 
 impl Assets {
     pub fn new(root: impl Into<PathBuf>) -> Assets {
@@ -126,7 +139,7 @@ impl Assets {
         }
         let w = self.worker();
         let arrived = self.arrived.clone();
-        rayon::spawn(move || {
+        build_pool().spawn(move || {
             let r = w.build(&layer, t).map_err(|e| format!("layer \"{}\": {e:#}", layer.id));
             arrived.lock().unwrap().push((key, r));
         });
@@ -382,8 +395,16 @@ impl Assets {
             self.loading += 1;
             return Ok(self.stale.get(&layer.id).cloned());
         }
+        if let Some((k, tex)) = self.stale.get(&layer.id) {
+            if *k == key {
+                return Ok(Some((key, tex.clone())));
+            }
+        }
         let tex = Arc::new(self.build(layer, t).with_context(|| format!("layer \"{}\"", layer.id))?);
-        self.texs.insert(key.clone(), (tex.clone(), self.tick));
+        // video frames in playback go by once: only the one on screen is kept (in `stale`)
+        if !(self.background && media_assets::playback() && matches!(layer.kind, LayerKind::Baked(_))) {
+            self.texs.insert(key.clone(), (tex.clone(), self.tick));
+        }
         self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
         self.evict();
         Ok(Some((key, tex)))
@@ -396,7 +417,9 @@ impl Assets {
         let mut todo: Vec<(String, &Layer, f32)> = vec![];
         let mut seen = std::collections::HashSet::new();
         for &t in times {
-            for l in scene.layers.iter().filter(|l| l.visible_at(t)) {
+            // the editor decodes video frames when they're drawn (a frame per prebuild time
+            // would start hundreds of seeking decoders before anything shows)
+            for l in scene.layers.iter().filter(|l| l.visible_at(t) && !(self.background && matches!(l.kind, LayerKind::Baked(_)))) {
                 if let Ok(k) = self.key_for(l, t) {
                     if !self.texs.contains_key(&k) && seen.insert(k.clone()) {
                         todo.push((k, l, t));
@@ -542,9 +565,18 @@ impl Assets {
             }
             LayerKind::Text(s) => self.build_text(layer, s, t),
             LayerKind::Baked(s) => {
-                let img = self.baked_image(s, layer, t)?;
+                let (img, k) = self.baked_image(s, layer, t)?;
                 let size = [img.width() as f32, img.height() as f32];
-                Ok(Self::finish_t(layer, (*img).clone(), [0.0, 0.0], size, t))
+                if k == 1.0 {
+                    return Ok(Self::finish_t(layer, (*img).clone(), [0.0, 0.0], size, t));
+                }
+                // a preview frame decoded at k px per source px: the layer keeps its full size
+                Ok(with_raster_k(k, || {
+                    PRESCALED.with(|c| c.set(true));
+                    let tex = Self::finish_t(layer, (*img).clone(), [0.0, 0.0], size, t);
+                    PRESCALED.with(|c| c.set(false));
+                    tex
+                }))
             }
             LayerKind::Shape(s) => {
                 let (img, origin) = crate::shape::rasterize(&s.at(t)).ok_or_else(|| anyhow!("shape too large"))?;
