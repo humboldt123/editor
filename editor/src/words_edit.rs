@@ -30,7 +30,13 @@ pub fn save(app: &mut App) -> anyhow::Result<()> {
     let v: Vec<serde_json::Value> = app
         .words
         .iter()
-        .map(|w| serde_json::json!({"w": format!(" {}", w.w), "s": round(w.s + r.offset), "e": round(w.e + r.offset)}))
+        .map(|w| {
+            let mut o = serde_json::json!({"w": format!(" {}", w.w), "s": round(w.s + r.offset), "e": round(w.e + r.offset)});
+            if let Some(sp) = &w.speaker {
+                o["speaker"] = serde_json::json!(sp);
+            }
+            o
+        })
         .collect();
     std::fs::write(&path, serde_json::to_string(&v)?)?;
     app.words_dirty = false;
@@ -99,12 +105,12 @@ pub fn inspector(app: &mut App, ui: &mut egui::Ui) -> bool {
             let s = app.words[i].e;
             let e = if hi < f32::MAX { hi.max(s + MIN_DUR) } else { s + 0.3 };
             if e - s >= MIN_DUR {
-                app.words.insert(i + 1, Word { w: "new".into(), s, e });
+                app.words.insert(i + 1, Word { w: "new".into(), s, e, speaker: app.words[i].speaker.clone() });
             } else {
                 // no gap: take the second half of this word
                 let mid = (app.words[i].s + app.words[i].e) / 2.0;
                 app.words[i].e = mid;
-                app.words.insert(i + 1, Word { w: "new".into(), s: mid, e: s });
+                app.words.insert(i + 1, Word { w: "new".into(), s: mid, e: s, speaker: app.words[i].speaker.clone() });
             }
             go = Some(i + 1);
             ch = true;
@@ -250,7 +256,7 @@ fn spread(out: &mut Vec<Word>, run: &[&str], s: f32, e: f32) {
     let mut t = s;
     for w in run {
         let d = (e - s) * (w.chars().count() as f32 + 1.0) / weight;
-        out.push(Word { w: w.to_string(), s: t, e: t + d });
+        out.push(Word { w: w.to_string(), s: t, e: t + d, ..Default::default() });
         t += d;
     }
 }
@@ -259,7 +265,7 @@ fn spread(out: &mut Vec<Word>, run: &[&str], s: f32, e: f32) {
 mod tests {
     use super::*;
     fn w(x: &str, s: f32, e: f32) -> Word {
-        Word { w: x.into(), s, e }
+        Word { w: x.into(), s, e, ..Default::default() }
     }
     #[test]
     fn keeps_and_replaces() {

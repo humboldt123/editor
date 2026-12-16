@@ -179,6 +179,10 @@ added word fades in over `fade_word` s; `clears` are times the line goes away
 and `breaks` times a new line must start (the first word at or after each
 begins one, quotes paired within the run, as the Python reels caption each row
 on its own).
+For conversations, a word can carry `"speaker"` (e.g. `{"w": " Okay", "s": 5.1, "e": 5.4, "speaker": "her"}`):
+a change of speaker always starts a new line, and the layer's `speakers` map colours each line by
+who says it (`"speakers": {"vish": [255, 214, 64, 255], "her": [255, 150, 200, 255]}`); words with no
+speaker, or one not in the map, use `color`.
 `words` is `"scene"` (the scene's words; in the editor, live as you edit them)
 or `{path, offset}`. The box is centered on the layer position (draft_reel:
 `[540, 1580]`); font, size, colors, outline, radius and `pad` [l, t, r, b] are

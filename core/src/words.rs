@@ -2,11 +2,15 @@
 
 use serde::Deserialize;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
 pub struct Word {
     pub w: String,
     pub s: f32,
     pub e: f32,
+    /// Who says it, for two-person conversations: a captions layer colours each
+    /// line by its speaker (`speakers`) and starts a new line when the speaker changes.
+    #[serde(default)]
+    pub speaker: Option<String>,
 }
 
 pub fn load(path: &std::path::Path, offset: f32) -> anyhow::Result<Vec<Word>> {

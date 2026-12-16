@@ -86,6 +86,11 @@ pub struct CaptionsSpec {
     /// on its own, so a row's first word never joins the last row's line).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breaks: Vec<f32>,
+    /// Text colour per speaker (words' `speaker`), e.g. {"vish": [255, 214, 64, 255],
+    /// "eve": [255, 150, 200, 255]}; unlisted or unnamed speakers use `color`.
+    /// A change of speaker always starts a new line.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub speakers: HashMap<String, Rgba>,
 }
 fn d_max() -> usize {
     22
@@ -187,7 +192,8 @@ pub fn events(words: &[Word], spec: &CaptionsSpec) -> Vec<(f32, String)> {
     let mut i = 0;
     while i < ws.len() {
         let r = run(ws[i]);
-        let j = i + ws[i..].iter().take_while(|w| run(w) == r).count();
+        let sp = &ws[i].speaker;
+        let j = i + ws[i..].iter().take_while(|w| run(w) == r && &w.speaker == sp).count();
         let seg = &ws[i..j];
         let joined = seg.iter().map(|w| w.w.trim()).collect::<Vec<_>>().join(" ");
         let sq = smart_quotes(&joined);
@@ -199,6 +205,13 @@ pub fn events(words: &[Word], spec: &CaptionsSpec) -> Vec<(f32, String)> {
     ev.extend(spec.clears.iter().map(|&t| (t, String::new())));
     ev.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     ev
+}
+
+/// The speaker of the line showing at t: lines never span speakers, so it's
+/// the speaker of the last word that has landed by then.
+pub fn speaker_at<'a>(words: &'a [Word], spec: &CaptionsSpec, t: f32) -> Option<&'a str> {
+    let tt = t + spec.lead + 1e-4;
+    words.iter().filter(|w| !w.w.trim().is_empty() && w.s <= tt).max_by(|a, b| a.s.total_cmp(&b.s)).and_then(|w| w.speaker.as_deref())
 }
 
 /// What a captions layer shows at one time.
@@ -299,9 +312,13 @@ pub fn layer_tex(scene: &Scene, assets: &mut Assets, layer: &Layer, spec: &Capti
     look.words = CaptionWords::default();
     look.clears.clear();
     look.breaks.clear();
+    if let Some(c) = speaker_at(&words, spec, t).and_then(|sp| spec.speakers.get(sp)) {
+        look.color = *c;
+    }
+    look.speakers.clear();
     let style = serde_json::to_string(&(&look.font, look.size, look.color, look.fill, look.outline, look.outline_width, look.radius, look.pad, &layer.sticker, &layer.shadow, &layer.glow))?;
     let key = format!("cap|{style}|{:?}|{}|{}", st.text, st.prev, st.word_alpha);
-    let tex = assets.cached_or_build(&key, |a| build(a, layer, spec, &st)).map_err(|e| anyhow!("layer \"{}\": {e:#}", layer.id))?;
+    let tex = assets.cached_or_build(&key, |a| build(a, layer, &look, &st)).map_err(|e| anyhow!("layer \"{}\": {e:#}", layer.id))?;
     Ok(Some((key, tex, st.line, st.dy)))
 }
 
@@ -430,7 +447,7 @@ mod tests {
     fn breaks_start_new_lines() {
         let words: Vec<Word> = [(1.0, "one"), (1.2, "story"), (1.4, "in"), (1.6, "which"), (2.0, "men"), (2.3, "are"), (2.6, "building")]
             .iter()
-            .map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.15 })
+            .map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.15, ..Default::default() })
             .collect();
         let plain = events(&words, &CaptionsSpec::default());
         assert_eq!(plain[4].1, "one story in which men");
@@ -439,7 +456,7 @@ mod tests {
         let texts: Vec<String> = events(&words, &spec).into_iter().map(|e| e.1).collect();
         assert_eq!(texts, ["one", "one story", "one story in", "one story in which", "men", "men are", "men are building"]);
         // quotes pair within a row: a quote opened in one row and closed in the next stay as each row reads them
-        let q: Vec<Word> = [(0.0, "\"Stop"), (1.0, "it\"")].iter().map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.1 }).collect();
+        let q: Vec<Word> = [(0.0, "\"Stop"), (1.0, "it\"")].iter().map(|(s, w)| Word { w: w.to_string(), s: *s, e: s + 0.1, ..Default::default() }).collect();
         let spec = CaptionsSpec { breaks: vec![1.0], ..Default::default() };
         let texts: Vec<String> = events(&q, &spec).into_iter().map(|e| e.1).collect();
         assert_eq!(texts, ["\u{201c}Stop", "it\u{201d}"]);
@@ -462,5 +479,16 @@ mod tests {
         assert_eq!(s.prev, 5);
         assert!(s.word_alpha > 0 && s.word_alpha < 255);
         assert!(state(&ev, &spec, 2.5).is_none());
+    }
+    #[test]
+    fn speakers_split_lines_and_colour_them() {
+        let mk = |s: f32, w: &str, sp: &str| Word { w: w.into(), s, e: s + 0.1, speaker: Some(sp.into()) };
+        let words = vec![mk(0.0, "why", "eve"), mk(0.2, "would", "eve"), mk(0.4, "it", "eve"), mk(1.0, "because", "vish")];
+        let texts: Vec<String> = events(&words, &CaptionsSpec::default()).into_iter().map(|e| e.1).collect();
+        assert_eq!(texts, ["why", "why would", "why would it", "because"]);
+        let spec: CaptionsSpec = serde_json::from_str(r#"{"speakers": {"vish": [255, 214, 64, 255]}}"#).unwrap();
+        assert_eq!(speaker_at(&words, &spec, 0.5), Some("eve"));
+        assert_eq!(speaker_at(&words, &spec, 1.2), Some("vish"));
+        assert_eq!(spec.speakers.get("vish"), Some(&[255, 214, 64, 255]));
     }
 }
