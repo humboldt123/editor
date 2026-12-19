@@ -240,7 +240,7 @@ fn is_draft_vo(v: &f32) -> bool {
 }
 impl Default for Duck {
     fn default() -> Self {
-        Duck { depth_db: d_depth(), attack: d_attack(), release: d_release(), snr_db: Some(12.4), pocket: vec![[550.0, -2.5, 1.0], [1400.0, -3.5, 0.85]], pocket_depth: d_pocket_depth(), spans: vec![], draft_vo_db: d_draft_vo(), key: DuckKey::VoSfx, bandpass: true, threshold_db: d_duck_thresh(), range_db: d_duck_range() }
+        Duck { depth_db: d_depth(), attack: d_attack(), release: d_release(), snr_db: Some(15.5), pocket: vec![[550.0, -2.5, 1.0], [1400.0, -3.5, 0.85]], pocket_depth: d_pocket_depth(), spans: vec![], draft_vo_db: d_draft_vo(), key: DuckKey::VoSfx, bandpass: true, threshold_db: d_duck_thresh(), range_db: d_duck_range() }
     }
 }
 
