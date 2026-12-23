@@ -219,6 +219,11 @@ impl Mouse {
             let (_, a) = self.steps.pop_front().unwrap();
             if let Some((x, y)) = a.split_once(',') {
                 self.pos = pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            } else if let Some(k) = a.strip_prefix("key").and_then(eframe::egui::Key::from_name) {
+                // "5:keyB"
+                for pressed in [true, false] {
+                    raw.events.push(Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+                }
             } else {
                 raw.events.push(Event::PointerButton { pos: self.pos, button: PointerButton::Primary, pressed: a == "down", modifiers: Default::default() });
             }

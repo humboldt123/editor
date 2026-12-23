@@ -66,6 +66,8 @@ enum TlDrag {
     Track { from: u32, start_y: f32, moved: bool },
     Word { i: usize, edge: Edge, start_x: f32, orig: (f32, f32) },
     Sound { i: usize, start_x: f32, orig: f32 },
+    /// A beat marker (index into scene.markers).
+    Marker { i: usize, moved: bool, start_x: f32 },
 }
 
 struct Base {
@@ -94,6 +96,7 @@ enum RowKind {
 enum Hit {
     Ruler,
     End,
+    Marker(usize),
     Keys(Vec<KeyRef>),
     Clip(usize, Edge),
     Caret(RowKind),
@@ -429,6 +432,13 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 ungroup_selected(app);
             }
             divider(ui);
+            if icon_button(ui, ph::MAP_PIN, "Drop a beat marker at the playhead (B; tap it along with the music while it plays). Drag markers in the ruler, right-click one to delete it", true) {
+                drop_marker(app);
+            }
+            if icon_button(ui, ph::DOTS_THREE_OUTLINE, "Spread the selected clips across the markers: each starts on one and lasts to the next", many >= 1 && !app.scene.markers.is_empty()) {
+                spread_clips(app);
+            }
+            divider(ui);
             if icon_button(ui, ph::DIAMOND, "Key position, scale, rotation and opacity at the playhead (K)", has) {
                 key_all(app);
             }
@@ -514,6 +524,39 @@ fn follow_pointer(app: &mut App, ui: &egui::Ui, x: f32, left: f32, right: f32) {
 fn clock(t: f32) -> String {
     let cs = (t * 100.0).round() as i64;
     if cs >= 6000 { format!("{}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100) } else { format!("{}.{:02} s", cs / 100, cs % 100) }
+}
+
+fn drop_marker(app: &mut App) {
+    let t = (app.quantize(app.t) * 1000.0).round() / 1000.0;
+    if app.scene.markers.iter().any(|m| (m - t).abs() < app.frame_dt() * 0.6) {
+        return;
+    }
+    let i = app.scene.markers.partition_point(|m| *m < t);
+    app.scene.markers.insert(i, t);
+    app.status = format!("beat marker {} at {}", app.scene.markers.len(), clock(t));
+    app.edited();
+}
+
+fn spread_clips(app: &mut App) {
+    let mut who = app.tl.clips.clone();
+    if who.is_empty() {
+        who.extend(app.selected);
+    }
+    let root = app.assets.root.clone();
+    let marks = app.scene.markers.clone();
+    let (n, short) = cutout_core::cut::spread(&mut app.scene, &root, &who, &marks, app.ripple);
+    if n == 0 {
+        app.status = "no markers at or after the selected clips (B drops one at the playhead)".into();
+        return;
+    }
+    app.status = format!("{n} clip{} on the markers", if n == 1 { "" } else { "s" });
+    if n < who.len() {
+        app.status += &format!("; {} more than there are markers, so the rest follow on", who.len() - n);
+    }
+    if short > 0 {
+        app.status += &format!("; {short} too short to reach the next one");
+    }
+    app.edited();
 }
 
 fn delete_clips(app: &mut App) {
@@ -700,6 +743,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             if pos.x >= left && pos.y < area.min.y + RULER_H && (pos.x - app.tl.x_of(left, app.scene.duration)).abs() < 7.0 && !crate::projects::in_cover(app) {
                 return Hit::End;
             }
+            // beat markers hang in the lower half of the ruler
+            let near = |m: &f32| (app.tl.x_of(left, *m) - pos.x).abs();
+            let hit = (0..app.scene.markers.len()).filter(|&i| near(&app.scene.markers[i]) <= 6.0).min_by(|&a, &b| near(&app.scene.markers[a]).total_cmp(&near(&app.scene.markers[b])));
+            if let Some(i) = hit.filter(|_| pos.y > area.min.y + RULER_H * 0.45) {
+                return Hit::Marker(i);
+            }
             return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
         }
         let Some(row) = row_at(&rows, pos.y) else { return Hit::Empty };
@@ -760,7 +809,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         match hit_at(app, h) {
             Hit::End | Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) | Hit::Word(_, Edge::In) | Hit::Word(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
             Hit::Keys(_) | Hit::Caret(_) | Hit::Eye(_) | Hit::Lock(_) | Hit::KeyNav(..) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
-            Hit::Sound(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
+            Hit::Sound(_) | Hit::Marker(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
             _ => {}
         }
     }
@@ -770,6 +819,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             match hit_at(app, pos) {
                 Hit::Ruler => app.tl.drag = Some(TlDrag::Scrub),
                 Hit::End => app.tl.drag = Some(TlDrag::End { moved: false, start_x: pos.x }),
+                Hit::Marker(i) => app.tl.drag = Some(TlDrag::Marker { i, moved: false, start_x: pos.x }),
                 Hit::Sound(i) => {
                     app.tl.sound = Some(i);
                     app.tl.word = None;
@@ -976,6 +1026,24 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 }
                 app.tl.drag = Some(TlDrag::Sound { i, start_x, orig });
             }
+            Some(TlDrag::Marker { mut i, mut moved, start_x }) => {
+                moved |= (pos.x - start_x).abs() > 2.0;
+                if moved && i < app.scene.markers.len() {
+                    // it doesn't snap to itself
+                    let old = app.scene.markers.remove(i);
+                    let (t, s) = snap(app, app.tl.t_of(left, pos.x), &[], &[], app.scene.duration, pps, snap_on);
+                    let t = ((t * 1000.0).round() / 1000.0).max(0.0);
+                    i = app.scene.markers.partition_point(|m| *m < t);
+                    app.scene.markers.insert(i, t);
+                    app.tl.snap_line = s;
+                    app.tl.readout = Some((pos, format!("beat at {}", clock(t))));
+                    if t != old {
+                        app.edited();
+                    }
+                    follow_pointer(app, ui, pos.x, left, area.max.x);
+                }
+                app.tl.drag = Some(TlDrag::Marker { i, moved, start_x });
+            }
             Some(TlDrag::End { mut moved, start_x }) => {
                 moved |= (pos.x - start_x).abs() > 3.0;
                 if moved {
@@ -1177,6 +1245,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                     if !add {
                         app.tl.sel.clear();
                     }
+                    let (mut boxed, dur) = (vec![], app.scene.duration);
                     if r.width() > 3.0 || r.height() > 3.0 {
                         for row in &rows {
                             let ky = key_y(row);
@@ -1187,8 +1256,14 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                                 if app.tl.expanded.contains(&t) {
                                     continue;
                                 }
+                                // a clip wholly in the box is picked itself, not its keys
+                                boxed.extend((0..app.scene.layers.len()).filter(|&i| {
+                                    let l = &app.scene.layers[i];
+                                    app.scene.track_of(i) == t && !l.locked && app.tl.x_of(left, l.t_in) >= r.min.x && app.tl.x_of(left, l.end(dur)) <= r.max.x
+                                }));
                             }
                             for (t, ks, _) in row_keys(app, &row.kind) {
+                                let ks: Vec<KeyRef> = ks.into_iter().filter(|k| !boxed.contains(&k.layer)).collect();
                                 let x = app.tl.x_of(left, t);
                                 if x >= r.min.x && x <= r.max.x {
                                     for k in ks {
@@ -1198,6 +1273,17 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                                     }
                                 }
                             }
+                        }
+                        if !boxed.is_empty() {
+                            if !add {
+                                app.tl.clips.clear();
+                            }
+                            for i in boxed {
+                                if !app.tl.clips.contains(&i) {
+                                    app.tl.clips.push(i);
+                                }
+                            }
+                            app.selected = app.tl.clips.first().copied();
                         }
                     } else {
                         app.tl.curve = None;
@@ -1283,6 +1369,18 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if q || w {
             trim_to_playhead(app, q);
         }
+        // every clip on the selected clip's track (else the main one)
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A)) {
+            let s = &app.scene;
+            if let Some(t) = app.selected.map(|i| s.track_of(i)).or_else(|| cutout_core::cut::main_track(s)) {
+                app.tl.clips = (0..s.layers.len()).filter(|&i| s.track_of(i) == t && !s.layers[i].locked).collect();
+                app.selected = app.tl.clips.first().copied();
+                app.tl.sel.clear();
+            }
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::B)) {
+            drop_marker(app);
+        }
         if ungrp {
             ungroup_selected(app);
         } else if grp && !app.tl.clips.is_empty() {
@@ -1332,6 +1430,20 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui) {
             }
             if ui.button(format!("{}  Delete  ⌫", ph::TRASH)).clicked() {
                 delete_selected(app);
+                ui.close_menu();
+            }
+        }
+        Some(Hit::Marker(i)) => {
+            if ui.button(format!("{}  Delete marker", ph::TRASH)).clicked() {
+                if i < app.scene.markers.len() {
+                    app.scene.markers.remove(i);
+                    app.edited();
+                }
+                ui.close_menu();
+            }
+            if ui.button("Delete all markers").clicked() {
+                app.scene.markers.clear();
+                app.edited();
                 ui.close_menu();
             }
         }
@@ -1770,6 +1882,18 @@ fn paint_ruler(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f3
         rp.line_segment([pos2(ex, area.min.y), pos2(ex, area.max.y)], Stroke::new(1.0f32, c.gamma_multiply(0.6)));
         rp.rect_filled(Rect::from_min_max(pos2(ex - 2.0, ruler.min.y + 3.0), pos2(ex + 2.0, ruler.max.y - 3.0)), 2.0, c);
     }
+    // beat markers
+    let c = Color32::from_rgb(120, 220, 170);
+    for (i, &m) in app.scene.markers.iter().enumerate() {
+        let x = tl.x_of(left, m);
+        if x < left || x > area.max.x {
+            continue;
+        }
+        let held = matches!(tl.drag, Some(TlDrag::Marker { i: k, .. }) if k == i);
+        rp.line_segment([pos2(x, ruler.max.y), pos2(x, area.max.y)], Stroke::new(1.0f32, c.gamma_multiply(if held { 0.8 } else { 0.28 })));
+        let y = ruler.max.y - 5.0;
+        rp.add(egui::Shape::convex_polygon(vec![pos2(x, y - 5.0), pos2(x + 4.5, y), pos2(x, y + 5.0), pos2(x - 4.5, y)], if held { Color32::WHITE } else { c }, Stroke::NONE));
+    }
     if let Some(s) = tl.snap_line {
         let x = tl.x_of(left, s);
         rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(255, 70, 200)));
@@ -1808,6 +1932,7 @@ fn snap_targets(app: &App, exclude: &[KeyRef], skip: &[usize]) -> Vec<f32> {
         v.push(w.e);
     }
     v.extend(app.beats.iter().copied());
+    v.extend(app.scene.markers.iter().copied());
     v
 }
 

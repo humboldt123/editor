@@ -461,6 +461,65 @@ pub fn trim_out(s: &mut Scene, root: &Path, who: &[usize], t: f32, ripple: bool)
     s.layers[lead].end(s.duration)
 }
 
+/// Put `who` on the markers, in the order they play: each starts on one and
+/// lasts to the next. The first goes on the nearest marker at or after where it
+/// starts now (a little before counts). A video too short to reach the next
+/// marker ends when it runs out; clips past the last marker keep their length
+/// and follow on. With `ripple`, what came after them on the main track still
+/// does. Returns (clips put on a marker, clips too short).
+pub fn spread(s: &mut Scene, root: &Path, who: &[usize], markers: &[f32], ripple: bool) -> (usize, usize) {
+    let dur = s.duration;
+    // a clip's linked partners come along; they aren't clips of their own here
+    let mut lead: Vec<usize> = vec![];
+    let mut order = who.to_vec();
+    order.sort_by(|&a, &b| (s.layers[a].t_in, s.track_of(a), a).partial_cmp(&(s.layers[b].t_in, s.track_of(b), b)).unwrap());
+    for i in order {
+        // the picture leads its detached sound
+        let ps = crate::link::partners(s, i);
+        let sound = |j: usize| matches!(s.layers[j].kind, LayerKind::Audio(_));
+        if s.layers[i].locked || ps.iter().any(|p| lead.contains(p)) || (sound(i) && ps.iter().any(|&p| who.contains(&p) && !sound(p))) {
+            continue;
+        }
+        lead.push(i);
+    }
+    let Some(&first) = lead.first() else { return (0, 0) };
+    let from = s.layers[first].t_in - 0.1;
+    let mut marks: Vec<f32> = markers.iter().copied().filter(|m| *m >= from).collect();
+    marks.sort_by(f32::total_cmp);
+    if marks.is_empty() {
+        return (0, 0);
+    }
+    let all = crate::link::with_partners(s, &lead);
+    let old_end = lead.iter().map(|&i| s.layers[i].end(dur)).fold(0.0, f32::max);
+    let on_main = ripples(s, first);
+    let track = s.track_of(first);
+    let (mut at, mut on, mut short) = (0.0, 0, 0);
+    for (k, &i) in lead.iter().enumerate() {
+        let (a, b) = (s.layers[i].t_in, s.layers[i].end(dur));
+        let start = marks.get(k).copied().unwrap_or(at);
+        on += usize::from(k < marks.len());
+        let len = match marks.get(k + 1) {
+            Some(next) => {
+                let most = (b - a) + slack(&s.layers[i], dur, root).1;
+                short += usize::from(next - start > most + 0.5 / s.fps.max(1.0));
+                (next - start).min(most)
+            }
+            None => b - a,
+        };
+        for j in crate::link::with_partners(s, &[i]) {
+            let e = s.layers[j].end(dur) - b;
+            shift_layer(&mut s.layers[j], start - a);
+            s.layers[j].t_out = Some(ms(start + len + e));
+        }
+        at = start + len;
+    }
+    if ripple && on_main {
+        shift_after(s, track, old_end, at - old_end, &all);
+    }
+    settle(s);
+    (on, short)
+}
+
 /// Drag the start of `who` to time t, skipping into the footage. With
 /// `ripple` the clip stays put and gets shorter from the front. Returns
 /// where the clip starts.
@@ -704,6 +763,33 @@ mod tests {
         let mut e: Scene = serde_json::from_str(r#"{"duration": 5, "layers": [{"id": "t", "type": "text", "text": "hi"}]}"#).unwrap();
         place(&mut e, &[vid("a", 8.0)], Where::End);
         assert_eq!((e.track_of(at(&e, "a")), e.track_of(at(&e, "t")), e.duration), (0, 1, 8.0));
+    }
+
+    #[test]
+    fn spreads_over_markers() {
+        let mut s = blank();
+        place(&mut s, &[photo("a"), photo("b"), photo("c"), photo("d")], Where::End);
+        let who = [at(&s, "c"), at(&s, "a"), at(&s, "b")];
+        // a marker before the first clip isn't used; d still follows c
+        s.layers[who[1]].t_in = 0.5;
+        assert_eq!(spread(&mut s, root(), &who, &[4.0, 0.1, 1.0, 2.5], true), (3, 0));
+        assert_eq!((span(&s, "a"), span(&s, "b"), span(&s, "c")), ((1.0, 2.5), (2.5, 4.0), (4.0, 7.0)));
+        assert_eq!((span(&s, "d"), s.duration), ((7.0, 10.0), 10.0));
+        // more clips than markers: the rest follow on, at their own length
+        let who = [at(&s, "a"), at(&s, "b"), at(&s, "c")];
+        assert_eq!(spread(&mut s, root(), &who, &[1.0, 2.0], true), (2, 0));
+        assert_eq!((span(&s, "a"), span(&s, "b"), span(&s, "c"), span(&s, "d").0), ((1.0, 2.0), (2.0, 3.5), (3.5, 6.5), 6.5));
+        // no markers left for them: nothing moves
+        assert_eq!(spread(&mut s, root(), &who, &[0.2], true), (0, 0));
+        // keys travel with their clip, and markers survive a save (old files have none)
+        let i = at(&s, "a");
+        s.layers[i].transform.scale = serde_json::from_str(r#"[{"t": 1, "v": 0}, {"t": 1.3, "v": 1}]"#).unwrap();
+        spread(&mut s, root(), &[i], &[5.0], false);
+        assert_eq!(s.layers[i].transform.scale.keys[1].t, 5.3);
+        s.markers = vec![1.0, 2.0];
+        let j = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Scene>(&j).unwrap().markers, [1.0, 2.0]);
+        assert!(!serde_json::to_string(&blank()).unwrap().contains("markers"));
     }
 
     #[test]

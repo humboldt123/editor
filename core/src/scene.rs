@@ -138,6 +138,9 @@ pub struct Scene {
     /// Room tone under everything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bed: Option<crate::mix::Bed>,
+    /// Beat markers set by hand (scene times, in order): the timeline snaps to them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<f32>,
     /// Free-form notes: where the scene came from, credits for the post caption.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
@@ -1161,7 +1164,7 @@ impl Scene {
     /// A copy with no layers (cheap: for nested scenes built from some of these layers).
     pub fn clone_shallow(&self) -> Scene {
         let layers = Vec::new();
-        Scene { layers, version: self.version, width: self.width, height: self.height, fps: self.fps, duration: self.duration, fit_length: self.fit_length, background: self.background, camera: self.camera.clone(), effects: self.effects.clone(), audio: None, words: self.words.clone(), sounds: vec![], music: None, vo: None, master: None, bed: None, notes: String::new(), post: vec![], params: vec![], template: None, extra: Default::default() }
+        Scene { layers, version: self.version, width: self.width, height: self.height, fps: self.fps, duration: self.duration, fit_length: self.fit_length, background: self.background, camera: self.camera.clone(), effects: self.effects.clone(), audio: None, words: self.words.clone(), sounds: vec![], music: None, vo: None, master: None, bed: None, markers: vec![], notes: String::new(), post: vec![], params: vec![], template: None, extra: Default::default() }
     }
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.id == id)
