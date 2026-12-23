@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(track(&s, 0, PropId::MaskFeather(0)).unwrap().len(), 2);
         assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().len(), 3);
         // moving the clip moves effect keys too
-        shift_extra(&mut s.layers[0], 1.0);
+        cutout_core::cut::shift_layer(&mut s.layers[0], 1.0);
         assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().time(0), 1.0);
         track_mut(&mut s, 0, PropId::Effect(1, 0)).unwrap().remove(0);
         assert_eq!(track(&s, 0, PropId::Effect(1, 0)).unwrap().len(), 2);
