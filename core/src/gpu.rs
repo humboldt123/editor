@@ -252,7 +252,7 @@ impl Gpu {
             texs: HashMap::new(),
             frame: 0,
             targets: None,
-            tex_budget: 1200 << 20,
+            tex_budget: (crate::assets::ram() / 12).min(1200 << 20),
             comp_accums: HashMap::new(),
         }
     }

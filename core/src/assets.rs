@@ -2,6 +2,7 @@
 //! textures, caching both. A texture's key changes whenever anything that
 //! affects its pixels changes, so the GPU backend can upload each key once.
 
+use crate::plan;
 use crate::raster::{self, Tex};
 use crate::scene::{BakedSpec, ImageSpec, Layer, LayerKind, SolidSpec, TextSpec};
 use anyhow::{anyhow, Context, Result};
@@ -18,11 +19,28 @@ pub(crate) use media_assets::video_scale_step;
 pub use media_assets::{playback, register_proxy, set_playback, set_use_proxies, DECODED, RESTARTS};
 
 /// Decoded photos kept in memory.
-const SOURCE_BUDGET: usize = 1 << 30;
+fn source_budget() -> usize {
+    (ram() / 16).min(1 << 30)
+}
+
+/// The computer's memory, bytes (8 GB when it can't be told).
+pub fn ram() -> usize {
+    static R: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let mac = || String::from_utf8(std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?.stdout).ok()?.trim().parse().ok();
+        let linux = || std::fs::read_to_string("/proc/meminfo").ok()?.lines().next()?.split_whitespace().nth(1)?.parse::<usize>().ok().map(|k| k * 1024);
+        mac().or_else(linux).unwrap_or(8 << 30)
+    })
+}
+
+/// Photos with more pixels than this are kept smaller in the editor.
+const BIG_PHOTO: u32 = 3_000_000;
 
 pub struct Assets {
     pub root: PathBuf,
     sources: Shared<HashMap<PathBuf, (Arc<RgbaImage>, u64)>>,
+    /// Photo sizes (upright), read from the file's header once.
+    dims: Shared<HashMap<PathBuf, (u32, u32)>>,
     texs: HashMap<String, (Arc<Tex>, u64)>,
     fonts: Shared<HashMap<String, ab_glyph::FontArc>>,
     seqs: Shared<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
@@ -32,13 +50,16 @@ pub struct Assets {
     /// Editor mode: slow work (image textures, decoding paused video frames) runs on
     /// worker threads and the layer keeps its previous texture until it's done.
     pub background: bool,
+    /// Keep big photos at about the size they're shown: the editor, and renders
+    /// of `fit_length` scenes (others render from the full photo, as they always did).
+    pub small: bool,
     pending: Shared<HashSet<String>>,
     arrived: Shared<Vec<(String, std::result::Result<Tex, String>)>>,
     /// Paused video frames being decoded (the editor keeps repainting meanwhile).
     decoding: Shared<HashSet<PathBuf>>,
     failed: HashMap<String, String>,
     /// Last texture shown per layer id, shown while a new one builds.
-    stale: HashMap<String, (String, Arc<Tex>)>,
+    stale: HashMap<String, (String, Arc<Tex>, u64)>,
     fresh: bool,
     /// Caption words: files cached by mtime, plus the editor's live copy of the scene's words.
     pub captions: crate::captions::Cache,
@@ -77,12 +98,14 @@ impl Assets {
         Assets {
             root: root.into(),
             sources: Default::default(),
+            dims: Default::default(),
             texs: HashMap::new(),
             fonts: Default::default(),
             seqs: Default::default(),
             tick: 0,
-            budget_bytes: 1500 << 20,
+            budget_bytes: (ram() / 12).min(1500 << 20),
             background: false,
+            small: false,
             pending: Default::default(),
             arrived: Default::default(),
             decoding: Default::default(),
@@ -99,6 +122,8 @@ impl Assets {
     fn worker(&self) -> Assets {
         let mut w = Assets::new(self.root.clone());
         w.sources = self.sources.clone();
+        w.dims = self.dims.clone();
+        w.small = self.small || self.background;
         w.fonts = self.fonts.clone();
         w.seqs = self.seqs.clone();
         w
@@ -140,6 +165,7 @@ impl Assets {
             }
             self.fresh = true;
         }
+        self.evict();
         std::mem::take(&mut self.fresh)
     }
 
@@ -167,37 +193,50 @@ impl Assets {
     }
 
     /// Playback: have a photo's texture ready before it comes on.
-    pub(crate) fn look_ahead_still(&mut self, l: &Layer) {
+    pub(crate) fn look_ahead_still(&mut self, scene: &crate::scene::Scene, l: &Layer, res: f32) {
         if !matches!(l.kind, LayerKind::Image(_)) {
             return;
         }
-        if let Ok(k) = self.key_for(l, l.t_in) {
+        let k = plan::still_shown(scene, l, l.t_in, res).map_or(1.0, |s| self.still_k(l, s));
+        if let Ok(k) = with_raster_k(k, || self.key_for(l, l.t_in)) {
             if !self.texs.contains_key(&k) && !self.failed.contains_key(&k) {
-                self.spawn_build(k, l.clone(), l.t_in);
+                let rk = key_scale(&k);
+                with_raster_k(rk, || self.spawn_build(k, l.clone(), l.t_in));
             }
         }
     }
 
     /// Decoded source image (straight alpha), cached by path.
     pub fn source(&self, path: &Path) -> Result<Arc<RgbaImage>> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TICK: AtomicU64 = AtomicU64::new(0);
-        let now = TICK.fetch_add(1, Ordering::Relaxed);
-        if let Some(i) = self.sources.lock().unwrap().get_mut(path) {
-            i.1 = now;
-            return Ok(i.0.clone());
+        if let Some(i) = self.cached_source(path) {
+            return Ok(i);
         }
-        let img = crate::probe::open_image(path)?.to_rgba8();
-        let img = Arc::new(img);
+        let img = Arc::new(crate::probe::open_image(path)?.to_rgba8());
+        self.keep_source(path.to_path_buf(), img.clone());
+        Ok(img)
+    }
+
+    fn source_tick() -> u64 {
+        static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn cached_source(&self, key: &Path) -> Option<Arc<RgbaImage>> {
+        self.sources.lock().unwrap().get_mut(key).map(|i| {
+            i.1 = Self::source_tick();
+            i.0.clone()
+        })
+    }
+
+    fn keep_source(&self, key: PathBuf, img: Arc<RgbaImage>) {
         let mut all = self.sources.lock().unwrap();
-        all.insert(path.to_path_buf(), (img.clone(), now));
+        all.insert(key, (img, Self::source_tick()));
         // a year of phone photos is far more than fits: drop the ones used longest ago
         let mut total: usize = all.values().map(|s| s.0.as_raw().len()).sum();
-        while total > SOURCE_BUDGET && all.len() > 1 {
+        while total > source_budget() && all.len() > 1 {
             let Some(old) = all.iter().min_by_key(|(_, s)| s.1).map(|(p, _)| p.clone()) else { break };
             total -= all.remove(&old).map_or(0, |s| s.0.as_raw().len());
         }
-        Ok(img)
     }
 
     pub fn font(&self, name: &str) -> Result<ab_glyph::FontArc> {
@@ -340,7 +379,7 @@ impl Assets {
             Ok(k) => k,
             Err(e) if e.downcast_ref::<Pending>().is_some() => {
                 self.loading += 1;
-                return Ok(self.stale.get(&layer.id).cloned());
+                return Ok(self.stale.get(&layer.id).map(|(k, t, _)| (k.clone(), t.clone())));
             }
             Err(e) => return Err(e),
         };
@@ -348,7 +387,7 @@ impl Assets {
         if let Some((tex, used)) = self.texs.get_mut(&key) {
             *used = self.tick;
             let tex = tex.clone();
-            self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
+            self.stale.insert(layer.id.clone(), (key.clone(), tex.clone(), self.tick));
             return Ok(Some((key, tex)));
         }
         if let Some(e) = self.failed.get(&key) {
@@ -357,9 +396,9 @@ impl Assets {
         if self.background && matches!(layer.kind, LayerKind::Image(_)) {
             self.spawn_build(key, layer.clone(), t);
             self.loading += 1;
-            return Ok(self.stale.get(&layer.id).cloned());
+            return Ok(self.stale.get(&layer.id).map(|(k, t, _)| (k.clone(), t.clone())));
         }
-        if let Some((k, tex)) = self.stale.get(&layer.id) {
+        if let Some((k, tex, _)) = self.stale.get(&layer.id) {
             if *k == key {
                 return Ok(Some((key, tex.clone())));
             }
@@ -369,7 +408,7 @@ impl Assets {
         if !(self.background && media_assets::playback() && matches!(layer.kind, LayerKind::Baked(_))) {
             self.texs.insert(key.clone(), (tex.clone(), self.tick));
         }
-        self.stale.insert(layer.id.clone(), (key.clone(), tex.clone()));
+        self.stale.insert(layer.id.clone(), (key.clone(), tex.clone(), self.tick));
         self.evict();
         Ok(Some((key, tex)))
     }
@@ -379,12 +418,19 @@ impl Assets {
     pub fn prebuild(&mut self, scene: &crate::scene::Scene, times: &[f32]) {
         use rayon::prelude::*;
         let mut todo: Vec<(String, &Layer, f32)> = vec![];
+        // hundreds of photos: only the first ones now, playback loads the rest as they come up
+        let many = scene.layers.iter().filter(|l| matches!(l.kind, LayerKind::Image(_))).count() > 80;
+        let from = times.first().copied().unwrap_or(0.0);
         let mut seen = std::collections::HashSet::new();
         for &t in times {
             // the editor decodes video frames when they're drawn (a frame per prebuild time
             // would start hundreds of seeking decoders before anything shows)
             for l in scene.layers.iter().filter(|l| l.visible_at(t) && !(self.background && matches!(l.kind, LayerKind::Baked(_)))) {
-                if let Ok(k) = self.key_for(l, t) {
+                if self.background && many && matches!(l.kind, LayerKind::Image(_)) && t > from + 15.0 {
+                    continue;
+                }
+                let rk = if self.background || self.small { plan::still_shown(scene, l, t, if self.background { 0.9 } else { 1.0 }).map_or(1.0, |s| self.still_k(l, s)) } else { 1.0 };
+                if let Ok(k) = with_raster_k(rk, || self.key_for(l, t)) {
                     if !self.texs.contains_key(&k) && seen.insert(k.clone()) {
                         todo.push((k, l, t));
                     }
@@ -393,11 +439,13 @@ impl Assets {
         }
         if self.background {
             for (k, l, t) in todo {
-                self.spawn_build(k, l.clone(), t);
+                let rk = if matches!(l.kind, LayerKind::Image(_)) { key_scale(&k) } else { 1.0 };
+                with_raster_k(rk, || self.spawn_build(k, l.clone(), t));
             }
             return;
         }
-        let built: Vec<(String, Option<Tex>)> = todo.par_iter().map(|(k, l, t)| (k.clone(), self.build(l, *t).ok())).collect();
+        let scale = |k: &str, l: &Layer| if matches!(l.kind, LayerKind::Image(_)) { key_scale(k) } else { 1.0 };
+        let built: Vec<(String, Option<Tex>)> = todo.par_iter().map(|(k, l, t)| (k.clone(), with_raster_k(scale(k, l), || self.build(l, *t)).ok())).collect();
         for (k, tex) in built.into_iter() {
             if let Some(tex) = tex {
                 self.tick += 1;
@@ -419,6 +467,11 @@ impl Assets {
     }
 
     fn evict(&mut self) {
+        // the last picture of a layer that's long off screen isn't needed
+        if self.stale.len() > 48 {
+            let tick = self.tick;
+            self.stale.retain(|_, s| s.2 + 256 > tick);
+        }
         let total: usize = self.texs.values().map(|(t, _)| t.bytes()).sum();
         if total <= self.budget_bytes {
             return;
@@ -646,7 +699,63 @@ impl Assets {
         Ok(out)
     }
 
+    /// The editor keeps a big photo at about the size it's shown (1/2, 1/4, …
+    /// of its own; `shown` = output px per photo px at its biggest).
+    pub(crate) fn still_k(&self, layer: &Layer, shown: f32) -> f32 {
+        let LayerKind::Image(s) = &layer.kind else { return 1.0 };
+        if !(self.background || self.small) || !(shown < 0.5) || !plain_photo(layer, s) {
+            return 1.0;
+        }
+        let path = self.resolve(&s.path);
+        let known = self.dims.lock().unwrap().get(&path).copied();
+        let (w, h) = known.unwrap_or_else(|| {
+            let d = crate::probe::image_size(&path).unwrap_or((0, 0));
+            self.dims.lock().unwrap().insert(path, d);
+            d
+        });
+        if w.saturating_mul(h) < BIG_PHOTO {
+            return 1.0;
+        }
+        let mut k = 1.0;
+        while k > 1.0 / 32.0 && k / 2.0 >= shown {
+            k /= 2.0;
+        }
+        k
+    }
+
+    /// A photo at k (a power of 1/2) of its size: each pixel the average of the ones it covers.
+    fn source_small(&self, path: &Path, k: f32) -> Result<(Arc<RgbaImage>, [f32; 2])> {
+        let key = PathBuf::from(format!("{}|x{k}", path.display()));
+        let size = |img: &RgbaImage| self.dims.lock().unwrap().get(path).map_or([img.width() as f32 / k, img.height() as f32 / k], |d| [d.0 as f32, d.1 as f32]);
+        if let Some(i) = self.cached_source(&key) {
+            let s = size(&i);
+            return Ok((i, s));
+        }
+        let mut img = crate::probe::open_image(path)?.to_rgba8();
+        let mut at = 1.0;
+        while at > k {
+            img = halve(&img);
+            at /= 2.0;
+        }
+        let img = Arc::new(img);
+        self.keep_source(key, img.clone());
+        let s = size(&img);
+        Ok((img, s))
+    }
+
     fn build_image(&self, layer: &Layer, s: &ImageSpec, t: f32) -> Result<Tex> {
+        let k = raster_k();
+        if k < 1.0 && (self.background || self.small) && plain_photo(layer, s) {
+            let (src, [w, h]) = self.source_small(&self.resolve(&s.path), k)?;
+            let mut img = (*src).clone();
+            if s.flip_x {
+                image::imageops::flip_horizontal_in_place(&mut img);
+            }
+            // an odd size leaves part of a pixel past the edge
+            let origin = [if s.flip_x { img.width() as f32 - w * k } else { 0.0 }, 0.0];
+            raster::adjust(&mut img, &s.adjust);
+            return Ok(Self::with_prescaled(|| Self::finish_t(layer, img, origin, [w * k, h * k], t)));
+        }
         let (file, cell) = if s.is_flipbook() { self.flip_frame(s, layer, t)? } else { (s.path.clone(), None) };
         let src = self.source(&self.resolve(&file))?;
         let (sw, sh) = (src.width() as f32, src.height() as f32);
@@ -804,6 +913,45 @@ fn tile_image(src: &RgbaImage, origin: [f32; 2], size: [f32; 2], tile: &crate::s
 thread_local! {
     static RASTER_K: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     static PRESCALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A photo shown as it is: no crop, tiling, flipbook or highlighter, whose texture may be built small.
+fn plain_photo(layer: &Layer, s: &ImageSpec) -> bool {
+    s.crop.is_none() && s.marks.is_empty() && s.tile.is_none() && s.sheet.is_none() && !s.is_flipbook() && layer.sampling != crate::fx::Sampling::Nearest
+}
+
+/// The scale a photo's texture key was made at (a layer can be showing its previous texture).
+pub(crate) fn key_scale(key: &str) -> f32 {
+    key.rsplit_once("|x").and_then(|(_, k)| k.parse().ok()).unwrap_or(1.0)
+}
+
+/// Half the size, each pixel the average of four (by alpha, so clear pixels don't darken edges).
+fn halve(img: &RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let src = img.as_raw();
+    let (nw, nh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut out = vec![0u8; nw as usize * nh as usize * 4];
+    for y in 0..nh as usize {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h as usize - 1));
+        for x in 0..nw as usize {
+            let (x0, x1) = (2 * x, (2 * x + 1).min(w as usize - 1));
+            let mut c = [0u32; 3];
+            let mut a = 0u32;
+            for i in [y0 * w as usize + x0, y0 * w as usize + x1, y1 * w as usize + x0, y1 * w as usize + x1] {
+                let p = &src[i * 4..i * 4 + 4];
+                a += p[3] as u32;
+                for k in 0..3 {
+                    c[k] += p[k] as u32 * p[3] as u32;
+                }
+            }
+            let o = &mut out[(y * nw as usize + x) * 4..][..4];
+            for k in 0..3 {
+                o[k] = if a > 0 { ((c[k] + a / 2) / a) as u8 } else { 0 };
+            }
+            o[3] = ((a + 2) / 4) as u8;
+        }
+    }
+    RgbaImage::from_raw(nw, nh, out).unwrap()
 }
 
 /// Texture px per layer px for textures built now (1 normally).

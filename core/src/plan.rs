@@ -700,6 +700,31 @@ fn whole_frame(assets: &mut Assets, items: &mut Vec<DrawItem>, fx: &[crate::fx::
     })
 }
 
+/// How big a photo gets: output px per photo px at the largest of its scale keys (so popping
+/// in from nothing doesn't rebuild it at every size). None when it isn't a photo.
+fn still_size(layer: &Layer, p: &Pose, lview: &Affine) -> Option<f32> {
+    if !matches!(layer.kind, LayerKind::Image(_)) {
+        return None;
+    }
+    let peak = layer.transform.scale.keys.iter().fold(p.scale.abs(), |m, k| m.max(k.v.abs()));
+    let big = Pose { scale: peak, ..p.clone() };
+    let s = lview.then_after(&local_to_canvas(&big, [1.0, 1.0])).det().abs().sqrt();
+    // in 3D the near side is bigger than that
+    (s.is_finite() && !is_3d(p)).then_some(s)
+}
+
+/// `still_size` for a layer at t on a stage at scale `res`, before it's drawn.
+pub(crate) fn still_shown(scene: &Scene, layer: &Layer, t: f32, res: f32) -> Option<f32> {
+    if !matches!(layer.kind, LayerKind::Image(_)) {
+        return None;
+    }
+    crate::expr::with_scope(layer_scope(scene, layer, 0, 1), || {
+        let p = pose_in(scene, layer, t);
+        let view = Affine::scale(res, res).then_after(&camera(scene, t));
+        still_size(layer, &p, &view.then_after(&parent_frame(scene, layer, t).0))
+    })
+}
+
 /// One layer (one repeater copy) as a draw item: pose, parents, texture,
 /// effects, masks and matte. Call inside the copy's expression scope.
 fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<crate::fx::CopyOffset>) -> Option<DrawItem> {
@@ -772,12 +797,20 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
                         // counters) is laid out at the size it's shown, unless the full one is at hand
                         kt = ((shown * 8.0).ceil() / 8.0).clamp(0.25, 1.0);
                     }
+                    let photo = if (assets.background || assets.small) && kt == 1.0 { still_size(layer, &p, &lview).map(|s| assets.still_k(layer, s)) } else { None };
+                    kt = photo.unwrap_or(kt);
                     // highlighter marks are sized for the scale the image is shown at (camera aside)
                     let marks = match &layer.kind {
                         LayerKind::Image(im) if !im.marks.is_empty() => Some(crate::marks::shown_for(layer, p.scale, off.map_or(1.0, |o| o.scale), p.scale_xy, pf.det())),
                         _ => None,
                     };
                     let r = crate::marks::with_shown_scale(marks, || crate::assets::with_raster_k(kt, || assets.layer_tex(layer, tt)));
+                    if photo.is_some() {
+                        // it may still be showing the picture made for another size
+                        if let Ok(Some((key, _))) = &r {
+                            kt = crate::assets::key_scale(key);
+                        }
+                    }
                     if matches!(layer.kind, LayerKind::Baked(_)) && assets.background {
                         // a preview frame still on screen from playback is smaller than asked
                         if let Ok(Some((_, tex))) = &r {

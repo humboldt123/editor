@@ -566,7 +566,7 @@ impl Assets {
                 continue;
             }
             let LayerKind::Baked(s) = &l.kind else {
-                self.look_ahead_still(l);
+                self.look_ahead_still(scene, l, res);
                 continue;
             };
             let path = self.resolve(&s.path);
@@ -701,6 +701,7 @@ impl Assets {
         let same = root == self.root;
         let mut a = Assets::new(root);
         a.background = self.background;
+        a.small = self.small;
         a.budget_bytes = self.budget_bytes / 3;
         a.sources = self.sources.clone();
         a.seqs = self.seqs.clone();

@@ -104,8 +104,9 @@ impl Args {
 fn open(path: &str) -> Result<(Scene, Assets)> {
     let p = PathBuf::from(path);
     let scene = Scene::load(&p)?;
-    let root = scene::find_root(&p);
-    Ok((scene, Assets::new(root)))
+    let mut assets = Assets::new(scene::find_root(&p));
+    assets.small = scene.fit_length;
+    Ok((scene, assets))
 }
 
 fn run() -> Result<()> {
