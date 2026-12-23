@@ -56,6 +56,9 @@ pub struct InsertState {
     lib_key: Option<(Option<PathBuf>, PathBuf, Option<SystemTime>)>,
     shelf: usize,
     search: String,
+    /// By date (newest last), and only this month ("2026-07").
+    by_date: bool,
+    month: Option<String>,
     items: Option<(usize, Vec<MediaItem>)>,
     parts: Vec<PartEntry>,
     form: Option<Form>,
@@ -501,11 +504,39 @@ fn media_tab(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new(ph::MAGNIFYING_GLASS).color(T_SUBDUED));
         ui.add(egui::TextEdit::singleline(&mut app.insert.search).hint_text(format!("Search {}", shelf.name)).desired_width(f32::INFINITY));
     });
+    let months: std::collections::BTreeSet<String> = app.insert.items.as_ref().map_or(Default::default(), |(_, v)| v.iter().map(|i| i.date.month()).collect());
+    if app.insert.month.as_ref().is_some_and(|m| !months.contains(m)) {
+        app.insert.month = None;
+    }
+    ui.horizontal(|ui| {
+        for (on, name, tip) in [(false, "Name", "Sort by name"), (true, "Date", "Sort by the date in the name, else the date the file changed")] {
+            if ui.selectable_label(app.insert.by_date == on, RichText::new(name).size(11.5)).on_hover_text(tip).clicked() {
+                app.insert.by_date = on;
+            }
+        }
+        let shown = |m: &str| {
+            let n: usize = m[5..].parse().unwrap_or(1);
+            format!("{} {}", ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(n - 1).min(11)], &m[..4])
+        };
+        let now = app.insert.month.as_deref().map_or("All months".to_string(), shown);
+        egui::ComboBox::from_id_salt("month").selected_text(RichText::new(now).size(11.5)).show_ui(ui, |ui| {
+            ui.selectable_value(&mut app.insert.month, None, "All months");
+            for m in &months {
+                ui.selectable_value(&mut app.insert.month, Some(m.clone()), shown(m));
+            }
+        });
+    });
     ui.add_space(4.0);
     let q = app.insert.search.to_lowercase();
-    let items: Vec<MediaItem> = app.insert.items.as_ref().map_or(vec![], |(_, v)| v.iter().filter(|it| q.is_empty() || it.rel.to_lowercase().contains(&q)).cloned().collect());
+    let month = app.insert.month.clone();
+    let mut items: Vec<MediaItem> = app.insert.items.as_ref().map_or(vec![], |(_, v)| {
+        v.iter().filter(|it| (q.is_empty() || it.rel.to_lowercase().contains(&q)) && month.as_ref().is_none_or(|m| it.date.month() == *m)).cloned().collect()
+    });
+    if app.insert.by_date {
+        items.sort_by_key(|i| i.date);
+    }
     if items.is_empty() {
-        ui.label(RichText::new(if q.is_empty() { "Nothing on this shelf." } else { "No matches." }).color(T_SUBDUED).size(11.5));
+        ui.label(RichText::new(if q.is_empty() && month.is_none() { "Nothing on this shelf." } else { "No matches." }).color(T_SUBDUED).size(11.5));
         return;
     }
     let cols = ((ui.available_width() + 6.0) / (TILE + 6.0)).floor().max(1.0) as usize;
@@ -560,7 +591,12 @@ fn tile(app: &mut App, ui: &mut egui::Ui, it: &MediaItem, mode: Option<InsertMod
         if resp.hovered() {
             p.rect_stroke(img_r, 4.0, Stroke::new(1.5f32, ACCENT), egui::StrokeKind::Inside);
         }
-        let name = it.stem();
+        // "2026-07-17_1530_dinner" is cut off after the date: "7/17 dinner"
+        let stem = it.stem();
+        let name = match stem.strip_prefix(&format!("{}_", it.date.prefix())) {
+            Some(rest) => format!("{}/{} {rest}", it.date.ymd().1, it.date.ymd().2),
+            None => stem,
+        };
         let font = egui::FontId::proportional(10.5);
         let galley = p.layout(name, font, if resp.hovered() { Color32::WHITE } else { T_SUBDUED }, TILE);
         let clip = p.with_clip_rect(Rect::from_min_max(pos2(r.min.x, img_r.max.y), r.max));

@@ -170,6 +170,8 @@ pub struct MediaItem {
     pub abs: PathBuf,
     pub kind: MediaKind,
     pub bytes: u64,
+    /// The date in its name, else when it was last changed.
+    pub date: crate::ingest::Stamp,
 }
 
 impl MediaItem {
@@ -354,8 +356,10 @@ fn list_media(root: &Path, dir: &Path, recursive: bool, kinds: &[MediaKind], out
         if !kinds.is_empty() && !kinds.contains(&kind) {
             continue;
         }
-        let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
-        out.push(MediaItem { rel: rel_of(root, &p), abs: p, kind, bytes });
+        let meta = e.metadata().ok();
+        let bytes = meta.as_ref().map_or(0, |m| m.len());
+        let date = crate::ingest::quick_date(&e.file_name().to_string_lossy(), meta.and_then(|m| m.modified().ok()));
+        out.push(MediaItem { rel: rel_of(root, &p), abs: p, kind, bytes, date });
     }
 }
 

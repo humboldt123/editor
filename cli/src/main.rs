@@ -25,6 +25,10 @@ const USAGE: &str = "usage:
   cutout add    <scene.json> <file>… [--at t] put videos, photos and songs on the timeline, one after another
                                              (at the nearest cut to t, or at the end). Makes the scene,
                                              shaped like the first video, if it isn't there yet
+  cutout ingest <src> <project> [--dry]      copy photos, videos and sounds into the project's assets/,
+                                             named by when they were taken (2026-07-17_1530_name.jpg,
+                                             US Eastern time); skips exact duplicates, and only adds
+                                             what's new when run again. --dry only says what it would do
   cutout check  <scene.json>
   cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
@@ -115,6 +119,7 @@ fn run() -> Result<()> {
         Some("still") if a.pos.len() == 4 => still(&a),
         Some("render") if a.pos.len() == 3 => render(&a),
         Some("add") if a.pos.len() >= 3 => add(&a),
+        Some("ingest") if a.pos.len() == 3 => ingest(&a),
         Some("check") if a.pos.len() == 2 => check(&a),
         Some("bench") if a.pos.len() == 2 => bench(&a),
         Some("mix") if a.pos.len() == 3 => mix_cmd(&a),
@@ -156,6 +161,55 @@ fn add(a: &Args) -> Result<()> {
     }
     s.save(&p)?;
     eprintln!("{}: {}x{} @ {} fps, {:.2} s", p.display(), s.width, s.height, s.fps, s.duration);
+    Ok(())
+}
+
+/// Media into a project's assets/, named by date.
+fn ingest(a: &Args) -> Result<()> {
+    use cutout_core::ingest::{ingest, From};
+    let p = PathBuf::from(&a.pos[2]);
+    if !p.exists() {
+        bail!("{} isn't there: make the project first (in the editor, or `cutout add`)", p.display());
+    }
+    let p = std::fs::canonicalize(&p)?;
+    let dir = if p.is_dir() { p.as_path() } else { p.parent().unwrap() };
+    let dry = a.has("dry");
+    // find_root falls back to the current folder: files must never land there by accident
+    let found = scene::find_root(&p);
+    let root = if dir.starts_with(&found) && found.join("assets").is_dir() {
+        found
+    } else if dir.join(cutout_core::project::MANIFEST).is_file() || dir.join(cutout_core::library::FILE_NAME).is_file() {
+        dir.to_path_buf()
+    } else {
+        bail!("{} isn't a Cutout project (no project.json or library.json)", dir.display());
+    };
+    let r = ingest(Path::new(&a.pos[1]), &root, dry, |i, n| {
+        if i % 25 == 0 || i == n {
+            eprint!("\r  {}%", i * 100 / n.max(1));
+        }
+    })?;
+    eprintln!();
+    for (_, rel, _) in &r.added {
+        println!("{rel}");
+    }
+    for (f, same) in &r.same {
+        println!("duplicate: {} (same as {same})", f.display());
+    }
+    for (f, why) in &r.skipped {
+        println!("skipped: {}: {why}", f.display());
+    }
+    let guess: Vec<_> = r.added.iter().filter(|a| a.2 == From::Modified).collect();
+    if !guess.is_empty() {
+        println!("no date in the file or its name, so these went by the modified time (it may be when it was downloaded):");
+        for (f, rel, _) in &guess {
+            println!("  {} -> {rel}", f.display());
+        }
+    }
+    println!("{} {} of {} files into {}/assets", if dry { "would copy" } else { "copied" }, r.added.len(), r.added.len() + r.same.len() + r.skipped.len(), root.display());
+    for w in [From::Exif, From::Video, From::Name, From::Modified] {
+        println!("  {:>5} dated by {}", r.added.iter().filter(|a| a.2 == w).count(), w.label());
+    }
+    println!("  {:>5} duplicates, {} skipped", r.same.len(), r.skipped.len());
     Ok(())
 }
 

@@ -15,6 +15,7 @@ mod comp;
 pub mod media;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod ingest;
 pub mod library;
 pub mod link;
 pub mod loudnorm;

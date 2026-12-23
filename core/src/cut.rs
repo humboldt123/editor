@@ -106,20 +106,34 @@ fn convert(root: &Path, src: &Path) -> Result<PathBuf> {
         out = dir.join(format!("{stem}_{n}.{to}"));
         n += 1;
     }
+    sips(src, &out, to)?;
+    if let (Ok(f), Some(t)) = (std::fs::File::options().write(true).open(&out), mtime(src)) {
+        let _ = f.set_modified(t);
+    }
+    Ok(out)
+}
+
+/// What a photo has to be converted to before the renderer can show it right (None: nothing).
+pub fn photo_ext(src: &Path) -> Option<&'static str> {
+    let e = ext(src);
+    let jpg = matches!(e.as_str(), "heic" | "heif" | "jpg" | "jpeg");
+    let photo = MediaKind::of(src) == Some(MediaKind::Image);
+    (needs_converting(src) || (photo && wide_photo(src))).then_some(if jpg { "jpg" } else { "png" })
+}
+
+/// Convert a photo to `out` ("jpg" or "png"), in sRGB.
+pub(crate) fn sips(src: &Path, out: &Path, to: &str) -> Result<()> {
     let mut c = std::process::Command::new("sips");
     c.args(["-s", "format", if to == "jpg" { "jpeg" } else { "png" }]);
     if to == "jpg" {
         c.args(["-s", "formatOptions", "92"]);
     }
-    c.args(["-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc"]).arg(src).arg("--out").arg(&out);
+    c.args(["-m", "/System/Library/ColorSync/Profiles/sRGB Profile.icc"]).arg(src).arg("--out").arg(out);
     let o = c.output().context("running sips")?;
     if !o.status.success() || !out.is_file() {
         bail!("couldn't convert {}: {}", src.display(), String::from_utf8_lossy(&o.stderr).trim());
     }
-    if let (Ok(f), Some(t)) = (std::fs::File::options().write(true).open(&out), mtime(src)) {
-        let _ = f.set_modified(t);
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// A canvas for a w x h video: its shape, no bigger than 1080p, even sides.
