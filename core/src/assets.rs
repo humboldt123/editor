@@ -17,9 +17,12 @@ mod media_assets;
 pub(crate) use media_assets::video_scale_step;
 pub use media_assets::{playback, register_proxy, set_playback, set_use_proxies, DECODED, RESTARTS};
 
+/// Decoded photos kept in memory.
+const SOURCE_BUDGET: usize = 1 << 30;
+
 pub struct Assets {
     pub root: PathBuf,
-    sources: Shared<HashMap<PathBuf, Arc<RgbaImage>>>,
+    sources: Shared<HashMap<PathBuf, (Arc<RgbaImage>, u64)>>,
     texs: HashMap<String, (Arc<Tex>, u64)>,
     fonts: Shared<HashMap<String, ab_glyph::FontArc>>,
     seqs: Shared<HashMap<PathBuf, Arc<Vec<PathBuf>>>>,
@@ -163,14 +166,37 @@ impl Assets {
         }
     }
 
+    /// Playback: have a photo's texture ready before it comes on.
+    pub(crate) fn look_ahead_still(&mut self, l: &Layer) {
+        if !matches!(l.kind, LayerKind::Image(_)) {
+            return;
+        }
+        if let Ok(k) = self.key_for(l, l.t_in) {
+            if !self.texs.contains_key(&k) && !self.failed.contains_key(&k) {
+                self.spawn_build(k, l.clone(), l.t_in);
+            }
+        }
+    }
+
     /// Decoded source image (straight alpha), cached by path.
     pub fn source(&self, path: &Path) -> Result<Arc<RgbaImage>> {
-        if let Some(i) = self.sources.lock().unwrap().get(path) {
-            return Ok(i.clone());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TICK: AtomicU64 = AtomicU64::new(0);
+        let now = TICK.fetch_add(1, Ordering::Relaxed);
+        if let Some(i) = self.sources.lock().unwrap().get_mut(path) {
+            i.1 = now;
+            return Ok(i.0.clone());
         }
         let img = crate::probe::open_image(path)?.to_rgba8();
         let img = Arc::new(img);
-        self.sources.lock().unwrap().insert(path.to_path_buf(), img.clone());
+        let mut all = self.sources.lock().unwrap();
+        all.insert(path.to_path_buf(), (img.clone(), now));
+        // a year of phone photos is far more than fits: drop the ones used longest ago
+        let mut total: usize = all.values().map(|s| s.0.as_raw().len()).sum();
+        while total > SOURCE_BUDGET && all.len() > 1 {
+            let Some(old) = all.iter().min_by_key(|(_, s)| s.1).map(|(p, _)| p.clone()) else { break };
+            total -= all.remove(&old).map_or(0, |s| s.0.as_raw().len());
+        }
         Ok(img)
     }
 

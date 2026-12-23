@@ -512,6 +512,7 @@ fn section_header(ui: &mut egui::Ui, icon: &str, title: &str, sub: &str) {
 
 /// The browser, filling the window.
 pub fn browser(app: &mut App, ctx: &egui::Context) {
+    egui::Area::new(egui::Id::new("browser_update")).anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -16.0]).order(egui::Order::Foreground).show(ctx, |ui| crate::update::button(app, ui));
     let b = &mut app.browser;
     b.poll_scan();
     b.collect_thumbs(ctx);
@@ -557,7 +558,7 @@ pub fn browser(app: &mut App, ctx: &egui::Context) {
                     if ui.button(format!("{}  Open file…", ph::FILE)).on_hover_text("Open any scene JSON").clicked() {
                         open_file = true;
                     }
-                    let nb = egui::Button::new(RichText::new(format!("{}  New standalone project…", ph::PLUS)).color(Color32::from_rgb(20, 16, 12)).strong()).fill(ACCENT).corner_radius(4.0);
+                    let nb = egui::Button::new(RichText::new(format!("{}  New project…", ph::PLUS)).color(Color32::from_rgb(20, 16, 12)).strong()).fill(ACCENT).corner_radius(4.0);
                     if ui.add(nb).on_hover_text("A self-contained project (a vlog): its own assets/, library, timeline and cover").clicked() {
                         b.new = Some(NewDialog { standalone: true, parent: root.clone(), name: String::new(), template: Template::Horizontal, error: None });
                     }
@@ -594,7 +595,7 @@ pub fn browser(app: &mut App, ctx: &egui::Context) {
                 }
             }
             if groups.is_empty() {
-                ui.label(RichText::new(format!("No projects in {} yet. A project is a folder with <name>.json (its timeline) or a project.json; make one with New standalone project…", root.display())).color(T_SUBDUED));
+                ui.label(RichText::new(format!("No projects in {} yet. A project is a folder with <name>.json (its timeline) or a project.json; drop a video here, or make one with New project…", root.display())).color(T_SUBDUED));
             }
             for g in &groups {
                 let shown: Vec<&Project> = g.projects.iter().filter(|p| matches(p, &q)).collect();
@@ -645,7 +646,7 @@ pub fn browser(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Title("cutout — Projects".into()));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Title("Cutout — Projects".into()));
 }
 
 fn new_dialog(app: &mut App, ctx: &egui::Context) {
@@ -663,9 +664,24 @@ fn new_dialog(app: &mut App, ctx: &egui::Context) {
             create = true;
         }
         ui.add_space(4.0);
-        for t in Template::ALL {
-            ui.radio_value(&mut d.template, t, t.label());
-        }
+        let (mut w, mut h) = d.template.size();
+        egui::Grid::new("sizes").num_columns(3).spacing([6.0, 4.0]).show(ui, |ui| {
+            for (k, (what, ratio, sw, sh)) in cutout_core::cut::SIZES.into_iter().enumerate() {
+                if ui.add_sized([122.0, 38.0], egui::SelectableLabel::new((w, h) == (sw, sh), RichText::new(format!("{ratio}\n{what}")).size(11.5))).on_hover_text(format!("{sw}×{sh}")).clicked() {
+                    (w, h) = (sw, sh);
+                }
+                if k % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("or any size").color(T_SUBDUED));
+            ui.add(egui::DragValue::new(&mut w).range(16..=8192));
+            ui.label("×");
+            ui.add(egui::DragValue::new(&mut h).range(16..=8192));
+        });
+        d.template = Template::Custom(w & !1, h & !1);
         ui.add_space(4.0);
         let s = project::slug(if d.name.trim().is_empty() { "untitled" } else { &d.name });
         let dest = if d.standalone {

@@ -2,6 +2,7 @@
 
 use crate::timeline::{icon_button, icon_toggle, T_DEFAULT, T_SUBDUED};
 use crate::{App, ACCENT};
+use cutout_core::cut::SIZES;
 use cutout_core::anim::{Ease, Track, Vec2};
 use cutout_core::scene::{self, Adjust, Layer, LayerKind, Prop, Shadow, Sticker, Wobble};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
@@ -65,10 +66,15 @@ pub fn top_bar(app: &mut App, ctx: &egui::Context) {
                         None => format!("{}  Export", ph::EXPORT),
                     };
                     let b = egui::Button::new(RichText::new(label).color(Color32::from_rgb(20, 16, 12)).strong()).fill(ACCENT).min_size(vec2(84.0, 24.0)).corner_radius(4.0);
-                    if ui.add_enabled(!busy, b).on_hover_text("Render this scene (as it is now, saved or not) to renders/cutout/<name>.mp4 with its audio").clicked() {
-                        app.start_export();
+                    if ui.add_enabled(!busy, b).on_hover_text("Save a video or GIF of this (as it is now, saved or not)").clicked() {
+                        if crate::projects::in_cover(app) {
+                            app.start_export();
+                        } else {
+                            app.show_export ^= true;
+                        }
                     }
                     ui.add_space(6.0);
+                    crate::update::button(app, ui);
                     icon_toggle(ui, &mut app.show_ai, ph::SPARKLE, "Ask Claude to edit this scene (⌘J)");
                     ui.add_space(4.0);
                     // playback: stage resolution while playing, and proxies
@@ -173,6 +179,7 @@ pub fn bottom_bar(app: &mut App, ctx: &egui::Context) {
                 }
                 // what's going on in the background, and how playback is keeping up
                 let mut bits: Vec<String> = vec![];
+                bits.extend(crate::import::busy(app));
                 if let Some(p) = app.proxies.status() {
                     bits.push(p);
                 }
@@ -251,6 +258,12 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
             app.tl.clips = vec![app.scene.layers.len() - 1];
             app.edited();
         }
+        "fit" | "fill" => {
+            let root = app.assets.root.clone();
+            if cutout_core::cut::fit_layer(&mut app.scene, &root, i, what == "fill") {
+                app.edited();
+            }
+        }
         "split" | "split_one" => {
             let t = app.quantize(app.t);
             // linked clips (a video and its detached audio) split together
@@ -313,10 +326,8 @@ pub fn layer_action(app: &mut App, i: usize, what: &str) {
         }
         "del" => {
             // with its linked partners, like a real editor
-            for j in cutout_core::link::with_partners(&app.scene, &[i]).into_iter().rev() {
-                app.scene.layers.remove(j);
-            }
-            app.scene.normalize_tracks();
+            let who = cutout_core::link::with_partners(&app.scene, &[i]);
+            cutout_core::cut::remove(&mut app.scene, &who, app.ripple);
             app.selected = None;
             app.tl.clips.clear();
             app.edited();
@@ -366,52 +377,6 @@ pub fn add_image(app: &mut App) {
                 l.shadow = Some(Shadow::default());
             }
         }
-    }
-}
-
-/// A video as a baked layer: frames are pulled once at the video's own frame
-/// rate, sized to the canvas width, and the layer ends where the video does.
-pub fn add_video(app: &mut App) {
-    let dir = app.assets.root.join("renders");
-    let Some(p) = rfd::FileDialog::new().add_filter("video", &["mp4", "mov", "webm", "mkv", "gif"]).set_directory(dir).pick_file() else { return };
-    let probe = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate,width,duration:format=duration", "-of", "default=nw=1"])
-        .arg(&p)
-        .output();
-    let (mut fps, mut w, mut dur) = (30.0f32, 0.0f32, 0.0f32);
-    if let Ok(o) = probe {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let (k, v) = line.split_once('=').unwrap_or(("", ""));
-            match k {
-                "r_frame_rate" => {
-                    if let Some((a, b)) = v.split_once('/') {
-                        let (a, b): (f32, f32) = (a.parse().unwrap_or(30.0), b.parse().unwrap_or(1.0));
-                        if b > 0.0 && a > 0.0 {
-                            fps = (a / b).min(60.0);
-                        }
-                    }
-                }
-                "width" => w = v.parse().unwrap_or(0.0),
-                "duration" => dur = dur.max(v.parse().unwrap_or(0.0)),
-                _ => {}
-            }
-        }
-    }
-    let rel = app.rel(&p);
-    let stem = p.file_stem().map_or("video".to_string(), |s| s.to_string_lossy().to_string());
-    let json = serde_json::json!({ "type": "baked", "path": rel, "fps": (fps * 1000.0).round() / 1000.0 }).to_string();
-    add_layer(app, &stem, &json);
-    if let Some(i) = app.selected {
-        let t_in = app.scene.layers[i].t_in;
-        let l = &mut app.scene.layers[i];
-        if w > 0.0 {
-            l.transform.scale = Track::constant(((app.scene.width as f32 / w) * 1000.0).round() / 1000.0);
-        }
-        if dur > 0.0 && t_in + dur < app.scene.duration {
-            l.t_out = Some(t_in + dur);
-        }
-        app.status = format!("extracting frames of {stem}… (once; cached in renders/cache/baked)");
-        app.edited();
     }
 }
 
@@ -890,35 +855,67 @@ fn scene_inspector_inner(app: &mut App, ui: &mut egui::Ui) -> bool {
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             label(ui, "Canvas");
-            const PRESETS: [(&str, &str, &str, u32, u32); 5] = [
-                (ph::INSTAGRAM_LOGO, "Reel · TikTok · Short", "9:16", 1080, 1920),
-                (ph::MONITOR, "YouTube", "16:9", 1920, 1080),
-                (ph::SQUARE, "Square post", "1:1", 1080, 1080),
-                (ph::DEVICE_TABLET, "Feed post", "4:5", 1080, 1350),
-                (ph::TELEVISION, "4K", "16:9", 3840, 2160),
-            ];
-            let cur = PRESETS.iter().find(|p| p.3 == s.width && p.4 == s.height).map_or(format!("{}  {} × {}", ph::FRAME_CORNERS, s.width, s.height), |p| format!("{}  {} {}", p.0, p.2, p.1));
-            egui::ComboBox::from_id_salt("canvas").width(170.0).selected_text(cur).show_ui(ui, |ui| {
-                for (icon, what, ratio, w, h) in PRESETS {
-                    let name = format!("{icon}  {ratio}  {what}   {w}×{h}");
-                    if ui.selectable_label(s.width == w && s.height == h, name).clicked() {
-                        s.width = w;
-                        s.height = h;
-                        ch = true;
+            let cur = SIZES.iter().find(|p| (p.2, p.3) == (s.width, s.height)).map_or("Custom size".to_string(), |p| format!("{}  {}", p.1, p.0));
+            let mut to = None;
+            egui::ComboBox::from_id_salt("canvas").width(170.0).height(320.0).selected_text(cur).show_ui(ui, |ui| {
+                for (what, ratio, w, h) in SIZES {
+                    if ui.selectable_label((s.width, s.height) == (w, h), format!("{ratio}  {what}   {w}×{h}")).clicked() {
+                        to = Some((w, h));
                     }
                 }
             });
+            if let Some((w, h)) = to {
+                cutout_core::cut::resize_canvas(s, &root, w, h);
+                ch = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Size");
+            let (mut w, mut h) = (s.width, s.height);
+            let a = ui.add_sized([58.0, 20.0], egui::DragValue::new(&mut w).range(16..=8192).update_while_editing(false)).changed();
+            ui.label(RichText::new("×").color(T_SUBDUED));
+            let b = ui.add_sized([58.0, 20.0], egui::DragValue::new(&mut h).range(16..=8192).update_while_editing(false)).changed();
+            if a || b {
+                cutout_core::cut::resize_canvas(s, &root, w, h);
+                ch = true;
+            }
+            // the first video's own shape
+            let first = s.layers.iter().filter_map(|l| if let LayerKind::Baked(b) = &l.kind { Some(root.join(&b.path)) } else { None }).next();
+            if let Some(f) = first {
+                if ui.button("Match video").on_hover_text("The shape of the first video").clicked() {
+                    if let Some(m) = cutout_core::probe::media(&f).ok().filter(|m| m.w > 0) {
+                        let (w, h) = cutout_core::cut::canvas_for(m.w as f32, m.h as f32);
+                        cutout_core::cut::resize_canvas(s, &root, w, h);
+                        ch = true;
+                    }
+                }
+            }
         });
         ui.horizontal(|ui| {
             ui.add_space(24.0);
             label(ui, "Frame rate");
             egui::ComboBox::from_id_salt("fps").selected_text(format!("{} fps", s.fps)).show_ui(ui, |ui| {
-                for f in [24.0, 25.0, 30.0, 60.0] {
+                for f in [24.0, 25.0, 30.0, 50.0, 60.0] {
                     ch |= ui.selectable_value(&mut s.fps, f, format!("{f} fps")).changed();
                 }
             });
         });
-        ch |= num(ui, "Duration", &mut s.duration, 0.05);
+        let mut fit = s.fit_length;
+        if switch(ui, &mut fit, "As long as the clips") {
+            if fit {
+                cutout_core::cut::follow_clips(s);
+            } else {
+                s.fit_length = false;
+            }
+            app.ripple = fit;
+            ch = true;
+        }
+        if num(ui, "Duration", &mut s.duration, 0.05) {
+            // set by hand
+            s.fit_length = false;
+            ch = true;
+        }
         s.duration = s.duration.max(0.1);
         ch |= color_row(ui, "Background", &mut s.background);
     });
@@ -1002,6 +999,9 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     let eps = app.frame_dt() * 0.5;
     let fps = app.scene.fps;
     let dur = app.scene.duration;
+    let fit = app.scene.fit_length;
+    let lim = if fit { 36000.0 } else { dur };
+    let mut new_len = None;
     let root = app.assets.root.clone();
     let taken: Vec<String> = app.scene.layers.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.id.clone()).collect();
     let track = app.scene.track_of(i);
@@ -1025,18 +1025,38 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             ui.add_space(24.0);
             label(ui, "In · Out");
             let mut tin = l.t_in;
-            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut tin).speed(1.0 / fps as f64).range(0.0..=dur).max_decimals(2).suffix(" s")).changed() {
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut tin).speed(1.0 / fps as f64).range(0.0..=lim).max_decimals(2).suffix(" s")).changed() {
                 l.t_in = tin;
                 ch = true;
             }
             let mut out = l.t_out.unwrap_or(dur);
-            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut out).speed(1.0 / fps as f64).range(l.t_in..=dur).max_decimals(2).suffix(" s")).changed() {
-                l.t_out = if out >= dur - 1e-4 { None } else { Some(out) };
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut out).speed(1.0 / fps as f64).range(l.t_in..=lim).max_decimals(2).suffix(" s")).changed() {
+                l.t_out = if !fit && out >= dur - 1e-4 { None } else { Some(out) };
                 ch = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Length");
+            let mut len = l.end(dur) - l.t_in;
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut len).speed(1.0 / fps as f64).range(1.0 / fps..=lim).max_decimals(2).suffix(" s")).on_hover_text("How long the clip lasts: drag or type. It stops where the footage does").changed() {
+                new_len = Some(len);
             }
         });
     });
     section(ui, ph::ARROWS_OUT_CARDINAL, "Transform", |ui| {
+        if matches!(l.kind, LayerKind::Baked(_) | LayerKind::Image(_)) {
+            ui.horizontal(|ui| {
+                ui.add_space(24.0);
+                label(ui, "Frame");
+                if ui.button("Show all").on_hover_text("The whole picture, centered").clicked() {
+                    action = Some("fit");
+                }
+                if ui.button("Fill").on_hover_text("Fill the frame, cropping what sticks out").clicked() {
+                    action = Some("fill");
+                }
+            });
+        }
         let tr = &mut l.transform;
         ch |= row_vec2(ui, "Position", &mut tr.position, t, eps, 1.0);
         ch |= row_f32(ui, "Scale", &mut tr.scale, t, eps, 0.005, -20.0..=20.0);
@@ -1247,6 +1267,9 @@ fn layer_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     if let Some(p) = reparent {
         crate::fx_ui::reparent(&mut app.scene, i, p, t);
         ch = true;
+    }
+    if let Some(len) = new_len {
+        set_length(app, i, len);
     }
     if let Some(a) = action {
         if ch {
@@ -1468,6 +1491,9 @@ fn audio_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     let eps = app.frame_dt() * 0.5;
     let fps = app.scene.fps;
     let dur = app.scene.duration;
+    let fit = app.scene.fit_length;
+    let lim = if fit { 36000.0 } else { dur };
+    let mut new_len = None;
     let root = app.assets.root.clone();
     let taken: Vec<String> = app.scene.layers.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, l)| l.id.clone()).collect();
     let track = app.scene.track_of(i);
@@ -1490,14 +1516,22 @@ fn audio_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
             ui.add_space(24.0);
             label(ui, "In · Out");
             let mut tin = l.t_in;
-            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut tin).speed(1.0 / fps as f64).range(0.0..=dur).max_decimals(2).suffix(" s")).changed() {
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut tin).speed(1.0 / fps as f64).range(0.0..=lim).max_decimals(2).suffix(" s")).changed() {
                 l.t_in = tin;
                 ch = true;
             }
             let mut out = l.t_out.unwrap_or(dur);
-            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut out).speed(1.0 / fps as f64).range(l.t_in..=dur).max_decimals(2).suffix(" s")).changed() {
-                l.t_out = if out >= dur - 1e-4 { None } else { Some(out) };
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut out).speed(1.0 / fps as f64).range(l.t_in..=lim).max_decimals(2).suffix(" s")).changed() {
+                l.t_out = if !fit && out >= dur - 1e-4 { None } else { Some(out) };
                 ch = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            label(ui, "Length");
+            let mut len = l.end(dur) - l.t_in;
+            if ui.add_sized([62.0, 20.0], egui::DragValue::new(&mut len).speed(1.0 / fps as f64).range(1.0 / fps..=lim).max_decimals(2).suffix(" s")).on_hover_text("How long the clip lasts: drag or type. It stops where the footage does").changed() {
+                new_len = Some(len);
             }
         });
     });
@@ -1569,6 +1603,9 @@ fn audio_inspector(app: &mut App, ui: &mut egui::Ui, i: usize) -> bool {
     if muted != app.scene.layers[i].hidden {
         app.scene.layers[i].hidden = muted;
         ch = true;
+    }
+    if let Some(len) = new_len {
+        set_length(app, i, len);
     }
     if let Some(a) = action {
         if ch {
@@ -1977,4 +2014,68 @@ fn mix_sections(ui: &mut egui::Ui, s: &mut cutout_core::Scene, root: &std::path:
         }
     });
     ch
+}
+
+/// Type a clip's length (its linked partners follow).
+fn set_length(app: &mut App, i: usize, len: f32) {
+    let root = app.assets.root.clone();
+    let mut who = vec![i];
+    who.extend(cutout_core::link::partners(&app.scene, i));
+    let t = app.scene.layers[i].t_in + len;
+    cutout_core::cut::trim_out(&mut app.scene, &root, &who, t, app.ripple);
+    app.edited();
+}
+
+/// What to export: a video, a GIF, or a clip for another editor.
+pub fn export_window(app: &mut App, ctx: &egui::Context) {
+    use crate::ExportKind as K;
+    if !app.show_export {
+        return;
+    }
+    let mut open = true;
+    let mut go = false;
+    egui::Window::new("Export").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::RIGHT_TOP, [-10.0, 44.0]).show(ctx, |ui| {
+        ui.set_width(270.0);
+        let o = &mut app.export_opts;
+        ui.horizontal(|ui| {
+            for (k, name, tip) in [(K::Mp4, "Video", "MP4 with sound: Instagram, YouTube, messages"), (K::Gif, "GIF", "No sound, loops"), (K::Mov, "ProRes", "MOV that keeps see-through parts, for another editor (big)")] {
+                if ui.add_sized([82.0, 28.0], egui::SelectableLabel::new(o.kind == k, name)).on_hover_text(tip).clicked() {
+                    o.kind = k;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let gif = o.kind == K::Gif;
+        let long = app.scene.width.max(app.scene.height);
+        let sides: &[u32] = if gif { &[320, 480, 640, 800, 1080] } else { &[1280, 1920, 2560] };
+        let cur = if gif { &mut o.gif_side } else { &mut o.side };
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "Size");
+            for &v in sides.iter().filter(|&&v| v < long) {
+                ui.selectable_value(cur, Some(v), format!("{v}"));
+            }
+            ui.selectable_value(cur, None, "Full");
+        });
+        if gif {
+            ui.horizontal(|ui| {
+                label(ui, "Frames");
+                for f in [10, 15, 25] {
+                    ui.selectable_value(&mut o.gif_fps, f, format!("{f} a second"));
+                }
+            });
+        }
+        ui.add_space(4.0);
+        let (w, h) = o.size(&app.scene);
+        ui.label(RichText::new(format!("{w}×{h}, {:.1} s", app.scene.duration)).size(11.5).color(T_SUBDUED));
+        if gif && app.scene.duration > 15.0 {
+            ui.label(RichText::new("Long GIFs get huge: trim it, or make it smaller.").size(11.5).color(ACCENT));
+        }
+        ui.add_space(6.0);
+        let b = egui::Button::new(RichText::new(format!("Export {}", if gif { "GIF" } else { "video" })).color(Color32::from_rgb(20, 16, 12)).strong()).fill(ACCENT).min_size(vec2(ui.available_width(), 28.0));
+        go = ui.add_enabled(app.export.is_none(), b).clicked();
+    });
+    app.show_export = open && !go;
+    if go {
+        app.start_export();
+    }
 }

@@ -160,3 +160,69 @@ impl PlayStats {
         *self = PlayStats { since: Some(now), t0: t, fps, dropped_total: total, slow, ..Default::default() };
     }
 }
+
+/// CUTOUT_SHOT=<file.png>@<secs>: save a picture of the window then (testing).
+pub struct Shot(Option<(PathBuf, Instant)>);
+impl Default for Shot {
+    fn default() -> Self {
+        Shot(std::env::var("CUTOUT_SHOT").ok().and_then(|v| {
+            let (p, s) = v.rsplit_once('@')?;
+            Some((p.into(), Instant::now() + std::time::Duration::from_secs_f32(s.parse().ok()?)))
+        }))
+    }
+}
+impl Shot {
+    pub fn tick(&mut self, ctx: &eframe::egui::Context) {
+        use eframe::egui;
+        let Some((p, at)) = &self.0 else { return };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        let img = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+        if let Some(c) = img {
+            let bytes: Vec<u8> = c.pixels.iter().flat_map(|q| q.to_array()).collect();
+            if let Some(b) = image::RgbaImage::from_raw(c.size[0] as u32, c.size[1] as u32, bytes) {
+                let _ = b.save(p);
+            }
+            self.0 = None;
+        } else if Instant::now() >= *at {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+    }
+}
+
+/// CUTOUT_MOUSE="2:700,600 2.1:down 2.5:500,600 2.9:up": a scripted mouse
+/// (seconds after launch, window points), so dragging can be tested.
+pub struct Mouse {
+    t0: Instant,
+    steps: std::collections::VecDeque<(f32, String)>,
+    pos: eframe::egui::Pos2,
+}
+impl Default for Mouse {
+    fn default() -> Self {
+        let v = std::env::var("CUTOUT_MOUSE").unwrap_or_default();
+        let steps = v.split_whitespace().filter_map(|s| s.split_once(':').and_then(|(t, a)| Some((t.parse().ok()?, a.to_string())))).collect();
+        Mouse { t0: Instant::now(), steps, pos: Default::default() }
+    }
+}
+impl Mouse {
+    pub fn running(&self) -> bool {
+        !self.steps.is_empty()
+    }
+    pub fn play(&mut self, raw: &mut eframe::egui::RawInput) {
+        use eframe::egui::{pos2, Event, PointerButton};
+        if self.steps.is_empty() {
+            return;
+        }
+        // the real mouse stays out of it
+        raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone));
+        // one step a frame, so none are swallowed
+        if self.steps.front().is_some_and(|s| self.t0.elapsed().as_secs_f32() >= s.0) {
+            let (_, a) = self.steps.pop_front().unwrap();
+            if let Some((x, y)) = a.split_once(',') {
+                self.pos = pos2(x.parse().unwrap_or(0.0), y.parse().unwrap_or(0.0));
+            } else {
+                raw.events.push(Event::PointerButton { pos: self.pos, button: PointerButton::Primary, pressed: a == "down", modifiers: Default::default() });
+            }
+        }
+        raw.events.push(Event::PointerMoved(self.pos));
+    }
+}

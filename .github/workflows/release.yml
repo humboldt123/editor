@@ -1,0 +1,19 @@
+# Push a tag like v0.2.0 (matching Cargo.toml) and the app everyone has offers the update.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      - run: mac/build_app.sh
+      - run: ditto -c -k --keepParent target/Cutout.app target/Cutout.zip
+      - run: gh release create "$GITHUB_REF_NAME" target/Cutout.zip --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

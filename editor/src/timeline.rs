@@ -49,6 +49,8 @@ pub struct TlState {
     pub word: Option<usize>,
     /// Selected sound effect (index into scene.sounds).
     pub sound: Option<usize>,
+    /// How long the clip being trimmed is, next to the pointer.
+    readout: Option<(Pos2, String)>,
 }
 
 enum TlDrag {
@@ -56,11 +58,20 @@ enum TlDrag {
     Keys { start_x: f32, anchor: f32, orig: Vec<f32>, moved: bool },
     /// `orig` holds the dragged clips and their linked partners; `solo`: one
     /// clip picked (it may change track).
-    Clips { lead: usize, start: Pos2, orig: Vec<(usize, Layer)>, edge: Edge, moved: bool, solo: bool },
+    /// `base` is the scene as it was picked up: every move starts from it.
+    Clips { lead: usize, start: Pos2, start_t: f32, orig: Vec<(usize, Layer)>, base: Box<Base>, edge: Edge, moved: bool, solo: bool },
+    /// The project's end, dragged in the ruler.
+    End { moved: bool, start_x: f32 },
     Marquee { start: Pos2, add: bool },
     Track { from: u32, start_y: f32, moved: bool },
     Word { i: usize, edge: Edge, start_x: f32, orig: (f32, f32) },
     Sound { i: usize, start_x: f32, orig: f32 },
+}
+
+struct Base {
+    layers: Vec<Layer>,
+    sounds: Vec<cutout_core::mix::Sound>,
+    duration: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -82,6 +93,7 @@ enum RowKind {
 #[derive(Clone)]
 enum Hit {
     Ruler,
+    End,
     Keys(Vec<KeyRef>),
     Clip(usize, Edge),
     Caret(RowKind),
@@ -333,13 +345,14 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
                 divider(ui);
             }
             ui.menu_button(egui::RichText::new(format!("{}  Add", ph::PLUS)).size(13.0), |ui| {
-                if ui.button(format!("{}  Image…", ph::IMAGE)).clicked() {
+                if ui.button(format!("{}  Videos, photos, songs…  ⌘⇧I", ph::DOWNLOAD_SIMPLE)).on_hover_text("Or drop them on the window from Finder").clicked() {
+                    ui.close_menu();
+                    crate::import::pick(app);
+                }
+                ui.separator();
+                if ui.button(format!("{}  Cutout image…", ph::IMAGE)).clicked() {
                     ui.close_menu();
                     crate::panels::add_image(app);
-                }
-                if ui.button(format!("{}  Video…", ph::FILM_STRIP)).clicked() {
-                    ui.close_menu();
-                    crate::panels::add_video(app);
                 }
                 if ui.button(format!("{}  Audio…", ph::WAVEFORM)).on_hover_text("A sound file as a clip (sound-effects bus; the inspector changes it)").clicked() {
                     ui.close_menu();
@@ -373,8 +386,18 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             divider(ui);
             let has = app.selected.is_some();
             let many = app.tl.clips.len();
-            if icon_button(ui, ph::SCISSORS, "Split the clip at the playhead (⌘B, ⌘K or S)", has) {
-                crate::panels::layer_action(app, app.selected.unwrap(), "split");
+            let any = !app.scene.layers.is_empty();
+            let words = |ui: &mut egui::Ui, icon: &str, name: &str, tip: &str| ui.add_enabled(any, egui::Button::new(egui::RichText::new(format!("{icon} {name}")).size(12.0)).min_size(vec2(0.0, 24.0))).on_hover_text(tip).clicked();
+            if words(ui, ph::ARROW_LINE_RIGHT, "Trim start", "Cut away what's before the playhead (Q)") {
+                trim_to_playhead(app, true);
+            }
+            if words(ui, ph::SCISSORS, "Split", "Split the clip at the playhead (S or ⌘B)") {
+                if let Some(i) = clip_at_playhead(app) {
+                    crate::panels::layer_action(app, i, "split");
+                }
+            }
+            if words(ui, ph::ARROW_LINE_LEFT, "Trim end", "Cut away what's after the playhead (W)") {
+                trim_to_playhead(app, false);
             }
             if icon_button(ui, ph::COPY, "Duplicate clip (⌘D)", has) {
                 crate::panels::layer_action(app, app.selected.unwrap(), "dup");
@@ -414,6 +437,7 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             }
             divider(ui);
             icon_toggle(ui, &mut app.snap, ph::MAGNET, "Snapping (hold ⌘ while dragging to skip)");
+            icon_toggle(ui, &mut app.ripple, ph::ARROWS_IN_LINE_HORIZONTAL, "Close gaps: trimming, deleting or moving a clip on the main track moves the clips after it");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, ph::FRAME_CORNERS, "Fit the whole scene", true) {
                     app.tl.pps = 0.0;
@@ -432,6 +456,66 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// The clip a cut at the playhead means: the selected one if it's there,
+/// else the main video's, else the topmost.
+fn clip_at_playhead(app: &App) -> Option<usize> {
+    let t = app.quantize(app.t);
+    let s = &app.scene;
+    let on = |i: usize| i < s.layers.len() && t > s.layers[i].t_in + 1e-4 && t < s.layers[i].end(s.duration) - 1e-4 && !s.layers[i].locked;
+    if let Some(i) = app.selected.filter(|&i| on(i)) {
+        return Some(i);
+    }
+    let main = cutout_core::cut::main_track(s);
+    (0..s.layers.len()).filter(|&i| on(i)).max_by_key(|&i| (Some(s.track_of(i)) == main, s.track_of(i)))
+}
+
+/// Cut away everything before (or after) the playhead in the clip there.
+pub fn trim_to_playhead(app: &mut App, start: bool) {
+    let Some(i) = clip_at_playhead(app) else {
+        app.status = "put the playhead inside a clip to trim it".into();
+        return;
+    };
+    let t = app.quantize(app.t);
+    let dur = app.scene.duration;
+    // linked partners that span the playhead trim with it
+    let mut who = vec![i];
+    who.extend(cutout_core::link::partners(&app.scene, i).into_iter().filter(|&j| t > app.scene.layers[j].t_in && t < app.scene.layers[j].end(dur)));
+    let root = app.assets.root.clone();
+    if start {
+        // the playhead stays on the frame it was on
+        app.t = cutout_core::cut::trim_in(&mut app.scene, &root, &who, t, app.ripple);
+    } else {
+        cutout_core::cut::trim_out(&mut app.scene, &root, &who, t, app.ripple);
+    }
+    if app.playing.is_some() {
+        app.toggle_play();
+    }
+    app.selected = Some(i);
+    app.tl.clips = vec![i];
+    app.edited();
+    app.t = app.t.min(app.scene.duration - app.frame_dt()).max(0.0);
+}
+
+fn restore(app: &mut App, b: &Base) {
+    app.scene.layers = b.layers.clone();
+    app.scene.sounds = b.sounds.clone();
+    app.scene.duration = b.duration;
+}
+
+/// Dragging near the timeline's sides scrolls it.
+fn follow_pointer(app: &mut App, ui: &egui::Ui, x: f32, left: f32, right: f32) {
+    let v = if x > right - 28.0 { x - (right - 28.0) } else if x < left + 28.0 && app.tl.scroll_t > 0.0 { x - (left + 28.0) } else { return };
+    let dt = ui.input(|i| i.stable_dt).min(0.05);
+    app.tl.scroll_t += v.clamp(-60.0, 60.0) * 12.0 * dt / app.tl.pps;
+    ui.ctx().request_repaint();
+}
+
+/// 75.25 -> "1:15.25"
+fn clock(t: f32) -> String {
+    let cs = (t * 100.0).round() as i64;
+    if cs >= 6000 { format!("{}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100) } else { format!("{}.{:02} s", cs / 100, cs % 100) }
+}
+
 fn delete_clips(app: &mut App) {
     let mut v = app.tl.clips.clone();
     if v.is_empty() {
@@ -441,12 +525,7 @@ fn delete_clips(app: &mut App) {
     let v = cutout_core::link::with_partners(&app.scene, &v);
     app.tl.sel.clear();
     app.tl.curve = None;
-    for i in v.into_iter().rev() {
-        if i < app.scene.layers.len() {
-            app.scene.layers.remove(i);
-        }
-    }
-    app.scene.normalize_tracks();
+    cutout_core::cut::remove(&mut app.scene, &v, app.ripple);
     app.selected = None;
     app.tl.clips.clear();
     app.edited();
@@ -618,6 +697,9 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                     return Hit::Sound(i);
                 }
             }
+            if pos.x >= left && pos.y < area.min.y + RULER_H && (pos.x - app.tl.x_of(left, app.scene.duration)).abs() < 7.0 && !crate::projects::in_cover(app) {
+                return Hit::End;
+            }
             return if pos.x >= left { Hit::Ruler } else { Hit::Empty };
         }
         let Some(row) = row_at(&rows, pos.y) else { return Hit::Empty };
@@ -647,15 +729,24 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             return Hit::Keys(ks);
         }
         if let RowKind::Track(t) = k {
+            // a generous edge, inside the clip and a bit outside it; where two
+            // clips touch, the one under the pointer wins
+            let mut near: Option<(f32, Hit)> = None;
             for i in clips_on(app, t) {
                 let l = &app.scene.layers[i];
                 let x0 = app.tl.x_of(left, l.t_in);
                 let x1 = app.tl.x_of(left, l.end(app.scene.duration));
-                if pos.x > x0 - 5.0 && pos.x < x1 + 5.0 {
-                    let w = (x1 - x0).max(0.0);
-                    let grab = (w * 0.25).clamp(2.0, 6.0);
+                let grab = ((x1 - x0) * 0.3).clamp(2.0, 10.0);
+                if pos.x >= x0 && pos.x < x1 {
                     return if pos.x < x0 + grab { Hit::Clip(i, Edge::In) } else if pos.x > x1 - grab { Hit::Clip(i, Edge::Out) } else { Hit::Clip(i, Edge::Body) };
                 }
+                let (d, e) = if pos.x < x0 { (x0 - pos.x, Edge::In) } else { (pos.x - x1, Edge::Out) };
+                if d < 8.0 && near.as_ref().is_none_or(|n| d < n.0) {
+                    near = Some((d, Hit::Clip(i, e)));
+                }
+            }
+            if let Some((_, h)) = near {
+                return h;
             }
         }
         Hit::Empty
@@ -667,7 +758,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     // hover cursor over clip edges
     if let Some(h) = ui.input(|i| i.pointer.hover_pos()).filter(|h| area.contains(*h) && app.tl.drag.is_none()) {
         match hit_at(app, h) {
-            Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) | Hit::Word(_, Edge::In) | Hit::Word(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
+            Hit::End | Hit::Clip(_, Edge::In) | Hit::Clip(_, Edge::Out) | Hit::Word(_, Edge::In) | Hit::Word(_, Edge::Out) => ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal),
             Hit::Keys(_) | Hit::Caret(_) | Hit::Eye(_) | Hit::Lock(_) | Hit::KeyNav(..) => ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand),
             Hit::Sound(_) => ui.ctx().set_cursor_icon(egui::CursorIcon::Grab),
             _ => {}
@@ -678,6 +769,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if let Some(pos) = ptr.filter(|p| area.contains(*p) && resp.hovered()) {
             match hit_at(app, pos) {
                 Hit::Ruler => app.tl.drag = Some(TlDrag::Scrub),
+                Hit::End => app.tl.drag = Some(TlDrag::End { moved: false, start_x: pos.x }),
                 Hit::Sound(i) => {
                     app.tl.sound = Some(i);
                     app.tl.word = None;
@@ -759,7 +851,9 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                         let orig: Vec<(usize, Layer)> = movers.into_iter().filter(|&c| !app.scene.layers[c].locked).map(|c| (c, app.scene.layers[c].clone())).collect();
                         if !orig.is_empty() {
                             app.scene.normalize_tracks();
-                            app.tl.drag = Some(TlDrag::Clips { lead: i, start: pos, orig, edge, moved: false, solo });
+                            let base = Box::new(Base { layers: app.scene.layers.clone(), sounds: app.scene.sounds.clone(), duration: app.scene.duration });
+                            let start_t = app.tl.t_of(left, pos.x);
+                            app.tl.drag = Some(TlDrag::Clips { lead: i, start: pos, start_t, orig, base, edge, moved: false, solo });
                         }
                     }
                 }
@@ -843,6 +937,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
 
     // ---------------- dragging
     app.tl.snap_line = None;
+    app.tl.readout = None;
     app.tl.scrubbing = false;
     app.tl.drop_track = None;
     let snap_on = app.snap && !mods.command;
@@ -871,7 +966,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
             }
             Some(TlDrag::Sound { i, start_x, orig }) => {
                 if i < app.scene.sounds.len() && (pos.x - start_x).abs() > 2.0 {
-                    let (t, s) = snap(app, orig + (pos.x - start_x) / pps, &[], pps, snap_on);
+                    let (t, s) = snap(app, orig + (pos.x - start_x) / pps, &[], &[], app.scene.duration, pps, snap_on);
                     let t = (t * 1000.0).round() / 1000.0;
                     if t != app.scene.sounds[i].t {
                         app.scene.sounds[i].t = t.clamp(0.0, app.scene.duration);
@@ -881,9 +976,24 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 }
                 app.tl.drag = Some(TlDrag::Sound { i, start_x, orig });
             }
+            Some(TlDrag::End { mut moved, start_x }) => {
+                moved |= (pos.x - start_x).abs() > 3.0;
+                if moved {
+                    let (t, s) = snap(app, app.tl.t_of(left, pos.x), &[], &[], 36000.0, pps, snap_on);
+                    let t = t.max(app.frame_dt());
+                    app.scene.fit_length = false;
+                    app.scene.duration = (t * 1000.0).round() / 1000.0;
+                    app.tl.snap_line = s;
+                    app.tl.readout = Some((pos, format!("ends at {}", clock(t))));
+                    app.status = "project length set by hand (the scene's \u{201c}As long as the clips\u{201d} switch undoes that)".into();
+                    app.edited();
+                    follow_pointer(app, ui, pos.x, left, area.max.x);
+                }
+                app.tl.drag = Some(TlDrag::End { moved, start_x });
+            }
             Some(TlDrag::Scrub) => {
                 let t = app.tl.t_of(left, pos.x);
-                let (t, s) = snap(app, t, &[], pps, snap_on && mods.shift);
+                let (t, s) = snap(app, t, &[], &[], app.scene.duration, pps, snap_on && mods.shift);
                 app.t = t;
                 app.playing = None;
                 app.tl.snap_line = s;
@@ -894,7 +1004,7 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 if (pos.x - start_x).abs() > 2.0 || moved {
                     moved = true;
                     let sel = app.tl.sel.clone();
-                    let (na, s) = snap(app, anchor + (pos.x - start_x) / pps, &sel, pps, snap_on);
+                    let (na, s) = snap(app, anchor + (pos.x - start_x) / pps, &sel, &[], app.scene.duration, pps, snap_on);
                     app.tl.snap_line = s;
                     let delta = na - anchor;
                     let dur = app.scene.duration;
@@ -929,17 +1039,23 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                 }
                 app.tl.drag = Some(TlDrag::Keys { start_x, anchor, orig, moved });
             }
-            Some(TlDrag::Clips { lead, start, orig, edge, mut moved, solo }) => {
+            Some(TlDrag::Clips { lead, start, start_t, orig, base, edge, mut moved, solo }) => {
                 moved |= (pos - start).length() > 3.0;
                 if moved {
-                    let d_raw = (pos.x - start.x) / pps;
+                    restore(app, &base);
+                    let d_raw = app.tl.t_of(left, pos.x) - start_t;
                     let dur = app.scene.duration;
+                    let fit = app.scene.fit_length;
+                    let limit = if fit { 36000.0 } else { dur };
                     let fd = app.frame_dt();
-                    let lead_o = orig.iter().find(|o| o.0 == lead).map(|o| o.1.clone()).unwrap_or_else(|| orig[0].1.clone());
-                    let movers: Vec<usize> = orig.iter().map(|o| o.0).collect();
+                    let lead_o = app.scene.layers[lead].clone();
+                    let mut movers: Vec<usize> = orig.iter().map(|o| o.0).collect();
+                    // the lead first: trims follow it
+                    movers.sort_by_key(|&m| m != lead);
+                    let root = app.assets.root.clone();
                     match edge {
                         Edge::Body => {
-                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
+                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], &movers, limit, pps, snap_on);
                             let mut d = nt - lead_o.t_in;
                             // keep every moved clip inside [0, end]
                             for (_, o) in &orig {
@@ -948,11 +1064,12 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                             app.tl.snap_line = s;
                             // vertical: move to another track when the lead clip fits there
                             let target = if solo { drop_target(app, &rows, pos.y) } else { None };
-                            for (c, o) in &orig {
-                                let mut l = o.clone();
-                                l.t_in = (o.t_in + d).max(0.0);
-                                l.t_out = o.t_out.map(|x| (x + d).min(dur));
-                                shift_layer(&mut l, d);
+                            for (c, _) in &orig {
+                                let mut l = app.scene.layers[*c].clone();
+                                cutout_core::cut::shift_layer(&mut l, d);
+                                if !fit {
+                                    l.t_out = l.t_out.map(|x| x.min(dur));
+                                }
                                 app.scene.layers[*c] = l;
                             }
                             if let Some((t, new_top)) = target {
@@ -964,37 +1081,34 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
                                     app.scene.layers[lead].track = Some(t);
                                     app.scene.layers[lead].group = group_of(app, t).filter(|_| clips_on(app, t).iter().any(|&c| c != lead));
                                     app.tl.drop_track = Some((t, false));
-                                } else if t == lead_o.track.unwrap_or(0) {
-                                    app.scene.layers[lead].track = lead_o.track;
-                                    app.scene.layers[lead].group = lead_o.group.clone();
                                 }
                             }
+                            app.tl.readout = Some((pos, format!("at {}", clock(app.scene.layers[lead].t_in))));
                         }
                         Edge::In => {
-                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], pps, snap_on);
+                            let (nt, s) = snap(app, lead_o.t_in + d_raw, &[], &movers, limit, pps, snap_on);
                             app.tl.snap_line = s;
-                            let d = nt.clamp(0.0, lead_o.end(dur) - fd) - lead_o.t_in;
-                            // linked partners trim by the same amount
-                            for (c, o) in &orig {
-                                let mut l = o.clone();
-                                // trimming the head of a video or comp skips into it, like a real editor
-                                l.retime_in((o.t_in + d).clamp(0.0, (o.end(dur) - fd).max(0.0)));
-                                app.scene.layers[*c] = l;
-                            }
+                            let t = cutout_core::cut::trim_in(&mut app.scene, &root, &movers, nt, app.ripple);
+                            app.peek = Some(t);
                         }
                         Edge::Out => {
-                            let (nt, s) = snap(app, lead_o.end(dur) + d_raw, &[], pps, snap_on);
+                            let (nt, s) = snap(app, lead_o.end(dur) + d_raw, &[], &movers, limit, pps, snap_on);
                             app.tl.snap_line = s;
-                            let d = nt.clamp(lead_o.t_in + fd, dur) - lead_o.end(dur);
-                            for (c, o) in &orig {
-                                let e = (o.end(dur) + d).clamp(o.t_in + fd, dur);
-                                app.scene.layers[*c].t_out = if e >= dur - 1e-4 { None } else { Some(e) };
-                            }
+                            let t = cutout_core::cut::trim_out(&mut app.scene, &root, &movers, nt, app.ripple);
+                            app.peek = Some((t - fd).max(0.0));
                         }
                     }
+                    if edge != Edge::Body {
+                        // the stage shows the frame being cut at
+                        app.interacting = true;
+                        let l = &app.scene.layers[lead];
+                        let (now, was) = (l.end(app.scene.duration) - l.t_in, lead_o.end(dur) - lead_o.t_in);
+                        app.tl.readout = Some((pos, format!("{} long  ({}{:.2} s)", clock(now), if now < was { "\u{2212}" } else { "+" }, (now - was).abs())));
+                    }
                     app.edited();
+                    follow_pointer(app, ui, pos.x, left, area.max.x);
                 }
-                app.tl.drag = Some(TlDrag::Clips { lead, start, orig, edge, moved, solo });
+                app.tl.drag = Some(TlDrag::Clips { lead, start, start_t, orig, base, edge, moved, solo });
             }
             Some(TlDrag::Marquee { start, add }) => {
                 let r = Rect::from_two_pos(start, pos);
@@ -1015,10 +1129,27 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
     }
     if released || !down {
         match app.tl.drag.take() {
-            Some(TlDrag::Clips { lead, moved: true, edge: Edge::Body, solo: true, .. }) => {
+            Some(TlDrag::Clips { lead, base, moved: true, edge: Edge::Body, solo: true, .. }) => {
                 if let Some((t, true)) = ptr.and_then(|p| drop_target(app, &rows, p.y)) {
                     app.scene.layers[lead].track = Some(t);
                     app.scene.layers[lead].group = None;
+                } else if app.ripple {
+                    // along the main track it slots in between the other clips
+                    let (t, track) = (app.scene.layers[lead].t_in, app.scene.track_of(lead));
+                    let moved = app.scene.layers[lead].clone();
+                    let sounds = app.scene.sounds.clone();
+                    restore(app, &base);
+                    if app.scene.track_of(lead) == track && cutout_core::cut::ripples(&app.scene, lead) {
+                        cutout_core::cut::reorder(&mut app.scene, lead, t);
+                    } else {
+                        // (not the main track: leave it, and its partners, where they were dropped)
+                        let d = t - app.scene.layers[lead].t_in;
+                        for j in cutout_core::link::partners(&app.scene, lead) {
+                            cutout_core::cut::shift_layer(&mut app.scene.layers[j], d);
+                        }
+                        app.scene.layers[lead] = moved;
+                        app.scene.sounds = sounds;
+                    }
                 }
                 app.scene.normalize_tracks();
                 app.edited();
@@ -1144,29 +1275,13 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
         if let (true, Some(i)) = (dup, app.selected) {
             crate::panels::layer_action(app, i, "dup");
         }
-        if let (true, Some(i)) = (split, app.selected) {
+        if let (true, Some(i)) = (split, clip_at_playhead(app)) {
             crate::panels::layer_action(app, i, "split");
         }
         // CapCut-style: Q trims the clip's start to the playhead, W its end
         let (q, w) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Q), i.consume_key(Modifiers::NONE, Key::W)));
-        if let Some(i) = app.selected {
-            let t = app.quantize(app.t);
-            let dur = app.scene.duration;
-            let l = &app.scene.layers[i];
-            if (q || w) && t > l.t_in && t < l.end(dur) {
-                // linked partners that span the playhead trim with it
-                for j in cutout_core::link::with_partners(&app.scene, &[i]) {
-                    let lj = &app.scene.layers[j];
-                    if t > lj.t_in && t < lj.end(dur) {
-                        if q {
-                            app.scene.layers[j].retime_in(t);
-                        } else {
-                            app.scene.layers[j].t_out = Some(t);
-                        }
-                    }
-                }
-                app.edited();
-            }
+        if q || w {
+            trim_to_playhead(app, q);
         }
         if ungrp {
             ungroup_selected(app);
@@ -1179,6 +1294,17 @@ fn body(app: &mut App, ui: &mut egui::Ui, area: Rect, resp: &egui::Response) {
 }
 
 fn paint_all(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f32, rows: &[Row]) {
+    // for files dragged in from Finder
+    let tracks = rows.iter().filter_map(|r| if let RowKind::Track(t) = r.kind { Some((t, r.y, r.y + r.h)) } else { None }).collect();
+    p.ctx().data_mut(|d| d.insert_temp(crate::import::rows_id(), crate::import::Rows { area: Some(area), left, scroll_t: app.tl.scroll_t, pps: app.tl.pps, tracks }));
+    if let Some((pos, text)) = &app.tl.readout {
+        let tp = p.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tl_readout")));
+        let g = tp.layout_no_wrap(text.clone(), egui::FontId::proportional(13.0), Color32::WHITE);
+        let r = Rect::from_center_size(*pos + vec2(0.0, -30.0), g.size() + vec2(16.0, 10.0));
+        let r = r.translate(vec2((area.min.x - r.min.x).max(0.0) + (area.max.x - r.max.x).min(0.0), 0.0));
+        tp.rect_filled(r, 5.0, Color32::from_rgb(150, 84, 34));
+        tp.galley(r.min + vec2(8.0, 5.0), g, Color32::WHITE);
+    }
     paint(app, p, area, left, rows_top, rows);
     crate::audio::paint_rows(app, p, area, left, area.min.y + RULER_H);
     paint_ruler(app, p, area, left, rows_top);
@@ -1294,9 +1420,7 @@ fn context_menu(app: &mut App, ui: &mut egui::Ui) {
             let t = app.quantize(app.t);
             let d = t - app.scene.layers[i].t_in;
             let l = &mut app.scene.layers[i];
-            l.t_in = t;
-            l.t_out = l.t_out.map(|o| o + d);
-            shift_layer(l, d);
+            cutout_core::cut::shift_layer(l, d);
             app.edited();
             ui.close_menu();
         }
@@ -1553,7 +1677,7 @@ fn paint_clip(app: &App, lane: &egui::Painter, i: usize, row: &Row, left: f32, a
     if let LayerKind::Captions(c) = &l.kind {
         crate::captions_ui::paint_groups(app, lane, c, r, left, compact);
     }
-    if matches!(l.kind, LayerKind::Audio(_)) {
+    if matches!(l.kind, LayerKind::Audio(_)) || (matches!(l.kind, LayerKind::Baked(_)) && l.audio.as_ref().is_some_and(|a| !a.mute)) {
         crate::audio::paint_clip_wave(app, lane, l, r, left, if l.hidden { Color32::from_white_alpha(50) } else { Color32::from_rgb(150, 220, 205) });
     }
     // text clips say what they say; other clips show their name
@@ -1639,6 +1763,13 @@ fn paint_ruler(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f3
         }
         t += minor;
     }
+    // the project's end: drag it to set the length
+    let ex = tl.x_of(left, dur);
+    if ex >= left {
+        let c = if matches!(tl.drag, Some(TlDrag::End { .. })) { ACCENT } else { T_SUBDUED };
+        rp.line_segment([pos2(ex, area.min.y), pos2(ex, area.max.y)], Stroke::new(1.0f32, c.gamma_multiply(0.6)));
+        rp.rect_filled(Rect::from_min_max(pos2(ex - 2.0, ruler.min.y + 3.0), pos2(ex + 2.0, ruler.max.y - 3.0)), 2.0, c);
+    }
     if let Some(s) = tl.snap_line {
         let x = tl.x_of(left, s);
         rp.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0f32, Color32::from_rgb(255, 70, 200)));
@@ -1656,14 +1787,17 @@ fn paint_ruler(app: &App, p: &egui::Painter, area: Rect, left: f32, rows_top: f3
 }
 
 /// Every time a key or edge may snap to, except the keys being dragged.
-fn snap_targets(app: &App, exclude: &[KeyRef]) -> Vec<f32> {
+fn snap_targets(app: &App, exclude: &[KeyRef], skip: &[usize]) -> Vec<f32> {
     let mut v = vec![0.0, app.scene.duration, app.t];
     for (k, t) in keys::all_keys(&app.scene) {
-        if !exclude.contains(&k) {
+        if !exclude.contains(&k) && !skip.contains(&k.layer) {
             v.push(t);
         }
     }
-    for l in &app.scene.layers {
+    for (i, l) in app.scene.layers.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
         v.push(l.t_in);
         if let Some(o) = l.t_out {
             v.push(o);
@@ -1678,20 +1812,21 @@ fn snap_targets(app: &App, exclude: &[KeyRef]) -> Vec<f32> {
 }
 
 /// Snap t to a target within SNAP_PX, else to the frame grid. Returns (t, snapped target).
-fn snap(app: &App, t: f32, exclude: &[KeyRef], pps: f32, enabled: bool) -> (f32, Option<f32>) {
+/// `skip`: clips being moved (their own edges don't count); `limit`: the latest time allowed.
+fn snap(app: &App, t: f32, exclude: &[KeyRef], skip: &[usize], limit: f32, pps: f32, enabled: bool) -> (f32, Option<f32>) {
     if enabled {
         let th = SNAP_PX / pps;
         let mut best: Option<f32> = None;
-        for c in snap_targets(app, exclude) {
+        for c in snap_targets(app, exclude, skip) {
             if (c - t).abs() < th && best.map_or(true, |b| (c - t).abs() < (b - t).abs()) {
                 best = Some(c);
             }
         }
         if let Some(b) = best {
-            return (b.clamp(0.0, app.scene.duration), Some(b));
+            return (b.clamp(0.0, limit), Some(b));
         }
     }
-    (app.quantize(t), None)
+    (((t * app.scene.fps).round() / app.scene.fps).clamp(0.0, limit), None)
 }
 
 fn set_ease_selected(app: &mut App, e: Ease) {
@@ -1773,58 +1908,6 @@ fn paste(app: &mut App) {
     if !new_sel.is_empty() {
         app.tl.sel = new_sel;
         app.edited();
-    }
-}
-
-fn shift_layer(l: &mut Layer, d: f32) {
-    let tr = &mut l.transform;
-    for k in &mut tr.position.keys {
-        k.t += d;
-    }
-    for k in &mut tr.anchor.keys {
-        k.t += d;
-    }
-    for t in [&mut tr.scale, &mut tr.rotation, &mut tr.opacity, &mut tr.z, &mut tr.yaw, &mut tr.pitch] {
-        if t.is_animated() {
-            for k in &mut t.keys {
-                k.t += d;
-            }
-        }
-    }
-    if !l.transform.position.is_animated() {
-        l.transform.position.keys[0].t = 0.0;
-    }
-    if !l.transform.anchor.is_animated() {
-        l.transform.anchor.keys[0].t = 0.0;
-    }
-    if let LayerKind::Text(tx) = &mut l.kind {
-        if let Some(v) = &mut tx.value {
-            if v.is_animated() {
-                for k in &mut v.keys {
-                    k.t += d;
-                }
-            }
-        }
-    }
-    for s in &mut l.shake {
-        s.t += d;
-    }
-    keys::shift_extra(l, d);
-    for tr in keys::text_fx_tracks(l) {
-        if tr.is_animated() {
-            for k in &mut tr.keys {
-                k.t += d;
-            }
-        }
-    }
-    if let LayerKind::Image(im) = &mut l.kind {
-        for m in &mut im.marks {
-            if m.progress.is_animated() {
-                for k in &mut m.progress.keys {
-                    k.t += d;
-                }
-            }
-        }
     }
 }
 

@@ -14,7 +14,7 @@
 use super::{Assets, Pending};
 use crate::plan::FramePlan;
 use crate::raster::Tex;
-use crate::scene::{BakedSpec, Layer, Scene};
+use crate::scene::{BakedSpec, Layer, LayerKind, Scene};
 use anyhow::{anyhow, Result};
 use image::RgbaImage;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -551,6 +551,46 @@ impl Assets {
             }
         }
         Ok((format!("{}@{}:{}x{}#{i}", src.path.display(), s.fps, src.w, src.h), i))
+    }
+
+    /// Playback at t: start decoding the videos that come on within the next
+    /// moment, so a cut from one clip to the next shows no gap. `res` is the
+    /// stage's scale. (A clip that turns out to be shown at another size
+    /// still has these frames to show meanwhile.)
+    pub fn look_ahead(&mut self, scene: &Scene, t: f32, res: f32) {
+        if !(self.background && playback()) {
+            return;
+        }
+        for l in &scene.layers {
+            if l.hidden || l.t_in <= t || l.t_in > t + HORIZON + 0.3 {
+                continue;
+            }
+            let LayerKind::Baked(s) = &l.kind else {
+                self.look_ahead_still(l);
+                continue;
+            };
+            let path = self.resolve(&s.path);
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(info) = self.video_info(&path, s.fps) else { continue };
+            let shown = l.transform.scale.eval(l.t_in).abs() * scene.camera.zoom.eval(l.t_in) * res;
+            let Ok((src, _)) = self.video_src(&path, s.fps, info, video_scale_step(shown)) else { continue };
+            let step = 1.0 / s.fps.max(1.0);
+            let (mut list, mut due) = (vec![], vec![]);
+            for j in 0..(0.6 / step) as usize + 1 {
+                let tj = l.t_in + (j as f32 + 0.01) * step;
+                if l.t_out.is_some_and(|o| tj >= o) {
+                    break;
+                }
+                let k = Self::baked_frame(s, l, tj, info.n);
+                if !list.contains(&k) {
+                    list.push(k);
+                    due.push(tj - t);
+                }
+            }
+            want_frames(&src, &l.id, info.n, list, due, &self.arrived);
+        }
     }
 
     /// The frame isn't decoded at the size wanted: the same frame at another

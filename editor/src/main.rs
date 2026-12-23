@@ -10,6 +10,7 @@ mod captions_ui;
 mod cover;
 mod diag;
 mod fx_ui;
+mod import;
 mod insert;
 mod keys;
 mod overlay;
@@ -20,6 +21,7 @@ mod proxy;
 mod shape_ui;
 mod stage;
 mod timeline;
+mod update;
 
 use cutout_core::gpu::Gpu;
 use cutout_core::{plan, scene, Assets, Scene};
@@ -28,11 +30,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 fn main() -> eframe::Result<()> {
+    // opened from Applications, PATH is bare: Homebrew's ffmpeg has to be found
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        if !dirs.iter().any(|x| x == Path::new(d)) {
+            dirs.push(d.into());
+        }
+    }
+    if let Ok(p) = std::env::join_paths(dirs) {
+        std::env::set_var("PATH", p);
+    }
     diag::init();
     let arg = std::env::args().nth(1).map(PathBuf::from);
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 980.0]).with_min_inner_size([900.0, 600.0]).with_title("cutout"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 980.0]).with_min_inner_size([900.0, 600.0]).with_title("Cutout").with_icon(eframe::icon_data::from_png_bytes(include_bytes!("icon.png")).expect("icon")),
         ..Default::default()
     };
     let r = eframe::run_native("cutout", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, arg)))));
@@ -74,6 +87,16 @@ pub struct App {
     pub show_safe: bool,
     pub overlay: overlay::Overlay,
     pub snap: bool,
+    /// Trims and deletes on the main track close the gap (clips after it move).
+    pub ripple: bool,
+    /// A time to show instead of the playhead's: the frame a trim is cutting at.
+    pub peek: Option<f32>,
+    pub import: import::Import,
+    pub export_opts: ExportOpts,
+    pub show_export: bool,
+    pub updater: update::Updater,
+    shot: diag::Shot,
+    mouse: diag::Mouse,
     pub interacting: bool,
     pub errors: Vec<String>,
     pub status: String,
@@ -145,6 +168,55 @@ pub struct Export {
     pub progress: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ExportKind {
+    #[default]
+    Mp4,
+    Gif,
+    Mov,
+}
+impl ExportKind {
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportKind::Mp4 => "mp4",
+            ExportKind::Gif => "gif",
+            ExportKind::Mov => "mov",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportOpts {
+    pub kind: ExportKind,
+    /// The longer side in px (None: the canvas size); one for video, one for GIFs.
+    pub side: Option<u32>,
+    pub gif_side: Option<u32>,
+    pub gif_fps: u32,
+}
+impl Default for ExportOpts {
+    fn default() -> Self {
+        ExportOpts { kind: ExportKind::Mp4, side: None, gif_side: Some(640), gif_fps: 15 }
+    }
+}
+impl ExportOpts {
+    /// Output size for a scene.
+    pub fn size(&self, s: &Scene) -> (u32, u32) {
+        let side = if self.kind == ExportKind::Gif { self.gif_side } else { self.side };
+        let k = side.map_or(1.0, |v| (v as f32 / s.width.max(s.height) as f32).min(1.0));
+        ((s.width as f32 * k).round() as u32 & !1, (s.height as f32 * k).round() as u32 & !1)
+    }
+    fn args(&self, s: &Scene) -> Vec<String> {
+        let mut v = vec![];
+        let side = if self.kind == ExportKind::Gif { self.gif_side } else { self.side };
+        let k = side.map_or(1.0, |v| (v as f32 / s.width.max(s.height) as f32).min(1.0));
+        v.extend(["--scale".into(), format!("{k}")]);
+        if self.kind == ExportKind::Gif {
+            v.extend(["--fps".into(), format!("{}", (self.gif_fps as f32).min(s.fps))]);
+        }
+        v
+    }
+}
+
 pub fn empty_scene() -> Scene {
     serde_json::from_str(
         r#"{"version":1,"duration":5,"layers":[{"id":"paper","type":"solid","color":[226,218,200,255],"size":[1080,1920],"transform":{"position":[540,960]}}]}"#,
@@ -187,6 +259,14 @@ impl App {
             show_safe: true,
             overlay: Default::default(),
             snap: true,
+            ripple: false,
+            peek: None,
+            import: Default::default(),
+            export_opts: Default::default(),
+            show_export: false,
+            updater: update::Updater::check(cc.egui_ctx.clone()),
+            shot: Default::default(),
+            mouse: Default::default(),
             interacting: false,
             errors: vec![],
             status: String::new(),
@@ -252,6 +332,8 @@ impl App {
                     self.assets.background = true;
                 }
                 self.scene = s;
+                self.ripple = self.scene.fit_length;
+                self.tl.pps = 0.0;
                 self.path = Some(p.to_path_buf());
                 self.mtime = mtime(p);
                 self.history = History { undo: vec![], redo: vec![] };
@@ -465,8 +547,18 @@ impl App {
             self.in_gesture = true;
         }
         self.last_edit = Instant::now();
+        cutout_core::cut::settle(&mut self.scene);
         self.rev += 1;
         self.dirty = true;
+    }
+
+    fn mouse_script(&self) -> bool {
+        self.mouse.running()
+    }
+
+    /// New videos came in: make their playback copies.
+    pub fn look_for_proxies(&mut self) {
+        self.proxy_scan = Some(Instant::now());
     }
 
     pub fn undo(&mut self) {
@@ -520,13 +612,17 @@ impl App {
         } else {
             1.0
         };
-        let key = (self.t, self.rev, res, self.camera_on);
+        let t = self.peek.unwrap_or(self.t);
+        let key = (t, self.rev, res, self.camera_on);
         if self.drawn == Some(key) {
             return;
         }
         let t0 = Instant::now();
         let mut errs = vec![];
-        let p = cutout_core::prof::time(cutout_core::prof::Stage::Plan, || plan::build_opts(&self.scene, &mut self.assets, self.t, res, self.camera_on, &mut errs));
+        let p = cutout_core::prof::time(cutout_core::prof::Stage::Plan, || plan::build_opts(&self.scene, &mut self.assets, t, res, self.camera_on, &mut errs));
+        if self.playing.is_some() {
+            self.assets.look_ahead(&self.scene, t, res);
+        }
         let resized = cutout_core::prof::time(cutout_core::prof::Stage::Draw, || {
             let mut enc = self.gpu.device.create_command_encoder(&Default::default());
             let resized = self.gpu.draw(&p, &mut enc);
@@ -662,6 +758,10 @@ fn style(ctx: &egui::Context) {
 pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(232, 140, 64);
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.mouse.play(raw);
+    }
+
     fn on_exit(&mut self) {
         log::info!(target: "cutout", "window closed: exiting (t = {:.2}s, playing: {})", self.t, self.playing.is_some());
         log::logger().flush();
@@ -692,7 +792,10 @@ impl eframe::App for App {
                 ctx.request_repaint_after(q - Instant::now());
             }
         }
+        self.peek = None;
+        self.shot.tick(ctx);
         projects::poll(self, ctx);
+        import::poll(self, ctx);
         marks.push(("projects", Instant::now()));
         if self.browser.open {
             projects::browser(self, ctx);
@@ -802,6 +905,8 @@ impl eframe::App for App {
         });
         marks.push(("stage", Instant::now()));
         insert::handle_drop(self, ctx);
+        import::empty_hint(self, ctx);
+        panels::export_window(self, ctx);
         self.banners(ctx);
 
         // close the undo group once the gesture is over
@@ -817,7 +922,7 @@ impl eframe::App for App {
             self.autosave();
         }
         let title = format!(
-            "cutout — {}{}",
+            "Cutout — {}{}",
             self.path.as_ref().map_or("untitled".into(), |p| self.rel(p)),
             if self.dirty { " •" } else { "" }
         );
@@ -974,7 +1079,8 @@ impl App {
         let dir = self.assets.root.join("renders/cutout");
         let _ = std::fs::create_dir_all(&dir);
         let tmp = dir.join(format!(".export_{stem}.json"));
-        let out = dir.join(format!("{stem}.mp4"));
+        let o = self.export_opts.clone();
+        let out = dir.join(format!("{stem}.{}", o.kind.ext()));
         if let Err(e) = self.scene.save(&tmp) {
             self.status = format!("export: {e}");
             return;
@@ -984,7 +1090,7 @@ impl App {
             self.status = "export: build the CLI first (cargo build --release -p cutout)".into();
             return;
         };
-        match std::process::Command::new(bin).arg("render").arg(&tmp).arg(&out).current_dir(&self.assets.root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() {
+        match std::process::Command::new(bin).arg("render").arg(&tmp).arg(&out).args(o.args(&self.scene)).current_dir(&self.assets.root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn() {
             Ok(mut child) => {
                 let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
                 if let Some(mut err) = child.stderr.take() {

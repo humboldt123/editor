@@ -492,8 +492,17 @@ impl Waves {
 /// strip): the file's peaks through the clip's time mapping, scaled by its
 /// level and fades.
 pub fn paint_clip_wave(app: &App, p: &egui::Painter, l: &cutout_core::Layer, r: Rect, left: f32, col: Color32) {
-    let cutout_core::LayerKind::Audio(a) = &l.kind else { return };
-    let Some(peaks) = app.waves.peaks(&app.assets.resolve(&a.path), p.ctx()) else { return };
+    // an audio clip, or a video with its sound on
+    let gain0;
+    let (path, looped, cut, speed, gain, fades) = match &l.kind {
+        cutout_core::LayerKind::Audio(a) => (&a.path, a.looped, !a.clips.is_empty(), a.speed, &a.gain_db, (a.fade_in, a.fade_out)),
+        cutout_core::LayerKind::Baked(b) => {
+            gain0 = cutout_core::Track::constant(l.audio.as_ref().map_or(0.0, |x| x.gain_db));
+            (&b.path, b.looped, !b.clips.is_empty(), b.speed, &gain0, (0.0, 0.0))
+        }
+        _ => return,
+    };
+    let Some(peaks) = app.waves.peaks(&app.assets.resolve(path), p.ctx()) else { return };
     if peaks.is_empty() {
         return;
     }
@@ -512,9 +521,9 @@ pub fn paint_clip_wave(app: &App, p: &egui::Painter, l: &cutout_core::Layer, r: 
         let t = tl.scroll_t + (x - left) / tl.pps;
         let t1 = t + 1.0 / tl.pps;
         if let Some(s0) = l.source_time(t) {
-            let wrap = |s: f32| if a.looped && a.clips.is_empty() && total > 0.0 { s.rem_euclid(total) } else { s };
+            let wrap = |s: f32| if looped && !cut && total > 0.0 { s.rem_euclid(total) } else { s };
             let s0 = wrap(s0);
-            let s1 = l.source_time(t1).map(wrap).filter(|s1| *s1 >= s0 && *s1 - s0 < 4.0 * a.speed / tl.pps + 0.01).unwrap_or(s0 + a.speed / tl.pps);
+            let s1 = l.source_time(t1).map(wrap).filter(|s1| *s1 >= s0 && *s1 - s0 < 4.0 * speed / tl.pps + 0.01).unwrap_or(s0 + speed / tl.pps);
             let (ba, bb) = ((s0 * BINS).floor().max(0.0) as usize, ((s1 * BINS).ceil() as usize).max((s0 * BINS).floor().max(0.0) as usize + 1));
             if ba < peaks.len() {
                 let (mut lo, mut hi) = (0.0f32, 0.0f32);
@@ -522,12 +531,12 @@ pub fn paint_clip_wave(app: &App, p: &egui::Painter, l: &cutout_core::Layer, r: 
                     lo = lo.min(pl);
                     hi = hi.max(ph);
                 }
-                let mut g = 10f32.powf(a.gain_db.eval(t) / 20.0);
-                if a.fade_in > 0.0 {
-                    g *= ((t - l.t_in) / a.fade_in).clamp(0.0, 1.0);
+                let mut g = 10f32.powf(gain.eval(t) / 20.0);
+                if fades.0 > 0.0 {
+                    g *= ((t - l.t_in) / fades.0).clamp(0.0, 1.0);
                 }
-                if a.fade_out > 0.0 {
-                    g *= ((end - t) / a.fade_out).clamp(0.0, 1.0);
+                if fades.1 > 0.0 {
+                    g *= ((end - t) / fades.1).clamp(0.0, 1.0);
                 }
                 let (lo, hi) = ((lo * g).max(-1.0), (hi * g).min(1.0));
                 clip.line_segment([pos2(x, cy - hi * hh), pos2(x, cy - lo * hh + 0.5)], Stroke::new(1.0f32, col));

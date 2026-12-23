@@ -438,21 +438,6 @@ pub fn key_extra_here(l: &mut Layer, p: PropId, t: f32, eps: f32) {
     }
 }
 
-/// Shift the extra props' keys by d seconds (moving a clip in time).
-pub fn shift_extra(l: &mut Layer, d: f32) {
-    let props = extra_props(l);
-    for p in props {
-        if let Some(tr) = extra_track_mut(l, p) {
-            if tr.len() > 1 {
-                for i in 0..tr.len() {
-                    let t = tr.time(i);
-                    tr.set_time(i, t + d);
-                }
-            }
-        }
-    }
-}
-
 pub fn camera_props(s: &Scene) -> Vec<PropId> {
     let mut v = vec![PropId::Zoom];
     if s.camera.focus.is_some() {
@@ -596,20 +581,6 @@ pub fn text_fx_track(l: &mut Layer, p: PropId) -> Option<&mut Track<f32>> {
         PropId::Mark(k) => t.marks.get_mut(k).map(|m| &mut m.progress),
         _ => None,
     }
-}
-
-/// Every typewriter/tail/highlight track of a layer (to move with its clip).
-pub fn text_fx_tracks(l: &mut Layer) -> Vec<&mut Track<f32>> {
-    let LayerKind::Text(t) = &mut l.kind else { return vec![] };
-    let mut v: Vec<&mut Track<f32>> = vec![];
-    if let Some(r) = &mut t.reveal {
-        v.push(r);
-    }
-    if let Some(tl) = &mut t.tail {
-        v.push(&mut tl.progress);
-    }
-    v.extend(t.marks.iter_mut().map(|m| &mut m.progress));
-    v
 }
 
 #[cfg(test)]

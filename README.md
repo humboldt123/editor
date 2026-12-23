@@ -10,12 +10,35 @@ One Cargo workspace, three crates: `core` (scene format, keyframes, textures,
 CPU and GPU renderers), `cli` (the `cutout` command; no display needed, uses the GPU when there is one)
 and `editor` (`cutout-editor`).
 
+**The Mac app.** Download `Cutout.zip` from the
+[latest release](https://github.com/humboldt123/editor/releases/latest), or
+build it: `mac/build_app.sh --install` puts Cutout in Applications (and points
+the `cutout` and `cutout-editor` commands at it). It needs ffmpeg
+(`brew install ffmpeg`). When a newer release is out, a green Update button
+shows up in the top bar. To release: bump `version` in Cargo.toml, run a build
+so Cargo.lock follows, push, then push a tag `v<version>`; GitHub builds it.
+
+**Dropping files in.** Drop videos, photos (HEIC too) or songs from Finder: on
+the project browser they start a new project shaped like the first video, on a
+timeline row they land there, on the picture a photo goes on top, elsewhere
+they line up at the end. Videos come with their sound. `cutout add` does the
+same without the editor. A project made this way has `"fit_length": true`: it's
+as long as its clips. Drag a clip's edges to trim (the picture shows the frame
+you're cutting at), or put the playhead somewhere and press Q (trim start), W
+(trim end) or S (split); with the gap button on, later clips close up.
+
+**Color.** The scene is 8-bit BT.709. HDR (HLG and PQ, as phones record) and
+wide-gamut video is converted to it, phone rotation is honored, and exports are
+encoded and tagged BT.709. There is no HDR or 10-bit export.
+
 ```sh
 cargo install --path cli && cargo install --path editor   # puts cutout + cutout-editor in ~/.cargo/bin
 cutout check  scene.json
 cutout mix    scene.json out.wav          # just the soundtrack, 48 kHz float
 cutout still  scene.json 5.9 out.png [--scale 0.5] [--gpu]
 cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio] [--cpu] [--hw]
+cutout render scene.json out.gif [--width 480] [--fps 12]
+cutout add    scene.json a.mov b.heic song.mp3 [--at 12]   # like dropping them in; makes the scene if it isn't there
 cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
 cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
 cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto its own linked audio layer
