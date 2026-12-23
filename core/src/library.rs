@@ -432,30 +432,8 @@ fn round(v: f32, k: f32) -> f32 {
 
 /// Video size, duration and frame rate (ffprobe).
 pub fn probe_video(path: &Path) -> Option<(f32, f32, f32, f32)> {
-    let out = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate,duration:format=duration", "-of", "default=nw=1"])
-        .arg(path)
-        .output()
-        .ok()?;
-    let (mut w, mut h, mut dur, mut fps) = (0.0f32, 0.0f32, 0.0f32, 30.0f32);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let (k, v) = line.split_once('=').unwrap_or(("", ""));
-        match k {
-            "width" => w = v.parse().unwrap_or(0.0),
-            "height" => h = v.parse().unwrap_or(0.0),
-            "duration" => dur = dur.max(v.parse().unwrap_or(0.0)),
-            "r_frame_rate" => {
-                if let Some((a, b)) = v.split_once('/') {
-                    let (a, b): (f32, f32) = (a.parse().unwrap_or(30.0), b.parse().unwrap_or(1.0));
-                    if a > 0.0 && b > 0.0 {
-                        fps = (a / b).min(60.0);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    (w > 0.0 && h > 0.0).then_some((w, h, dur, fps))
+    let m = crate::probe::media(path).ok().filter(|m| m.w > 0)?;
+    Some((m.w as f32, m.h as f32, m.duration as f32, m.fps.min(60.0)))
 }
 
 /// Scale for a w x h source shown with `mode` on the scene canvas.
@@ -505,14 +483,14 @@ pub fn insert_media(scene: &mut Scene, root: &Path, rel: &str, mode: Option<Inse
     let mut layer: Layer;
     match kind {
         MediaKind::Image => {
-            let (w, h) = image::image_dimensions(&abs).with_context(|| format!("reading {rel}"))?;
+            let (w, h) = crate::probe::image_size(&abs)?;
             let s = mode_scale(scene, mode, w as f32, h as f32);
             layer = serde_json::from_value(serde_json::json!({ "id": "x", "type": "image", "path": rel }))?;
             layer.transform.scale = Track::constant(s);
             layer.transform.position = Track::constant(if mode == InsertMode::Sprite { sprite_spot(scene, place) } else if place.exact && mode == InsertMode::Fit { sprite_spot(scene, place) } else { [cw / 2.0, ch / 2.0] });
             if mode != InsertMode::Fullframe {
                 // only a cutout (something with see-through pixels) gets the sticker edge
-                let cut = image::open(&abs).map(|i| i.color().has_alpha() && i.to_rgba8().pixels().any(|p| p[3] < 250)).unwrap_or(false);
+                let cut = crate::probe::open_image(&abs).map(|i| i.color().has_alpha() && i.to_rgba8().pixels().any(|p| p[3] < 250)).unwrap_or(false);
                 if cut {
                     layer.sticker = Some(Sticker { width: round(8.0 / s, 10.0), rough: round(3.0 / s, 10.0), ..Default::default() });
                 }
@@ -525,8 +503,11 @@ pub fn insert_media(scene: &mut Scene, root: &Path, rel: &str, mode: Option<Inse
             layer = serde_json::from_value(serde_json::json!({ "id": "x", "type": "baked", "path": rel, "fps": round(fps, 1000.0) }))?;
             layer.transform.scale = Track::constant(s);
             layer.transform.position = Track::constant(if mode == InsertMode::Fullframe { [cw / 2.0, ch / 2.0] } else { sprite_spot(scene, &Placement { near: place.near.or(Some([cw / 2.0 - 0.18 * cw, ch / 2.0 - 0.08 * ch])), ..*place }) });
-            if dur > 0.0 && t + dur < scene.duration - 1e-3 {
+            if dur > 0.0 && (scene.fit_length || t + dur < scene.duration - 1e-3) {
                 layer.t_out = Some(round(t + dur, 1000.0));
+            }
+            if crate::probe::media(&abs).is_ok_and(|m| m.has_audio) {
+                layer.audio = Some(crate::mix::LayerAudio::default());
             }
             if mode == InsertMode::Sprite {
                 layer.shadow = Some(Shadow::default());
@@ -537,7 +518,11 @@ pub fn insert_media(scene: &mut Scene, root: &Path, rel: &str, mode: Option<Inse
     layer.id = scene.fresh_id(&slug(&stem));
     layer.t_in = round(t, 1000.0);
     layer.track = Some(new_track(scene, place.above));
+    if scene.fit_length && layer.t_out.is_none() {
+        layer.t_out = Some(round(t + crate::cut::PHOTO_SECS, 1000.0));
+    }
     scene.layers.push(layer);
+    crate::cut::settle(scene);
     Ok(Inserted::Layer(scene.layers.len() - 1))
 }
 

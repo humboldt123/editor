@@ -147,37 +147,24 @@ fn key(src: &Path) -> String {
         m.modified().ok().hash(&mut h);
     }
     (VERSION, SHORT_SIDE).hash(&mut h);
+    // converted colors or a turned picture: proxies from before this was handled don't count
+    if let Ok(m) = cutout_core::probe::media(src) {
+        if m.needs_lut() || m.turned {
+            "upright bt709".hash(&mut h);
+        }
+    }
     let stem = src.file_stem().map_or(String::new(), |s| s.to_string_lossy().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(24).collect());
     format!("{stem}_{:016x}", h.finish())
 }
 
-/// (width, height, has alpha, duration seconds)
-fn probe(src: &Path) -> Result<(u32, u32, bool, f64), String> {
-    let out = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,pix_fmt:format=duration", "-of", "default=nw=1"])
-        .arg(src)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("ffprobe: {e}"))?;
-    let (mut w, mut h, mut alpha, mut dur) = (0, 0, false, 0.0);
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        match line.split_once('=') {
-            Some(("width", v)) => w = v.trim().parse().unwrap_or(0),
-            Some(("height", v)) => h = v.trim().parse().unwrap_or(0),
-            Some(("pix_fmt", v)) => alpha = v.starts_with("yuva") || v.contains("rgba") || v.contains("argb") || v.contains("bgra") || v.contains("abgr") || v.starts_with("ya") || v.starts_with("gbrap"),
-            Some(("duration", v)) => dur = v.trim().parse().unwrap_or(0.0),
-            _ => {}
-        }
-    }
-    if w == 0 || h == 0 {
-        return Err(format!("ffprobe could not read {}", src.display()));
-    }
-    Ok((w, h, alpha, dur))
-}
-
 /// Transcode `src` to `out` (via a temp file, renamed when complete).
 fn make(src: &Path, out: &Path, prog: &Arc<Mutex<Progress>>) -> Result<(), String> {
-    let (w, h, alpha, dur) = probe(src)?;
+    let m = cutout_core::probe::media(src).map_err(|e| format!("{e:#}"))?;
+    let (w, h, alpha, dur) = (m.w, m.h, m.alpha, m.duration);
+    if w == 0 {
+        return Err(format!("no video in {}", src.display()));
+    }
+    let color = m.color_filter();
     let short = w.min(h);
     let (pw, ph) = if short > SHORT_SIDE {
         let k = SHORT_SIDE as f64 / short as f64;
@@ -191,7 +178,12 @@ fn make(src: &Path, out: &Path, prog: &Arc<Mutex<Progress>>) -> Result<(), Strin
     let mut cmd = std::process::Command::new("nice");
     cmd.args(["-n", "15", "ffmpeg", "-v", "error", "-nostdin", "-y", "-threads", "4", "-i"])
         .arg(src)
-        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf", &format!("scale={pw}:{ph}:flags=bicubic")]);
+        .args(["-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough", "-vf"]);
+    match &color {
+        // HDR and wide color: the proxy is plain BT.709
+        Some(f) => cmd.arg(format!("scale={pw}:{ph}:flags=bicubic,{f},{}", cutout_core::probe::EXPORT_VF)).args(cutout_core::probe::EXPORT_TAGS),
+        None => cmd.arg(format!("scale={pw}:{ph}:flags=bicubic")),
+    };
     if alpha {
         // intra-only with alpha
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);

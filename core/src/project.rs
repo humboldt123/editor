@@ -308,6 +308,8 @@ pub enum Template {
     Horizontal,
     /// 1080 x 1080.
     Square,
+    /// Any size.
+    Custom(u32, u32),
 }
 
 impl Template {
@@ -317,6 +319,7 @@ impl Template {
             Template::Vertical => (1080, 1920),
             Template::Horizontal => (1920, 1080),
             Template::Square => (1080, 1080),
+            Template::Custom(w, h) => (w, h),
         }
     }
     pub fn label(self) -> &'static str {
@@ -324,6 +327,7 @@ impl Template {
             Template::Vertical => "Vertical reel  1080×1920",
             Template::Horizontal => "Horizontal video  1920×1080",
             Template::Square => "Square  1080×1080",
+            Template::Custom(..) => "Custom size",
         }
     }
 }
@@ -357,7 +361,7 @@ fn civil(z: i64) -> (i64, u32, u32) {
 /// An empty timeline: a paper-colored backdrop and captions on the scene's words.
 pub fn timeline_template(t: Template, words_rel: &str) -> Scene {
     let (w, h) = t.size();
-    let cap_y = if t == Template::Vertical { 1580.0 } else { h as f32 * 0.85 };
+    let cap_y = if h > w { h as f32 * 0.823 } else { h as f32 * 0.85 };
     let v = json!({
         "version": 1, "width": w, "height": h, "fps": 30, "duration": 10,
         "background": [0, 0, 0, 255],
@@ -368,6 +372,11 @@ pub fn timeline_template(t: Template, words_rel: &str) -> Scene {
         ]
     });
     serde_json::from_value(v).expect("timeline template")
+}
+
+/// An empty timeline that grows with what's put on it.
+pub fn blank_timeline(w: u32, h: u32, fps: f32) -> Scene {
+    serde_json::from_value(json!({"version": 1, "width": w, "height": h, "fps": fps, "duration": 5, "fit_length": true, "background": [0, 0, 0, 255], "layers": []})).expect("blank timeline")
 }
 
 /// A cover to start from: dark backdrop, the title big in the lower third
@@ -397,9 +406,16 @@ fn write_new(p: &Path, s: &str) -> Result<()> {
     std::fs::write(p, s).with_context(|| format!("writing {}", p.display()))
 }
 
-fn write_project(dir: &Path, name: &str, t: Template, words_rel: &str) -> Result<Project> {
+fn write_project(dir: &Path, name: &str, t: Template, words_rel: &str, blank: bool) -> Result<Project> {
     let slug = dir_name(dir);
-    let tl = timeline_template(t, words_rel);
+    let tl = if blank {
+        let (w, h) = t.size();
+        let mut s = blank_timeline(w, h, 30.0);
+        s.words = Some(serde_json::from_value(json!({"path": words_rel}))?);
+        s
+    } else {
+        timeline_template(t, words_rel)
+    };
     tl.save(&dir.join(format!("{slug}.json")))?;
     let (w, h) = t.size();
     cover_template(w, h, 30.0, name).save(&dir.join(COVER))?;
@@ -423,7 +439,7 @@ pub fn new_project(ws: &Path, name: &str, t: Template) -> Result<Project> {
     write_new(&words, "[]\n")?;
     let root = crate::scene::find_root(&dir);
     let words_rel = words.strip_prefix(&root).unwrap_or(&words).to_string_lossy().replace('\\', "/");
-    write_project(&dir, name, t, &words_rel)
+    write_project(&dir, name, t, &words_rel, false)
 }
 
 /// Shelves a standalone project starts with (all under its own assets/).
@@ -452,7 +468,7 @@ pub fn new_standalone(parent: &Path, name: &str, t: Template) -> Result<Project>
     }
     write_new(&dir.join(crate::library::FILE_NAME), &serde_json::to_string_pretty(&standalone_library())?)?;
     write_new(&dir.join(format!("{s}_words.json")), "[]\n")?;
-    write_project(&dir, name, t, &format!("{s}_words.json"))
+    write_project(&dir, name, t, &format!("{s}_words.json"), true)
 }
 
 // ------------------------------------------------------------ covers

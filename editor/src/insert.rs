@@ -134,16 +134,20 @@ impl Thumbs {
 
 fn make_thumb(p: &Path, kind: MediaKind) -> Option<egui::ColorImage> {
     let img = match kind {
-        MediaKind::Image => image::open(p).ok()?.thumbnail(THUMB_PX, THUMB_PX).to_rgba8(),
+        MediaKind::Image => cutout_core::probe::open_image(p).ok()?.thumbnail(THUMB_PX, THUMB_PX).to_rgba8(),
         MediaKind::Audio => crate::cover::extract(p)?,
         MediaKind::Video => {
+            let mut vf = format!("scale={THUMB_PX}:{THUMB_PX}:force_original_aspect_ratio=decrease");
+            if let Some(f) = cutout_core::probe::media(p).ok().and_then(|m| m.color_filter()) {
+                vf += &format!(",{f}");
+            }
             let grab = |ss: Option<&str>| {
                 let mut c = std::process::Command::new("ffmpeg");
                 c.args(["-v", "error", "-nostdin"]);
                 if let Some(ss) = ss {
                     c.args(["-ss", ss]);
                 }
-                c.arg("-i").arg(p).args(["-frames:v", "1", "-vf", &format!("scale={THUMB_PX}:{THUMB_PX}:force_original_aspect_ratio=decrease"), "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+                c.arg("-i").arg(p).args(["-frames:v", "1", "-vf", &vf, "-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
                 c.stderr(std::process::Stdio::null()).output().ok().filter(|o| !o.stdout.is_empty()).and_then(|o| image::load_from_memory(&o.stdout).ok())
             };
             grab(Some("0.5")).or_else(|| grab(None))?.to_rgba8()

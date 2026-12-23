@@ -213,6 +213,9 @@ fn start_decoder(src: &Src, from: usize) -> Result<Decoder> {
             vf += &format!(",scale={}:{}:flags=bilinear", src.w, src.h);
         }
     }
+    if let Some(f) = crate::probe::media(&src.path).ok().and_then(|m| m.color_filter()) {
+        vf += &format!(",{f}");
+    }
     let mut child = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-nostdin", "-ss", &format!("{t0:.6}"), "-i"])
         .arg(&src.path)
@@ -600,23 +603,10 @@ impl Assets {
         if let Some(i) = video().lock().unwrap().infos.get(&key) {
             return Ok(*i);
         }
-        let out = std::process::Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "default=nw=1"])
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| anyhow!("ffprobe: {e}"))?;
-        let (mut w, mut h, mut dur) = (0u32, 0u32, 0f64);
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            match line.split_once('=') {
-                Some(("width", v)) => w = v.trim().parse().unwrap_or(0),
-                Some(("height", v)) => h = v.trim().parse().unwrap_or(0),
-                Some(("duration", v)) => dur = v.trim().parse().unwrap_or(0.0),
-                _ => {}
-            }
-        }
+        let m = crate::probe::media(path)?;
+        let (w, h, dur) = (m.w, m.h, m.duration);
         if w == 0 || h == 0 || dur <= 0.0 {
-            return Err(anyhow!("ffprobe could not read {}", path.display()));
+            return Err(anyhow!("no video in {}", path.display()));
         }
         let info = Info { n: ((dur * fps as f64) + 1e-3).floor().max(1.0) as usize, w, h };
         video().lock().unwrap().infos.insert(key, info);

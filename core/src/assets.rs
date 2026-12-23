@@ -168,7 +168,7 @@ impl Assets {
         if let Some(i) = self.sources.lock().unwrap().get(path) {
             return Ok(i.clone());
         }
-        let img = image::open(path).with_context(|| format!("opening {}", path.display()))?.to_rgba8();
+        let img = crate::probe::open_image(path)?.to_rgba8();
         let img = Arc::new(img);
         self.sources.lock().unwrap().insert(path.to_path_buf(), img.clone());
         Ok(img)

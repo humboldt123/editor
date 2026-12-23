@@ -107,6 +107,9 @@ pub struct Scene {
     #[serde(default = "d_fps")]
     pub fps: f32,
     pub duration: f32,
+    /// The scene is as long as its clips: `duration` follows the last one (see `cut::settle`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fit_length: bool,
     #[serde(default = "d_bg", deserialize_with = "crate::scene::de_rgba")]
     pub background: Rgba,
     #[serde(default)]
@@ -1158,7 +1161,7 @@ impl Scene {
     /// A copy with no layers (cheap: for nested scenes built from some of these layers).
     pub fn clone_shallow(&self) -> Scene {
         let layers = Vec::new();
-        Scene { layers, version: self.version, width: self.width, height: self.height, fps: self.fps, duration: self.duration, background: self.background, camera: self.camera.clone(), effects: self.effects.clone(), audio: None, words: self.words.clone(), sounds: vec![], music: None, vo: None, master: None, bed: None, notes: String::new(), post: vec![], params: vec![], template: None, extra: Default::default() }
+        Scene { layers, version: self.version, width: self.width, height: self.height, fps: self.fps, duration: self.duration, fit_length: self.fit_length, background: self.background, camera: self.camera.clone(), effects: self.effects.clone(), audio: None, words: self.words.clone(), sounds: vec![], music: None, vo: None, master: None, bed: None, notes: String::new(), post: vec![], params: vec![], template: None, extra: Default::default() }
     }
     pub fn layer(&self, id: &str) -> Option<&Layer> {
         self.layers.iter().find(|l| l.id == id)

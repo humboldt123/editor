@@ -21,7 +21,10 @@ use std::time::Instant;
 
 const USAGE: &str = "usage:
   cutout still  <scene.json> <t> <out.png> [--scale 0.5] [--gpu]
-  cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--fps n] [--from t] [--to t] [--no-audio] [--cpu] [--hw]
+  cutout render <scene.json> <out.mp4|.mov|.gif> [--fast] [--scale s | --width px] [--fps n] [--from t] [--to t] [--no-audio] [--cpu] [--hw]
+  cutout add    <scene.json> <file>… [--at t] put videos, photos and songs on the timeline, one after another
+                                             (at the nearest cut to t, or at the end). Makes the scene,
+                                             shaped like the first video, if it isn't there yet
   cutout check  <scene.json>
   cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
@@ -110,6 +113,7 @@ fn run() -> Result<()> {
     match a.pos.first().map(|s| s.as_str()) {
         Some("still") if a.pos.len() == 4 => still(&a),
         Some("render") if a.pos.len() == 3 => render(&a),
+        Some("add") if a.pos.len() >= 3 => add(&a),
         Some("check") if a.pos.len() == 2 => check(&a),
         Some("bench") if a.pos.len() == 2 => bench(&a),
         Some("mix") if a.pos.len() == 3 => mix_cmd(&a),
@@ -126,6 +130,32 @@ fn run() -> Result<()> {
             std::process::exit(2)
         }
     }
+}
+
+/// Put files on a scene's timeline, like dropping them on the editor.
+fn add(a: &Args) -> Result<()> {
+    use cutout_core::cut;
+    let p = PathBuf::from(&a.pos[1]);
+    let new = !p.is_file();
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let root = if new { scene::find_root(dir) } else { scene::find_root(&p) };
+    let files: Vec<PathBuf> = a.pos[2..].iter().map(|f| std::fs::canonicalize(f).with_context(|| f.clone())).collect::<Result<_>>()?;
+    let items: Vec<cut::Item> = {
+        use rayon::prelude::*;
+        files.par_iter().map(|f| cut::prepare(&root, f).with_context(|| f.display().to_string())).collect::<Result<_>>()?
+    };
+    let mut s = if new { cutout_core::project::blank_timeline(1920, 1080, 30.0) } else { Scene::load(&p)? };
+    if new {
+        cut::match_first(&mut s, &root, &items);
+    }
+    let at = a.num("at")?.map_or(cut::Where::End, |t| cut::Where::Insert { t });
+    for i in cut::place(&mut s, &items, at) {
+        let l = &s.layers[i];
+        eprintln!("{}: {:.2} to {:.2} s{}", l.id, l.t_in, l.end(s.duration), if l.audio.is_some() { ", with sound" } else { "" });
+    }
+    s.save(&p)?;
+    eprintln!("{}: {}x{} @ {} fps, {:.2} s", p.display(), s.width, s.height, s.fps, s.duration);
+    Ok(())
 }
 
 fn still(a: &Args) -> Result<()> {
@@ -152,8 +182,12 @@ fn render(a: &Args) -> Result<()> {
     let (scene, mut assets) = open(&a.pos[1])?;
     let out = &a.pos[2];
     let fast = a.has("fast");
-    let res = a.num("scale")?.unwrap_or(if fast { 0.5 } else { 1.0 });
-    let fps = a.num("fps")?.unwrap_or(if fast { scene.fps / 2.0 } else { scene.fps });
+    let gif = out.to_lowercase().ends_with(".gif");
+    let res = match a.num("width")? {
+        Some(w) => w / scene.width.max(1) as f32,
+        None => a.num("scale")?.unwrap_or(if fast { 0.5 } else if gif { (640.0 / scene.width.max(scene.height) as f32).min(1.0) } else { 1.0 }),
+    };
+    let fps = a.num("fps")?.unwrap_or(if fast { scene.fps / 2.0 } else if gif { scene.fps.min(15.0) } else { scene.fps });
     let from = a.num("from")?.unwrap_or(0.0);
     let to = a.num("to")?.unwrap_or(scene.duration).min(scene.duration);
     let n = ((to - from) * fps).round().max(1.0) as usize;
@@ -168,9 +202,12 @@ fn render(a: &Args) -> Result<()> {
     cmd.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", if alpha { "rgba" } else { "rgb24" }]);
     cmd.args(["-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-"]);
     let dur = n as f32 / fps; // exact length of the video we're about to write
-    let mixed = !a.has("no-audio") && cutout_core::mix::uses_mix(&scene);
+    let silent = gif || a.has("no-audio");
+    // a GIF's palette needs every frame first: they wait in a lossless file
+    let gif_tmp = gif.then(|| TempFile(std::env::temp_dir().join(format!("cutout_gif_{}.mkv", std::process::id()))));
+    let mixed = !silent && cutout_core::mix::uses_mix(&scene);
     let mut _mix_tmp = None;
-    let audio = if a.has("no-audio") {
+    let audio = if silent {
         None
     } else if mixed {
         let (input, filter, tmp) = mix_input(&scene, &assets, from, dur)?;
@@ -183,7 +220,13 @@ fn render(a: &Args) -> Result<()> {
         cmd.args(input);
         cmd.args(["-filter_complex", filter, "-map", "0:v", "-map", "[a]"]);
     }
-    if alpha {
+    // RGB to BT.709, and say so in the file
+    if !gif {
+        cmd.args(["-vf", cutout_core::probe::EXPORT_VF]).args(cutout_core::probe::EXPORT_TAGS);
+    }
+    if gif {
+        cmd.args(["-c:v", "libx264rgb", "-preset", "ultrafast", "-qp", "0"]);
+    } else if alpha {
         cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]);
     } else if a.has("hw") {
         // the Mac's hardware encoder: much less CPU, a little less quality per bit
@@ -201,7 +244,11 @@ fn render(a: &Args) -> Result<()> {
         }
         cmd.args(["-t", &format!("{dur:.4}")]);
     }
-    cmd.arg(out).stdin(std::process::Stdio::piped());
+    match &gif_tmp {
+        Some(t) => cmd.arg(&t.0),
+        None => cmd.arg(out),
+    };
+    cmd.stdin(std::process::Stdio::piped());
     if std::env::var_os("CUTOUT_VERBOSE").is_some() {
         eprintln!("{cmd:?}");
     }
@@ -269,6 +316,19 @@ fn render(a: &Args) -> Result<()> {
     let st = child.wait()?;
     if !st.success() {
         bail!("ffmpeg failed ({st})");
+    }
+    if let Some(t) = &gif_tmp {
+        let st = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-nostdin", "-i"])
+            .arg(&t.0)
+            .arg("-i")
+            .arg(&t.0)
+            .args(["-lavfi", "[0:v]palettegen=stats_mode=diff[p];[1:v][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle", "-loop", "0"])
+            .arg(out)
+            .status()?;
+        if !st.success() {
+            bail!("ffmpeg couldn't make the GIF ({st})");
+        }
     }
     let secs = t0.elapsed().as_secs_f64();
     eprintln!("\rwrote {out}: {n} frames {w}x{h} @ {fps} fps in {secs:.1} s ({:.1} ms/frame)", secs * 1000.0 / n as f64);

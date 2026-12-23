@@ -514,7 +514,7 @@ fn apply_fit(l: &mut Layer, fit: &Value, root: &Path) -> Result<()> {
         LayerKind::Image(s) => match s.crop {
             Some(c) => (c[2], c[3]),
             None => {
-                let (w, h) = image::image_dimensions(root.join(&s.path)).with_context(|| format!("reading {}", s.path))?;
+                let (w, h) = crate::probe::image_size(&root.join(&s.path))?;
                 (w as f32, h as f32)
             }
         },
