@@ -147,6 +147,9 @@ fn with_components(root: &Path, mut parts: Vec<PartFolder>, comps: Vec<PartFolde
             parts.push(c);
         }
     }
+    if let Some(dir) = crate::parts::builtin_dir() {
+        parts.push(PartFolder { name: "Built in".into(), dir: dir.to_string_lossy().to_string(), icon: Some("package".into()) });
+    }
     if root.join(COMPONENTS_DIR).is_dir() && !parts.iter().any(|p| p.dir.trim_end_matches('/') == COMPONENTS_DIR) {
         parts.push(PartFolder { name: "Components".into(), dir: COMPONENTS_DIR.into(), icon: Some("cube".into()) });
     }
@@ -318,7 +321,7 @@ impl Library {
     /// Where "Save selection as part" writes: the first part folder, else
     /// parts/ next to the library file, else parts/ next to the scene.
     pub fn save_dir(&self, scene_dir: Option<&Path>) -> PathBuf {
-        if let Some(f) = self.parts.first() {
+        if let Some(f) = self.parts.iter().find(|f| !Path::new(&f.dir).is_absolute()) {
             return self.root.join(&f.dir);
         }
         if let Some(f) = &self.file {
@@ -326,6 +329,17 @@ impl Library {
         }
         scene_dir.unwrap_or(&self.root).join("parts")
     }
+}
+
+/// What an image setting can be set to: the files in `dir`, or every one under
+/// assets/ when it names no folder. With `video`, videos too.
+pub fn choices(root: &Path, dir: &str, video: bool) -> Vec<String> {
+    let mut out = vec![];
+    let kinds = if video { vec![MediaKind::Image, MediaKind::Video] } else { vec![MediaKind::Image] };
+    list_media(root, &root.join(if dir.is_empty() { "assets" } else { dir }), dir.is_empty(), &kinds, &mut out);
+    let mut v: Vec<String> = out.into_iter().map(|m| m.rel).collect();
+    v.sort();
+    v
 }
 
 fn collect_dirs(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {

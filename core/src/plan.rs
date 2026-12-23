@@ -749,7 +749,7 @@ fn layer_item(cx: &mut Ctx, assets: &mut Assets, i: usize, t: f32, off: Option<c
     let lview = cx.view.then_after(&pf);
     let mut kt = 1.0;
     let base = match &layer.kind {
-        LayerKind::Comp(spec) => match crate::comp::item(layer, spec, i, &p, &lview, assets, tt, cx.errors, cx.stack) {
+        LayerKind::Comp(spec) => match crate::comp::item(layer, spec, i, &p, &lview, [scene.width, scene.height], assets, tt, cx.errors, cx.stack) {
             Ok(Some(mut it)) => {
                 // comps are rendered at the size they're shown: texture px per layer px
                 kt = (it.tex.w as f32 - 2.0 * it.tex.origin[0]) / it.tex.size[0].max(1e-3);

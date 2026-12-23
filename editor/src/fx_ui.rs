@@ -1,6 +1,9 @@
 //! Inspector UI for effect stacks (layer and post), masks, track mattes,
 //! parenting, the repeater and component instance params.
 
+/// Files an image setting takes; the first three are pictures.
+pub const VISUAL: &[&str] = &["png", "jpg", "jpeg", "mp4", "mov", "webm", "mkv", "m4v", "gif"];
+
 use crate::panels::{color_row, label, num, row_f32, row_f32_ex, row_vec2, row_vec2_ex, switch, LABEL_W};
 use crate::timeline::{T_DEFAULT, T_SUBDUED};
 use crate::{App, ACCENT};
@@ -634,7 +637,7 @@ pub fn comp_params_ui(ui: &mut egui::Ui, c: &mut cutout_core::media::CompSpec, r
         ui.add_space(24.0);
         ui.label(RichText::new(format!("{}  Params", ph::PUZZLE_PIECE)).size(12.0).color(T_DEFAULT));
     });
-    for p in decl.iter() {
+    for p in decl.iter().filter(|p| !cutout_core::component::is_measured(&decl, &p.key)) {
         ui.push_id(("cparam", &p.key), |ui| {
             let set = c.params.contains_key(&p.key);
             let v = c.params.get(&p.key).unwrap_or(&p.default).clone();
@@ -707,7 +710,7 @@ pub fn comp_params_ui(ui: &mut egui::Ui, c: &mut cutout_core::media::CompSpec, r
                         let shown = if cur.is_empty() { "Choose…".to_string() } else { cur.rsplit('/').next().unwrap_or(&cur).to_string() };
                         let cb = egui::ComboBox::from_id_salt("image").width(130.0).height(360.0).selected_text(shown).show_ui(ui, |ui| {
                             // listed only while the menu is open
-                            for f in image_files(root, &dir) {
+                            for f in cutout_core::library::choices(root, &dir, p.video) {
                                 let n = f.rsplit('/').next().unwrap_or(&f).to_string();
                                 if ui.selectable_label(f == cur, n).clicked() && f != cur {
                                     new = Some(Value::String(f));
@@ -716,7 +719,7 @@ pub fn comp_params_ui(ui: &mut egui::Ui, c: &mut cutout_core::media::CompSpec, r
                         });
                         cb.response.on_hover_text(&cur);
                         if small_btn(ui, ph::FOLDER_OPEN, "Choose an image file…", true) {
-                            if let Some(f) = rfd::FileDialog::new().add_filter("image", &["png", "jpg", "jpeg"]).set_directory(root.join(&dir)).pick_file() {
+                            if let Some(f) = rfd::FileDialog::new().add_filter("image", if p.video { VISUAL } else { &VISUAL[..3] }).set_directory(root.join(&dir)).pick_file() {
                                 new = Some(Value::String(f.strip_prefix(root).unwrap_or(&f).to_string_lossy().to_string()));
                             }
                         }
@@ -736,18 +739,4 @@ pub fn comp_params_ui(ui: &mut egui::Ui, c: &mut cutout_core::media::CompSpec, r
         });
     }
     ch
-}
-
-fn image_files(root: &Path, dir: &str) -> Vec<String> {
-    use cutout_core::library::MediaKind;
-    let mut f: Vec<String> = std::fs::read_dir(root.join(dir))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| MediaKind::of(p) == Some(MediaKind::Image))
-        .map(|p| p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string())
-        .collect();
-    f.sort();
-    f
 }

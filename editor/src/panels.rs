@@ -1343,6 +1343,7 @@ fn content_inspector(ui: &mut egui::Ui, kind: &mut LayerKind, root: &std::path::
                 egui::ComboBox::from_id_salt("font").selected_text(s.font.clone()).show_ui(ui, |ui| {
                     ch |= ui.selectable_value(&mut s.font, "serif".to_string(), "serif (Instrument Serif)").changed();
                     ch |= ui.selectable_value(&mut s.font, "mono".to_string(), "mono (Latin Modern Mono)").changed();
+                    ch |= ui.selectable_value(&mut s.font, "sans".to_string(), "sans (the system's)").changed();
                 });
             });
             ch |= row_f32(ui, "Size", &mut s.size, t, eps, 0.5, 4.0..=600.0);

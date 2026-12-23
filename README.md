@@ -27,6 +27,20 @@ as long as its clips. Drag a clip's edges to trim (the picture shows the frame
 you're cutting at), or put the playhead somewhere and press Q (trim start), W
 (trim end) or S (split); with the gap button on, later clips close up.
 
+**A year of photos.** `cutout ingest <folder> <project>` copies photos, videos
+and sounds into the project's assets/, named by when they were taken
+(`2026-07-17_1530_name.jpg`), so sorting by name is sorting by time. The date
+comes from the photo's EXIF, the video's creation time, a date in the filename,
+or else the modified time (it lists the files it had to guess that way). Times
+are US Eastern wherever the computer is. The originals are only read, exact
+duplicates are skipped, and running it again adds only what's new. In the Insert
+panel, sort by Date and pick a month.
+
+**Cutting to the beat.** Press B along with the music to drop beat markers (saved
+in the scene as `markers`); drag them in the ruler, right-click one to delete.
+Clips snap to them. Drag a box around clips, or ⌘A for a whole track, then the
+three-dots button spreads them: each starts on a marker and lasts to the next.
+
 **Color.** The scene is 8-bit BT.709. HDR (HLG and PQ, as phones record) and
 wide-gamut video is converted to it, phone rotation is honored, and exports are
 encoded and tagged BT.709. There is no HDR or 10-bit export.
@@ -39,6 +53,7 @@ cutout still  scene.json 5.9 out.png [--scale 0.5] [--gpu]
 cutout render scene.json out.mp4 [--fast] [--from 2 --to 4] [--no-audio] [--cpu] [--hw]
 cutout render scene.json out.gif [--width 480] [--fps 12]
 cutout add    scene.json a.mov b.heic song.mp3 [--at 12]   # like dropping them in; makes the scene if it isn't there
+cutout ingest ~/Pictures/export ~/Documents/Editing/2026 [--dry]   # copy media in, named by date (--dry: only say what it would do)
 cutout insert-part scene.json part.json key=value… --at 2.5 [-o out.json]   # what the Insert panel does
 cutout effect scene.json <layer-id> pop_in --at 2.5 [-o out.json]
 cutout detach-audio scene.json <layer-id> [-o out.json]   # a video's sound onto its own linked audio layer
@@ -565,7 +580,15 @@ widths are screen px). Times start at 0; inserting shifts them to the
 playhead, gives each layer a fresh id and its own new track above the
 selection, and groups several in a folder named after the part.
 
-Effect presets (`core/src/effects.rs`): flash red, drain to grey, punch in,
+Every project also has the built-in parts (`core/parts/`, also by name:
+`cutout insert-part scene.json Window content=assets/images/a.jpg`):
+
+- **Window:** a picture or video in a window with a title bar, in two styles, the
+  window shaped like what's in it. It opens by itself; the effects Close,
+  Minimize and Maximize (to the full canvas) animate it from the playhead. Its
+  component is copied to the project's `components/window.json`. A video in it is silent.
+
+Effect presets (`core/src/effects.rs`): close, minimize, maximize, flash red, drain to grey, punch in,
 pop in, drop in, slide in from left/right, fade in/out, shake, wobble idle,
 typewriter, flip in and highlight sweep. Each adds keys from the playhead,
 sampling the layer's own values at the ends of its window so the animation
@@ -602,6 +625,12 @@ on its comp layer, each a constant, keys or an expression:
  "params": {"value": [{"t": 0, "v": 0}, {"t": 2.5, "v": 100, "ease": "out"}], "label": "loaded"},
  "transform": {"position": [540, 700]}}
 ```
+
+An `image` param with `"video": true` takes a video too: an `image` layer whose
+path turns out to be a video plays it, looping. A component that declares number
+params named `<image key>_w` / `_h` or `canvas_w` / `canvas_h` is given the size
+of that picture and of the scene it's in, and its own `width`, `height` and
+corner `radius` may be expressions of its params (see `core/parts/components/window.json`).
 
 Unset params use their defaults; instances with different values cache
 separately. A component without a `background` is transparent. In the editor
@@ -672,7 +701,7 @@ Procedural flame (a shader; `height` and the tip `color`):
   keyframeable), fill/gradient stops, stroke, trim, feather, blend and glow.
 - **Shortcuts:** ⌘B / ⌘K / S split, Q / W trim start/end to the playhead,
   ⌘D duplicate, K key the pose, `[` `]` previous/next key, ⌫ delete,
-  ⌘C/⌘V keys, ⌘Z/⇧⌘Z, ⌘J Claude panel, ⌥⌘D detach (or reattach) audio,
+  B beat marker, ⌘A all clips on the track, ⌘C/⌘V keys, ⌘Z/⇧⌘Z, ⌘J Claude panel, ⌥⌘D detach (or reattach) audio,
   ⌘L link/unlink clips.
 - **Audio:** with mixer fields the audio row plays and draws the full mix,
   remixed in the background a moment after each change; sound effects are

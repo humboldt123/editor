@@ -24,6 +24,9 @@ pub const EFFECTS: &[Effect] = &[
     Effect { id: "slide_right", label: "Slide in from right", tip: "Slide in from off the right edge with a little overshoot, 0.35 s" },
     Effect { id: "fade_in", label: "Fade in", tip: "Opacity up from 0 over 0.3 s" },
     Effect { id: "fade_out", label: "Fade out", tip: "Opacity down to 0 over 0.3 s" },
+    Effect { id: "close", label: "Close", tip: "Shrink a little and fade, like a window closing, 0.18 s" },
+    Effect { id: "minimize", label: "Minimize", tip: "Shrink away to the bottom of the canvas, 0.4 s" },
+    Effect { id: "maximize", label: "Maximize", tip: "Grow a window to the full canvas, its picture keeping its shape, 0.4 s" },
     Effect { id: "shake", label: "Shake", tip: "A decaying jolt at the playhead (impacts)" },
     Effect { id: "wobble", label: "Wobble idle", tip: "A gentle bob and sway for the whole clip" },
     Effect { id: "typewriter", label: "Typewriter", tip: "Type the text out from the playhead (text layers)" },
@@ -104,6 +107,31 @@ pub fn apply(scene: &mut Scene, i: usize, id: &str, t: f32) -> Result<(), String
         "fade_out" => {
             let o = tr.opacity.eval(t);
             put(&mut tr.opacity, vec![(t, o, Ease::Smooth), (t + 0.3, 0.0, Ease::Linear)]);
+        }
+        "close" => {
+            let (s, o) = (tr.scale.eval(t), tr.opacity.eval(t));
+            put(&mut tr.scale, vec![(t, s, Ease::In), (t + 0.18, s * 0.86, Ease::Linear)]);
+            put(&mut tr.opacity, vec![(t, o, Ease::In), (t + 0.18, 0.0, Ease::Linear)]);
+        }
+        "minimize" => {
+            let (p, s, o) = (tr.position.eval(t), tr.scale.eval(t), tr.opacity.eval(t));
+            put(&mut tr.position, vec![(t, p, Ease::In), (t + 0.4, [cw / 2.0, ch], Ease::Linear)]);
+            put(&mut tr.scale, vec![(t, s, Ease::InOut), (t + 0.4, s * 0.06, Ease::Linear)]);
+            put(&mut tr.opacity, vec![(t, o, Ease::In), (t + 0.4, 0.0, Ease::Linear)]);
+        }
+        "maximize" => {
+            let LayerKind::Comp(c) = &mut l.kind else { return Err(format!("{}: only a window can be maximized", l.id)) };
+            let Some(max) = c.params.get("max") else { return Err(format!("{}: only a window can be maximized", l.id)) };
+            let mut m: Track<f32> = serde_json::from_value(max.clone()).map_err(|e| format!("{}: {e}", l.id))?;
+            let v = m.eval(t);
+            put(&mut m, vec![(t, v, Ease::InOut), (t + 0.4, 1.0, Ease::Linear)]);
+            c.params.insert("max".into(), serde_json::to_value(&m).map_err(|e| e.to_string())?);
+            let (p, s, r) = (tr.position.eval(t), tr.scale.eval(t), tr.rotation.eval(t));
+            put(&mut tr.position, vec![(t, p, Ease::InOut), (t + 0.4, [cw / 2.0, ch / 2.0], Ease::Linear)]);
+            put(&mut tr.scale, vec![(t, s, Ease::InOut), (t + 0.4, 1.0, Ease::Linear)]);
+            if r != 0.0 {
+                put(&mut tr.rotation, vec![(t, r, Ease::InOut), (t + 0.4, 0.0, Ease::Linear)]);
+            }
         }
         "shake" => {
             l.shake.retain(|s| (s.t - t).abs() > 1e-3);
@@ -213,6 +241,16 @@ mod tests {
         assert_eq!(s.layers[0].shake.len(), 1);
         apply(&mut s, 0, "wobble", 3.0).unwrap();
         assert!(apply(&mut s, 0, "wobble", 3.0).is_err());
+        // a window grows from where it is to the whole canvas; other layers can't
+        assert!(apply(&mut s, 0, "maximize", 3.0).is_err());
+        let mut w: Scene = serde_json::from_str(r#"{"width": 1920, "height": 1080, "duration": 6, "layers": [{"id": "w", "type": "comp", "path": "w.json", "params": {"max": 0}, "transform": {"position": [400, 300], "scale": 0.8, "rotation": 5}}]}"#).unwrap();
+        apply(&mut w, 0, "maximize", 2.0).unwrap();
+        let (l, max) = (&w.layers[0], |l: &Layer, t: f32| {
+            let LayerKind::Comp(c) = &l.kind else { panic!() };
+            serde_json::from_value::<Track<f32>>(c.params["max"].clone()).unwrap().eval(t)
+        });
+        assert_eq!((l.transform.position.eval(2.0), l.transform.scale.eval(2.0), max(l, 2.0)), ([400.0, 300.0], 0.8, 0.0));
+        assert_eq!((l.transform.position.eval(2.4), l.transform.scale.eval(2.4), l.transform.rotation.eval(2.4), max(l, 2.4)), ([960.0, 540.0], 1.0, 0.0, 1.0));
         for e in EFFECTS {
             let mut s = scene();
             let _ = apply(&mut s, 0, e.id, 2.0);

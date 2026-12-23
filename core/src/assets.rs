@@ -243,12 +243,28 @@ impl Assets {
         if let Some(f) = self.fonts.lock().unwrap().get(name) {
             return Ok(f.clone());
         }
+        // a project's own copies win; without them, the ones built in
+        let builtin: Option<&'static [u8]> = match name {
+            "serif" => Some(include_bytes!("../fonts/InstrumentSerif.ttf")),
+            "mono" => Some(include_bytes!("../fonts/LMMono10.otf")),
+            _ => None,
+        };
         let path = match name {
+            // the system's sans
+            "sans" => ["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"]
+                .into_iter()
+                .map(PathBuf::from)
+                .find(|p| p.is_file())
+                .context("no sans font on this computer")?,
             "serif" => self.root.join("assets/fonts/InstrumentSerif.ttf"),
             "mono" => self.root.join("assets/fonts/LMMono10.otf"),
             p => self.resolve(p),
         };
-        let bytes = std::fs::read(&path).with_context(|| format!("font {}", path.display()))?;
+        let bytes = match (std::fs::read(&path), builtin) {
+            (Ok(b), _) => b,
+            (Err(_), Some(b)) => b.to_vec(),
+            (Err(e), None) => return Err(e).with_context(|| format!("font {}", path.display())),
+        };
         let f = ab_glyph::FontArc::try_from_vec(bytes).map_err(|e| anyhow!("font {}: {e}", path.display()))?;
         self.fonts.lock().unwrap().insert(name.to_string(), f.clone());
         Ok(f)

@@ -1,0 +1,2 @@
+InstrumentSerif.ttf: Instrument Serif, SIL Open Font License 1.1 (https://openfontlicense.org).
+LMMono10.otf: Latin Modern Mono, GUST Font License (https://www.gust.org.pl/projects/e-foundry/licenses).

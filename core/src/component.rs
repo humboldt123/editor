@@ -20,6 +20,7 @@
 //! Number and color params take keys or expressions like any track; they're
 //! evaluated at the parent's time.
 
+use crate::library::MediaKind;
 use crate::anim::Track;
 use crate::parts::{Param, ParamKind};
 use crate::scene::Scene;
@@ -167,6 +168,52 @@ pub fn with_scene_params<R>(scene: &Scene, t: f32, f: impl FnOnce() -> R) -> R {
     crate::expr::with_params(numeric(&resolve(&scene.params, &Default::default(), t)), f)
 }
 
+/// Is this one of the numbers `measured` fills in (not a setting to show)?
+pub fn is_measured(decl: &[Param], key: &str) -> bool {
+    matches!(key, "canvas_w" | "canvas_h")
+        || key.strip_suffix("_w").or(key.strip_suffix("_h")).is_some_and(|k| decl.iter().any(|p| p.key == k && p.kind == ParamKind::Image))
+}
+
+/// The instance's params, plus the sizes the component asks for by declaring
+/// number params of these names: `<key>_w` and `<key>_h`, the size in px of the
+/// picture or video at the image param `<key>`; `canvas_w` and `canvas_h`, the
+/// canvas of the scene it's in. What the instance sets itself stays.
+pub fn measured(decl: &[Param], inst: &Map<String, Value>, root: &std::path::Path, canvas: Option<[u32; 2]>) -> Map<String, Value> {
+    let mut out = inst.clone();
+    for p in decl.iter().filter(|p| !inst.contains_key(&p.key) && is_measured(decl, &p.key)) {
+        let (of, side) = p.key.split_at(p.key.len() - 2);
+        let size = if of == "canvas" {
+            canvas.map(|c| (c[0], c[1]))
+        } else {
+            let path = inst.get(of).or_else(|| decl.iter().find(|q| q.key == of).map(|q| &q.default)).and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            path.and_then(|s| file_size(&root.join(s)))
+        };
+        if let Some((w, h)) = size {
+            out.insert(p.key.clone(), serde_json::json!(if side == "_w" { w } else { h }));
+        }
+    }
+    out
+}
+
+/// A picture's or video's size as shown (looked up once per file and change).
+fn file_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::sync::{Mutex, OnceLock};
+    type Sizes = Mutex<HashMap<(std::path::PathBuf, Option<std::time::SystemTime>), Option<(u32, u32)>>>;
+    static C: OnceLock<Sizes> = OnceLock::new();
+    let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
+    let c = C.get_or_init(Default::default);
+    if let Some(s) = c.lock().unwrap().get(&key) {
+        return *s;
+    }
+    let s = match MediaKind::of(path) {
+        Some(MediaKind::Video) => crate::probe::media(path).ok().map(|m| (m.w, m.h)),
+        _ => crate::probe::image_size(path).ok(),
+    }
+    .filter(|s| s.0 > 0 && s.1 > 0);
+    c.lock().unwrap().insert(key, s);
+    s
+}
+
 /// The template with these values put in. Param defaults become the values,
 /// so planning the scene sets `p.` to them.
 pub fn instantiate(raw: &Arc<Value>, inst: &Map<String, Value>, t: f32) -> Result<Scene> {
@@ -189,6 +236,19 @@ pub fn instantiate(raw: &Arc<Value>, inst: &Map<String, Value>, t: f32) -> Resul
                     if let Some(val) = values.get(&k) {
                         p["default"] = val.clone();
                     }
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(ls)) = v.get_mut("layers") {
+        // an image param left empty shows nothing; one set to a video plays it
+        ls.retain(|l| !(l.get("type").is_some_and(|t| t == "image") && l.get("path").is_some_and(|p| p == "") && l.get("frames").is_none()));
+        for l in ls {
+            let video = l.get("path").and_then(|p| p.as_str()).is_some_and(|p| MediaKind::of(std::path::Path::new(p)) == Some(MediaKind::Video));
+            if video && l.get("type").is_some_and(|t| t == "image") {
+                l["type"] = "baked".into();
+                if l.get("loop").is_none() {
+                    l["loop"] = true.into();
                 }
             }
         }

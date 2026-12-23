@@ -1,0 +1,38 @@
+{
+ "name": "Window",
+ "icon": "app-window",
+ "description": "A picture or video in a window with a title bar",
+ "component": "components/window.json",
+ "layer": {
+  "loop": false,
+  "out": 4,
+  "transform": {
+   "position": [
+    0,
+    0
+   ],
+   "scale": [
+    {
+     "t": 0,
+     "v": 0.86,
+     "ease": "out"
+    },
+    {
+     "t": 0.2,
+     "v": 1
+    }
+   ],
+   "opacity": [
+    {
+     "t": 0,
+     "v": 0,
+     "ease": "out"
+    },
+    {
+     "t": 0.14,
+     "v": 1
+    }
+   ]
+  }
+ }
+}

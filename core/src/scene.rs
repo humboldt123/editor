@@ -68,6 +68,18 @@ pub fn de_num<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     }
 }
 
+/// A canvas side: whole px, or (in a component) an expression of its params.
+fn de_px<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    if let Some(n) = v.as_u64().and_then(|n| u32::try_from(n).ok()) {
+        return Ok(n);
+    }
+    if !v.is_string() {
+        return Err(serde::de::Error::custom(format!("{v} is not a size in whole px")));
+    }
+    de_num(v).map(|n| n.clamp(1.0, 16384.0) as u32).map_err(serde::de::Error::custom)
+}
+
 fn d_version() -> u32 {
     FORMAT_VERSION
 }
@@ -100,9 +112,9 @@ fn is_one(v: &f32) -> bool {
 pub struct Scene {
     #[serde(default = "d_version")]
     pub version: u32,
-    #[serde(default = "d_w")]
+    #[serde(default = "d_w", deserialize_with = "de_px")]
     pub width: u32,
-    #[serde(default = "d_h")]
+    #[serde(default = "d_h", deserialize_with = "de_px")]
     pub height: u32,
     #[serde(default = "d_fps")]
     pub fps: f32,
@@ -491,7 +503,7 @@ pub struct ImageSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<crate::marks::Mark>,
     /// Round the picture's corners (px), before the sticker and shadow.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "de_num")]
     pub radius: f32,
     /// Flipbook: a list of image files, or a glob like "walk_*.png" (sorted);
     /// `path` is then only the first frame (for the editor's thumbnail).
@@ -619,7 +631,7 @@ pub struct SolidSpec {
     #[serde(deserialize_with = "crate::scene::de_rgba")]
     pub color: Rgba,
     pub size: Vec2,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "de_num")]
     pub radius: f32,
     /// A gradient (or flat color) that replaces `color`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -634,7 +646,7 @@ pub struct TextSpec {
     /// Per-line overrides; when present they replace `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<TextLine>,
-    /// "serif" (Instrument Serif), "mono" (Latin Modern Mono) or a path to a font.
+    /// "serif" (Instrument Serif), "mono" (Latin Modern Mono), "sans" (the system's) or a path to a font.
     #[serde(default = "d_font")]
     pub font: String,
     /// px; keys or an expression grow it (re-rastered at each whole px).
@@ -776,7 +788,7 @@ pub struct BakedSpec {
     #[serde(default, skip_serializing_if = "Edge::is_transparent")]
     pub edge: Edge,
     /// Round the picture's corners (px), before the sticker and shadow.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "de_num")]
     pub radius: f32,
 }
 

@@ -4,7 +4,7 @@
 //!   cutout render <scene.json> <out.mp4> [--fast] [--scale s] [--from t] [--to t] [--no-audio]
 //!   cutout check  <scene.json>
 //!   cutout mix    <scene.json> <out.wav>
-//!   cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
+//!   cutout insert-part <scene.json> <part.json or name> [key=value…] --at t [-o out.json]
 //!   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
 //!   cutout detach-audio <scene.json> <layer-id> [-o out.json]
 //!   cutout library <scene.json>
@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
   cutout check  <scene.json>
   cutout mix    <scene.json> <out.wav>       the scene's soundtrack (sounds, music, voice, limiter) as 48 kHz float WAV
   cutout bench  <scene.json> [--scale s]     time rendering every frame (no encoding)
-  cutout insert-part <scene.json> <part.json> [key=value…] --at t [-o out.json]
+  cutout insert-part <scene.json> <part.json or name> [key=value…] --at t [-o out.json]
                                              insert a part (as the editor's Insert panel does); writes
                                              the scene back, or to -o
   cutout effect <scene.json> <layer-id> <effect> --at t [-o out.json]
@@ -865,7 +865,15 @@ fn out_path(a: &Args) -> (Vec<String>, PathBuf) {
 fn insert_part(a: &Args) -> Result<()> {
     let (pos, out) = out_path(a);
     let (mut scene, assets) = open(&pos[1])?;
-    let part = cutout_core::parts::Part::load(Path::new(&pos[2]))?;
+    // a file, or the name of a part on the scene's shelves ("Window")
+    let named = || {
+        let lib = cutout_core::library::Library::find(Some(Path::new(&pos[1])), &assets.root);
+        lib.parts.iter().flat_map(|f| lib.part_files(f)).filter_map(|p| cutout_core::parts::Part::load(&p).ok()).find(|p| p.name.eq_ignore_ascii_case(&pos[2]))
+    };
+    let part = match named().filter(|_| !Path::new(&pos[2]).is_file()) {
+        Some(p) => p,
+        None => cutout_core::parts::Part::load(Path::new(&pos[2]))?,
+    };
     let mut values = cutout_core::parts::Values::new();
     for kv in &pos[3..] {
         let (k, v) = kv.split_once('=').ok_or_else(|| anyhow!("expected key=value, got \"{kv}\""))?;
@@ -983,6 +991,10 @@ fn preview(a: &Args) -> Result<()> {
     }
     let raw = std::sync::Arc::new(raw);
     let comp = cutout_core::component::is_component(&raw);
+    if comp {
+        let decl: Vec<cutout_core::parts::Param> = serde_json::from_value(raw["params"].clone()).context("params")?;
+        inst = cutout_core::component::measured(&decl, &inst, &scene::find_root(&path), None);
+    }
     if !comp && !inst.is_empty() {
         bail!("{} has no params", path.display());
     }

@@ -96,7 +96,7 @@ pub struct ShapeSpec {
     #[serde(default, skip_serializing_if = "is_false")]
     pub closed: bool,
     /// Rect corner radius.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "crate::scene::de_num")]
     pub radius: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Fill>,
@@ -113,7 +113,7 @@ pub struct ShapeSpec {
     #[serde(default = "one_track", skip_serializing_if = "is_one_track")]
     pub trim: Track<f32>,
     /// Gaussian feather in layer px (soft scrims and glows).
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", deserialize_with = "crate::scene::de_num")]
     pub blur: f32,
     /// Dashed stroke: on, off, on, off… lengths in layer px.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

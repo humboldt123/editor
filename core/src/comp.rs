@@ -18,7 +18,7 @@ use std::sync::Arc;
 const MAX_DEPTH: usize = 8;
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view: &Affine, assets: &mut Assets, t: f32, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> Result<Option<DrawItem>> {
+pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view: &Affine, canvas: [u32; 2], assets: &mut Assets, t: f32, errors: &mut Vec<String>, stack: &mut Vec<PathBuf>) -> Result<Option<DrawItem>> {
     let raw = assets.resolve(&spec.path);
     let path = std::fs::canonicalize(&raw).map_err(|e| anyhow!("comp scene {}: {e}", raw.display()))?;
     if stack.contains(&path) {
@@ -31,8 +31,9 @@ pub(crate) fn item(layer: &Layer, spec: &CompSpec, index: usize, p: &Pose, view:
     // a component instance: the template with this layer's params at t
     let sub = match (&sub.template, spec.params.is_empty()) {
         (Some(raw), false) => {
-            let vals = crate::component::resolve(&sub.params, &spec.params, t);
-            instance(&path, raw, &vals, &spec.params, t)?
+            let given = crate::component::measured(&sub.params, &spec.params, &child.root, Some(canvas));
+            let vals = crate::component::resolve(&sub.params, &given, t);
+            instance(&path, raw, &vals, &given, t)?
         }
         _ => sub,
     };

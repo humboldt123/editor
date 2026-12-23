@@ -186,6 +186,8 @@ pub fn icon(name: Option<&str>, fallback: &'static str) -> &'static str {
         "camera" => ph::CAMERA,
         "video-camera" => ph::VIDEO_CAMERA,
         "film-strip" => ph::FILM_STRIP,
+        "app-window" => ph::APP_WINDOW,
+        "package" => ph::PACKAGE,
         "film-reel" => ph::FILM_REEL,
         "paint-brush" => ph::PAINT_BRUSH,
         "books" => ph::BOOKS,
@@ -790,18 +792,7 @@ fn form_window(app: &mut App, ctx: &egui::Context) {
                     ParamKind::Image => {
                         let cur = v.as_str().unwrap_or("").to_string();
                         let dir = p.dir.clone().unwrap_or_else(|| cur.rsplit_once('/').map_or(String::new(), |d| d.0.to_string()));
-                        let files: Vec<String> = {
-                            let mut f: Vec<String> = std::fs::read_dir(root.join(&dir))
-                                .into_iter()
-                                .flatten()
-                                .flatten()
-                                .map(|e| e.path())
-                                .filter(|p| MediaKind::of(p) == Some(MediaKind::Image))
-                                .map(|p| p.strip_prefix(&root).unwrap_or(&p).to_string_lossy().to_string())
-                                .collect();
-                            f.sort();
-                            f
-                        };
+                        let files = cutout_core::library::choices(&root, &dir, p.video);
                         ui.horizontal(|ui| {
                             let name = cur.rsplit('/').next().unwrap_or(&cur).to_string();
                             egui::ComboBox::from_id_salt(("image", &p.key)).width(200.0).selected_text(name).height(360.0).show_ui(ui, |ui| {
@@ -813,7 +804,7 @@ fn form_window(app: &mut App, ctx: &egui::Context) {
                                 }
                             });
                             if ui.button(ph::FOLDER_OPEN).on_hover_text("Choose an image file…").clicked() {
-                                if let Some(f) = rfd::FileDialog::new().add_filter("image", &["png", "jpg", "jpeg"]).set_directory(root.join(&dir)).pick_file() {
+                                if let Some(f) = rfd::FileDialog::new().add_filter("image", if p.video { crate::fx_ui::VISUAL } else { &crate::fx_ui::VISUAL[..3] }).set_directory(root.join(&dir)).pick_file() {
                                     *v = serde_json::json!(f.strip_prefix(&root).unwrap_or(&f).to_string_lossy());
                                 }
                             }
@@ -830,7 +821,7 @@ fn form_window(app: &mut App, ctx: &egui::Context) {
         for p in params.iter().filter(|p| p.kind == ParamKind::Image) {
             if let Some(rel) = form.values.get(&p.key).and_then(|v| v.as_str()) {
                 let abs = root.join(rel);
-                if let Some(t) = app.insert.thumbs.as_mut().and_then(|th| th.get(ctx, &abs, MediaKind::Image)) {
+                if let Some(t) = app.insert.thumbs.as_mut().and_then(|th| th.get(ctx, &abs, MediaKind::of(&abs).unwrap_or(MediaKind::Image))) {
                     let [w, h] = t.size();
                     let k = 120.0 / (w.max(h) as f32);
                     ui.add_space(4.0);

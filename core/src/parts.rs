@@ -87,6 +87,9 @@ pub struct Param {
     /// Image params: the folder (project-relative) to pick from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<String>,
+    /// Image params of components: a video will do too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub video: bool,
     /// Text params: edit in a multi-line box.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
@@ -117,6 +120,9 @@ pub struct Part {
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub params: Vec<Param>,
+    /// It goes over the whole scene, on top of everything, wherever the playhead is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole: bool,
     /// Layer templates, bottom to top.
     pub layers: Vec<Value>,
     /// Sound effects (scene `sounds` entries) at times relative to the part.
@@ -206,7 +212,10 @@ impl Part {
         }
         if let Some(c) = v.get("component").and_then(|c| c.as_str()) {
             let root = crate::scene::find_root(path);
-            let cp = if Path::new(c).is_absolute() { PathBuf::from(c) } else { root.join(c) };
+            let beside = path.with_file_name(c);
+            let cp = if beside.is_file() {
+                beside
+            } else if Path::new(c).is_absolute() { PathBuf::from(c) } else { root.join(c) };
             let cs = std::fs::read_to_string(&cp).with_context(|| format!("component {}", cp.display()))?;
             let cv: Value = serde_json::from_str(&cs).with_context(|| format!("parsing {}", cp.display()))?;
             let mut p = Part::of_component(&cp, &cv, Some(&v))?;
@@ -234,6 +243,9 @@ impl Part {
                 }
             }
         }
+        // sizes it's told, not asked for
+        let all = params.clone();
+        params.retain(|p| !crate::component::is_measured(&all, &p.key));
         let root = crate::scene::find_root(path);
         let rel = path.strip_prefix(&root).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string_lossy().to_string());
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "component".into());
@@ -251,7 +263,7 @@ impl Part {
             }
         }
         let desc = comp.get("notes").and_then(|n| n.as_str()).unwrap_or("").to_string();
-        Ok(Part { name: wrapper.and_then(|w| w.get("name")).and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| stem.replace(['_', '-'], " ")), icon: Some("cube".into()), description: desc, params, layers: vec![layer], sounds: vec![] })
+        Ok(Part { name: wrapper.and_then(|w| w.get("name")).and_then(|n| n.as_str()).map(String::from).unwrap_or_else(|| stem.replace(['_', '-'], " ")), icon: Some(wrapper.and_then(|w| w.get("icon")).and_then(|n| n.as_str()).unwrap_or("cube").into()), description: wrapper.and_then(|w| w.get("description")).and_then(|n| n.as_str()).map(String::from).unwrap_or(desc), whole: false, params, layers: vec![layer], sounds: vec![] })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -540,11 +552,53 @@ fn apply_fit(l: &mut Layer, fit: &Value, root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The parts that come with the app, in any project: (file, contents).
+const BUILTIN: &[(&str, &str)] = &[
+    ("window.json", include_str!("../parts/window.json")),
+    ("components/window.json", include_str!("../parts/components/window.json")),
+];
+
+/// Where they're kept as files (rewritten when the app has newer ones).
+pub fn builtin_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support/cutout/parts");
+        for (name, text) in BUILTIN {
+            let p = dir.join(name);
+            if std::fs::read_to_string(&p).is_ok_and(|s| s == *text) {
+                continue;
+            }
+            std::fs::create_dir_all(p.parent()?).ok()?;
+            // (another copy of the app may be reading it)
+            let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+            std::fs::write(&tmp, text).ok()?;
+            std::fs::rename(&tmp, &p).ok()?;
+        }
+        Some(dir)
+    })
+    .as_deref()
+}
+
+/// A built-in component is copied into the project that uses it (once; a copy
+/// that's there may have been changed), so the project works without the app's.
+fn bring_builtin(path: &str, root: &Path) -> Result<Option<String>> {
+    let from = root.join(path);
+    let Some(name) = builtin_dir().and_then(|d| from.strip_prefix(d.join("components")).ok()) else { return Ok(None) };
+    let dir = if root.join(crate::library::COMPONENTS_DIR).is_dir() { crate::library::COMPONENTS_DIR } else { "components" };
+    let rel = format!("{dir}/{}", name.display());
+    let to = root.join(&rel);
+    if !to.exists() {
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        std::fs::copy(&from, &to).with_context(|| format!("copying to {}", to.display()))?;
+    }
+    Ok(Some(rel))
+}
+
 /// Insert a part at `place.t`: new tracks above `place.above` (bottom layer
 /// lowest), unique ids, one folder group named after the part when it has
 /// more than one layer. Returns the new layers' indices.
 pub fn insert_part(scene: &mut Scene, root: &Path, part: &Part, values: &Values, place: &Placement) -> Result<Vec<usize>> {
-    let t = (place.t * 1000.0).round() / 1000.0;
+    let t = if part.whole { 0.0 } else { (place.t * 1000.0).round() / 1000.0 };
     let (layers, sounds) = part.instantiate(values, root, t)?;
     if layers.is_empty() && sounds.is_empty() {
         bail!("{}: nothing to insert with these settings", part.name);
@@ -557,9 +611,15 @@ pub fn insert_part(scene: &mut Scene, root: &Path, part: &Part, values: &Values,
             (2..).map(|i| format!("{} {i}", part.name)).find(|g| !taken(g)).unwrap()
         }
     });
-    let mut above = place.above;
+    let mut above = place.above.filter(|_| !part.whole);
     let mut out = vec![];
     for mut l in layers {
+        if let LayerKind::Comp(c) = &mut l.kind {
+            if let Some(rel) = bring_builtin(&c.path, root)? {
+                c.path = rel;
+                l.transform.position = crate::anim::Track::constant([scene.width as f32 / 2.0, scene.height as f32 / 2.0]);
+            }
+        }
         l.id = scene.fresh_id(&l.id);
         let tr = new_track(scene, above);
         l.track = Some(tr);
@@ -596,14 +656,14 @@ pub fn part_from_layers(scene: &Scene, idx: &[usize], name: &str) -> Result<Part
             if tx.lines.is_empty() && !tx.text.is_empty() && !tx.text.contains("{{") {
                 let base = slug(&l.id);
                 let key = if params.iter().any(|p| p.key == base) { (2..).map(|n| format!("{base}_{n}")).find(|k| !params.iter().any(|p| &p.key == k)).unwrap() } else { base };
-                params.push(Param { key: key.clone(), label: format!("Text ({})", l.id), kind: ParamKind::Text, min: None, max: None, choices: vec![], default: json!(tx.text), dir: None, multiline: tx.text.contains('\n') });
+                params.push(Param { key: key.clone(), label: format!("Text ({})", l.id), kind: ParamKind::Text, min: None, max: None, choices: vec![], default: json!(tx.text), dir: None, video: false, multiline: tx.text.contains('\n') });
                 o.insert("text".into(), json!(format!("{{{{{key}}}}}")));
             }
         }
         shift_layer_json(&mut v, -(t0 as f64));
         layers.push(v);
     }
-    Ok(Part { name: name.trim().to_string(), icon: None, description: String::new(), params, layers, sounds: vec![] })
+    Ok(Part { name: name.trim().to_string(), icon: None, description: String::new(), whole: false, params, layers, sounds: vec![] })
 }
 
 /// A file name for a new part in `dir` that isn't taken.
