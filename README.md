@@ -587,6 +587,9 @@ Every project also has the built-in parts (`core/parts/`, also by name:
   window shaped like what's in it. It opens by itself; the effects Close,
   Minimize and Maximize (to the full canvas) animate it from the playhead. Its
   component is copied to the project's `components/window.json`. A video in it is silent.
+- **Finish:** one adjustment layer over the whole scene with grain, vignette,
+  scanlines and a slight color shift; its opacity is the strength. Like any
+  adjustment layer it's drawn on the CPU, so exports take a few times longer.
 
 Effect presets (`core/src/effects.rs`): close, minimize, maximize, flash red, drain to grey, punch in,
 pop in, drop in, slide in from left/right, fade in/out, shake, wobble idle,

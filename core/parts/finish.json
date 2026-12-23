@@ -1,0 +1,57 @@
+{
+ "name": "Finish",
+ "icon": "film-strip",
+ "description": "Grain, vignette, scanlines and a slight color shift over the whole video. Export takes a few times longer with it; hide it while you edit if playback drags",
+ "whole": true,
+ "params": [
+  {
+   "key": "strength",
+   "label": "Strength",
+   "type": "number",
+   "default": 0.6,
+   "min": 0,
+   "max": 1
+  }
+ ],
+ "layers": [
+  {
+   "id": "finish",
+   "type": "adjustment",
+   "transform": {
+    "position": [
+     0,
+     0
+    ],
+    "opacity": "{{strength}}"
+   },
+   "effects": [
+    {
+     "type": "chromatic",
+     "r": [
+      3,
+      0
+     ],
+     "b": [
+      -3,
+      0
+     ],
+     "mode": "radial"
+    },
+    {
+     "type": "scanlines",
+     "period": 4,
+     "depth": 0.09
+    },
+    {
+     "type": "vignette",
+     "amount": 0.3
+    },
+    {
+     "type": "noise",
+     "amount": 0.05,
+     "speed": 12
+    }
+   ]
+  }
+ ]
+}

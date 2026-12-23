@@ -555,6 +555,7 @@ fn apply_fit(l: &mut Layer, fit: &Value, root: &Path) -> Result<()> {
 /// The parts that come with the app, in any project: (file, contents).
 const BUILTIN: &[(&str, &str)] = &[
     ("window.json", include_str!("../parts/window.json")),
+    ("finish.json", include_str!("../parts/finish.json")),
     ("components/window.json", include_str!("../parts/components/window.json")),
 ];
 
@@ -698,6 +699,40 @@ mod tests {
             "sounds": [{"path": "assets/audio/sfx/thud.wav", "t": 0.05, "gain_db": -15}]
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn built_in_parts() {
+        let root = std::env::temp_dir().join(format!("cutout-builtin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        image::RgbImage::new(300, 400).save(root.join("assets/tall.png")).unwrap();
+        for (name, text) in BUILTIN {
+            serde_json::from_str::<Value>(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        // every effect the finish names is one there is
+        let fin: Part = serde_json::from_str(BUILTIN[1].1).unwrap();
+        for e in fin.layers[0]["effects"].as_array().unwrap() {
+            assert!(crate::fx::EFFECTS.iter().any(|d| e["type"] == d.name), "{e}");
+        }
+        let mut s: Scene = serde_json::from_str(r#"{"width": 1920, "height": 1080, "duration": 9, "layers": [{"id": "a", "type": "solid", "color": [0,0,0,255], "size": [9,9], "track": 0}, {"id": "b", "type": "solid", "color": [0,0,0,255], "size": [9,9], "track": 1}]}"#).unwrap();
+        let i = insert_part(&mut s, &root, &fin, &Values::from([("strength".into(), json!(0.4))]), &Placement { t: 3.0, above: Some(0), ..Default::default() }).unwrap()[0];
+        assert_eq!((s.layers[i].t_in, s.layers[i].end(9.0), s.track_of(i), s.layers[i].transform.opacity.eval(0.0)), (0.0, 9.0, 2, 0.4f32));
+
+        // the window's own file, measured: 300x400 at 60% of 1080 high, the bar and the shadow's room around it
+        let raw = std::sync::Arc::new(serde_json::from_str::<Value>(BUILTIN[2].1).unwrap());
+        let decl: Vec<Param> = serde_json::from_value(raw["params"].clone()).unwrap();
+        let size = |inst: Value| {
+            let m = crate::component::measured(&decl, inst.as_object().unwrap(), &root, Some([1920, 1080]));
+            let w = crate::component::instantiate(&raw, &m, 0.0).unwrap();
+            (w.width, w.height, w.layers.iter().find(|l| l.id == "content").map(|l| l.type_name()))
+        };
+        assert_eq!(size(json!({"content": "assets/tall.png"})), (486 + 120, 648 + 54 + 120, Some("image")));
+        assert_eq!(size(json!({"content": "assets/tall.png", "max": 1})), (1920 + 120, 1080 + 120, Some("image")));
+        // a video plays in the same place; nothing chosen is an empty window
+        assert_eq!(size(json!({"content": "assets/gone.mp4"})).2, Some("baked"));
+        assert_eq!(size(json!({})).2, None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
